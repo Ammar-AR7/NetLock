@@ -110,7 +110,8 @@ impl NetLockCoordinator {
         self.event_tx.subscribe()
     }
 
-    /// Applies persisted policy at service startup, restoring Windows Update if configured mode is `Paused`.
+    /// Applies persisted policy at service startup, restoring Windows Update if configured mode is `Paused`,
+    /// syncing known app families, and seeding persisted usage carryover without double-counting.
     pub fn bootstrap(&self) -> DomainResult<()> {
         let _guard = self.op_lock.lock();
         let settings = self.store.load_settings()?;
@@ -125,6 +126,10 @@ impl NetLockCoordinator {
                 .sync_enforcement_state(FirewallMode::Paused, HashSet::new(), HashSet::new());
             self.firewall.remove_all_filters()?;
             self.limiter.clear_rules()?;
+            if let Ok(all) = self.store.list_families() {
+                self.traffic.sync_known_families(&all);
+            }
+            self.seed_persisted_usage_locked();
             return Ok(());
         }
 
@@ -141,20 +146,76 @@ impl NetLockCoordinator {
 
         let need_rescan =
             self.store.take_v2_rescan_needed() || self.store.list_families()?.is_empty();
-        if need_rescan {
+        let rescanned = if need_rescan {
             if let Ok(scanned) = self.discovery.scan(false) {
                 if !scanned.is_empty() {
                     let _ = self.merge_discovered_families_locked(scanned, false);
-                    return Ok(());
+                    true
+                } else {
+                    false
                 }
+            } else {
+                false
             }
+        } else {
+            false
+        };
+
+        if !rescanned {
+            if let Ok(all) = self.store.list_families() {
+                self.traffic.sync_known_families(&all);
+            }
+            self.reapply_enforcement_locked(&settings)?;
         }
 
-        if let Ok(all) = self.store.list_families() {
-            self.traffic.sync_known_families(&all);
-        }
-        self.reapply_enforcement_locked(&settings)?;
+        self.seed_persisted_usage_locked();
         Ok(())
+    }
+
+    fn seed_persisted_usage_locked(&self) {
+        let profiles = match self.store.list_network_profiles() {
+            Ok(p) => p,
+            Err(err) => {
+                warn!("Failed loading network profiles for usage seeding: {err}");
+                return;
+            }
+        };
+        let active_networks = self.traffic.snapshot_networks();
+        let active_profile_id = pick_primary_adapter(&active_networks)
+            .and_then(|n| resolve_profile_for_adapter(n, &profiles))
+            .map(|p| p.id.clone());
+
+        let now = Utc::now();
+        let today_start_utc = now
+            .with_hour(0)
+            .and_then(|d| d.with_minute(0))
+            .and_then(|d| d.with_second(0))
+            .and_then(|d| d.with_nanosecond(0))
+            .unwrap_or(now);
+
+        match self
+            .store
+            .load_persisted_app_usage(active_profile_id.as_deref(), today_start_utc)
+        {
+            Ok(seeded) if !seeded.is_empty() => {
+                let total_apps = seeded.len();
+                self.traffic.seed_persisted_usage(&seeded);
+                // Record seeded totals in last_app_bytes before tick #1 so existing SQLite usage
+                // is never double-counted while subsequent live deltas are captured accurately.
+                let mut rt = self.runtime.lock();
+                for s in &seeded {
+                    rt.last_app_bytes.insert(
+                        s.app_id.clone(),
+                        (s.upload_bytes_total, s.download_bytes_total),
+                    );
+                }
+                info!("Seeded persisted usage carryover for {total_apps} applications");
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!("Failed loading persisted app usage for startup seeding: {err}");
+            }
+        }
     }
 
     /// Executes an IPC request cleanly and returns `IpcResponse` or structured `IpcError`.
@@ -1011,6 +1072,61 @@ impl NetLockCoordinator {
         Ok(persisted)
     }
 
+    fn resolve_active_profile(
+        active_networks: &[ActiveNetworkInfo],
+        profiles: &[NetworkProfile],
+    ) -> NetworkProfile {
+        let active_primary = pick_primary_adapter(active_networks);
+        let persisted_default = profiles
+            .iter()
+            .find(|p| p.id == DEFAULT_UNKNOWN_NETWORK_PROFILE_ID || p.is_default_unknown_policy)
+            .cloned()
+            .unwrap_or_else(NetworkProfile::default_unknown_policy);
+
+        active_primary
+            .and_then(|n| resolve_profile_for_adapter(n, profiles).cloned())
+            .unwrap_or(persisted_default)
+    }
+
+    fn accumulate_net_deltas(&self, active_networks: &[ActiveNetworkInfo]) -> u64 {
+        let mut net_delta_total = 0u64;
+        let mut rt = self.runtime.lock();
+        for net in active_networks {
+            if !net.is_connected || net.is_vpn_or_warp {
+                continue;
+            }
+            let prev = rt
+                .last_net_bytes
+                .entry(net.adapter_guid.clone())
+                .or_insert((net.upload_bytes_session, net.download_bytes_session));
+            let ul_d = net.upload_bytes_session.saturating_sub(prev.0);
+            let dl_d = net.download_bytes_session.saturating_sub(prev.1);
+            *prev = (net.upload_bytes_session, net.download_bytes_session);
+            net_delta_total = net_delta_total.saturating_add(ul_d).saturating_add(dl_d);
+        }
+        net_delta_total
+    }
+
+    /// Flushes any accumulated per-app and per-network usage deltas into SQLite prior to exit.
+    pub fn flush_usage_on_shutdown(&self) {
+        let now = Utc::now();
+        let traffic_snap = self.build_traffic_snapshot();
+        let Ok(profiles) = self.store.list_network_profiles() else {
+            return;
+        };
+        let active_profile =
+            Self::resolve_active_profile(&traffic_snap.active_networks, &profiles);
+
+        let net_delta_total = self.accumulate_net_deltas(&traffic_snap.active_networks);
+        if net_delta_total > 0 {
+            let _ = self
+                .store
+                .record_network_bytes(&active_profile.id, net_delta_total, now);
+        }
+        self.record_app_history_deltas(&traffic_snap.apps, &active_profile.id, now);
+        info!("Flushed final traffic usage deltas to SQLite for shutdown");
+    }
+
     /// Periodic 1-second tick called by the service runtime loop:
     /// broadcasts live traffic, tracks quota usage, switches network profiles, and flushes SQLite history buckets.
     pub fn process_tick(&self, outbound_attempts: Vec<OutboundAttemptEvent>) {
@@ -1022,16 +1138,8 @@ impl NetLockCoordinator {
             return;
         };
         let active_primary = pick_primary_adapter(&traffic_snap.active_networks);
-
-        let persisted_default = profiles
-            .iter()
-            .find(|p| p.id == DEFAULT_UNKNOWN_NETWORK_PROFILE_ID || p.is_default_unknown_policy)
-            .cloned()
-            .unwrap_or_else(NetworkProfile::default_unknown_policy);
-
-        let active_profile: NetworkProfile = active_primary
-            .and_then(|n| resolve_profile_for_adapter(n, &profiles).cloned())
-            .unwrap_or(persisted_default);
+        let active_profile =
+            Self::resolve_active_profile(&traffic_snap.active_networks, &profiles);
 
         // 1. Detect active network switch & apply per-profile policies
         let (switched, tick) = {
@@ -1056,23 +1164,7 @@ impl NetLockCoordinator {
         }
 
         // 2. Accumulate interface bytes & check Data Quota thresholds
-        let mut net_delta_total = 0u64;
-        {
-            let mut rt = self.runtime.lock();
-            for net in &traffic_snap.active_networks {
-                if !net.is_connected || net.is_vpn_or_warp {
-                    continue;
-                }
-                let prev = rt
-                    .last_net_bytes
-                    .entry(net.adapter_guid.clone())
-                    .or_insert((net.upload_bytes_session, net.download_bytes_session));
-                let ul_d = net.upload_bytes_session.saturating_sub(prev.0);
-                let dl_d = net.download_bytes_session.saturating_sub(prev.1);
-                *prev = (net.upload_bytes_session, net.download_bytes_session);
-                net_delta_total = net_delta_total.saturating_add(ul_d).saturating_add(dl_d);
-            }
-        }
+        let net_delta_total = self.accumulate_net_deltas(&traffic_snap.active_networks);
         if net_delta_total > 0 {
             if let Ok(Some(updated_profile)) =
                 self.store
@@ -1194,7 +1286,7 @@ impl NetLockCoordinator {
                 let prev = rt
                     .last_app_bytes
                     .entry(app.app_id.clone())
-                    .or_insert((app.upload_bytes_total, app.download_bytes_total));
+                    .or_insert((0, 0));
                 let ul = app.upload_bytes_total.saturating_sub(prev.0);
                 let dl = app.download_bytes_total.saturating_sub(prev.1);
                 *prev = (app.upload_bytes_total, app.download_bytes_total);

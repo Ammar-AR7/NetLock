@@ -82,34 +82,41 @@ fn run_engine_runtime(db_path: PathBuf, shutdown_rx: watch::Receiver<bool>) -> R
         .build()
         .context("build tokio runtime")?;
 
+    let rt_coord = Arc::clone(&coordinator);
     rt.block_on(async move {
-        let tick_coord = Arc::clone(&coordinator);
-        let tick_shutdown = shutdown_rx.clone();
+        let tick_coord = Arc::clone(&rt_coord);
+        let mut tick_shutdown = shutdown_rx.clone();
         let tick_handle = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(1));
             loop {
                 if *tick_shutdown.borrow() {
                     break;
                 }
-                interval.tick().await;
-                if *tick_shutdown.borrow() {
-                    break;
+                match tokio::time::timeout(Duration::from_secs(1), tick_shutdown.changed()).await {
+                    Ok(Err(_)) => break,
+                    Ok(Ok(())) if *tick_shutdown.borrow() => break,
+                    Ok(Ok(())) | Err(_) => {
+                        if *tick_shutdown.borrow() {
+                            break;
+                        }
+                        let mut attempts = Vec::new();
+                        while let Ok(ev) = attempt_rx.try_recv() {
+                            attempts.push(ev);
+                        }
+                        let c = Arc::clone(&tick_coord);
+                        let _ = tokio::task::spawn_blocking(move || c.process_tick(attempts)).await;
+                    }
                 }
-                let mut attempts = Vec::new();
-                while let Ok(ev) = attempt_rx.try_recv() {
-                    attempts.push(ev);
-                }
-                let c = Arc::clone(&tick_coord);
-                let _ = tokio::task::spawn_blocking(move || c.process_tick(attempts)).await;
             }
         });
 
-        if let Err(err) = pipe_server::run_pipe_server(PIPE_NAME.to_string(), Arc::clone(&coordinator), shutdown_rx).await {
+        if let Err(err) = pipe_server::run_pipe_server(PIPE_NAME.to_string(), rt_coord, shutdown_rx).await {
             warn!("Pipe server stopped with error: {err}");
         }
-        tick_handle.abort();
         let _ = tick_handle.await;
     });
+
+    // Flush final traffic usage deltas before releasing WFP rules and exiting
+    coordinator.flush_usage_on_shutdown();
 
     // Cleanly drop dynamic WFP filters on controlled shutdown
     let _ = firewall.remove_all_filters();
@@ -791,5 +798,200 @@ mod tests {
             store.load_settings().expect("persisted settings").firewall_mode,
             FirewallMode::Paused
         );
+    }
+
+    #[test]
+    fn restart_seeds_persisted_usage_in_all_modes_without_double_counting_or_rate_spike() {
+        use netlock_domain::{AppExecutable, AppGroupingReason, DiscoverySource, ProcessRole, SpeedLimitRule};
+        use parking_lot::Mutex;
+
+        struct StatefulMockTraffic {
+            apps: Mutex<Vec<AppTrafficStats>>,
+        }
+        impl StatefulMockTraffic {
+            fn new(initial: Vec<AppTrafficStats>) -> Self {
+                Self {
+                    apps: Mutex::new(initial),
+                }
+            }
+            fn add_bytes(&self, app_id: &str, ul: u64, dl: u64) {
+                let mut guard = self.apps.lock();
+                if let Some(a) = guard.iter_mut().find(|a| a.app_id == app_id) {
+                    a.upload_bytes_total += ul;
+                    a.download_bytes_total += dl;
+                    a.upload_bytes_active_network += ul;
+                    a.download_bytes_active_network += dl;
+                    a.upload_bps = ul;
+                    a.download_bps = dl;
+                }
+            }
+        }
+        impl TrafficMonitor for StatefulMockTraffic {
+            fn snapshot_apps(&self) -> Vec<AppTrafficStats> {
+                self.apps.lock().clone()
+            }
+            fn snapshot_networks(&self) -> Vec<ActiveNetworkInfo> {
+                FakeTraffic.snapshot_networks()
+            }
+            fn is_etw_active(&self) -> bool {
+                true
+            }
+            fn seed_persisted_usage(&self, seeded: &[AppTrafficStats]) {
+                let mut guard = self.apps.lock();
+                for s in seeded {
+                    if let Some(existing) = guard.iter_mut().find(|a| a.app_id == s.app_id) {
+                        existing.upload_bytes_total += s.upload_bytes_total;
+                        existing.download_bytes_total += s.download_bytes_total;
+                        existing.upload_bytes_active_network += s.upload_bytes_active_network;
+                        existing.download_bytes_active_network += s.download_bytes_active_network;
+                    } else {
+                        let mut seeded_entry = s.clone();
+                        seeded_entry.upload_bps = 0;
+                        seeded_entry.download_bps = 0;
+                        guard.push(seeded_entry);
+                    }
+                }
+            }
+        }
+
+        let tmp_db = std::env::temp_dir().join(format!(
+            "netlock_usage_continuity_{}_{}.db",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let exe_path = r"C:\Program Files\Mozilla Firefox\firefox.exe";
+        let app_id = stable_app_id(exe_path);
+        let fam_id = stable_family_id(Some("Mozilla"), &parent_folder(exe_path));
+        let now = Utc::now();
+
+        // Session 1: persist initial traffic via tick + sub-second traffic via shutdown flush
+        {
+            let store1 = Arc::new(SqliteStore::open_file(&tmp_db).expect("open db session 1"));
+            store1
+                .upsert_family(&AppFamily {
+                    id: fam_id.clone(),
+                    name: "Firefox".into(),
+                    publisher: Some("Mozilla".into()),
+                    publisher_verified: true,
+                    install_root: parent_folder(exe_path),
+                    icon_base64: None,
+                    action: RuleAction::Allow,
+                    speed_limit: SpeedLimitRule::default(),
+                    executables: vec![AppExecutable {
+                        id: app_id.clone(),
+                        family_id: fam_id.clone(),
+                        name: "firefox.exe".into(),
+                        exe_path: exe_path.into(),
+                        install_dir: parent_folder(exe_path),
+                        publisher: Some("Mozilla".into()),
+                        publisher_verified: true,
+                        product_name: None,
+                        version: None,
+                        icon_base64: None,
+                        action: RuleAction::Allow,
+                        speed_limit: SpeedLimitRule::default(),
+                        grouping_reason: AppGroupingReason::Root,
+                        parent_exe_id: None,
+                        is_running: false,
+                        active_pids: vec![],
+                        is_system_critical: false,
+                        is_windows_update_component: false,
+                        discovery_source: DiscoverySource::ProgramFiles,
+                        process_role: ProcessRole::Application,
+                        partial_guardrail_note: None,
+                        first_seen_at: now,
+                        last_seen_at: now,
+                    }],
+                    scoped_runtimes: vec![],
+                })
+                .expect("seed family");
+
+            let traffic1 = Arc::new(StatefulMockTraffic::new(vec![AppTrafficStats {
+                app_id: app_id.clone(),
+                exe_path: exe_path.into(),
+                family_id: fam_id.clone(),
+                upload_bps: 1_500,
+                download_bps: 12_000,
+                upload_bytes_active_network: 1_500,
+                download_bytes_active_network: 12_000,
+                upload_bytes_total: 1_500,
+                download_bytes_total: 12_000,
+                active_connections: 1,
+                blocked_attempt_bytes: 0,
+            }]));
+
+            let coord1 = NetLockCoordinator::new(
+                Arc::clone(&store1),
+                Arc::new(FakeFirewall::new()),
+                traffic1.clone(),
+                Arc::new(FakeLimiter),
+                Arc::new(FakeDiscovery),
+                Arc::new(FakeUpdateBlocker),
+                true,
+            );
+            coord1.bootstrap().expect("bootstrap 1");
+            coord1.process_tick(vec![]);
+
+            // Sub-second usage accrued right before installer/service stop
+            traffic1.add_bytes(&app_id, 300, 1_000);
+            coord1.flush_usage_on_shutdown();
+        }
+
+        // Session 2: Simulate service restart AFTER switching to Paused mode
+        {
+            let store2 = Arc::new(SqliteStore::open_file(&tmp_db).expect("reopen db session 2"));
+            let mut settings = store2.load_settings().expect("load settings 2");
+            settings.firewall_mode = FirewallMode::Paused;
+            store2.save_settings(&settings).expect("save paused mode");
+
+            let traffic2 = Arc::new(StatefulMockTraffic::new(vec![]));
+            let coord2 = NetLockCoordinator::new(
+                Arc::clone(&store2),
+                Arc::new(FakeFirewall::new()),
+                traffic2.clone(),
+                Arc::new(FakeLimiter),
+                Arc::new(FakeDiscovery),
+                Arc::new(FakeUpdateBlocker),
+                true,
+            );
+            coord2.bootstrap().expect("bootstrap 2 in Paused mode");
+
+            // Even in Paused mode, live snapshot must be seeded with 1800 / 13000 and 0 B/s
+            let seeded_apps = traffic2.snapshot_apps();
+            assert_eq!(seeded_apps.len(), 1);
+            assert_eq!(seeded_apps[0].upload_bytes_total, 1_800);
+            assert_eq!(seeded_apps[0].download_bytes_total, 13_000);
+            assert_eq!(seeded_apps[0].upload_bps, 0);
+            assert_eq!(seeded_apps[0].download_bps, 0);
+
+            // Tick with no new bytes must NOT double-count existing SQLite history
+            coord2.process_tick(vec![]);
+            let summary_no_delta = store2
+                .query_usage_summary(
+                    now - chrono::Duration::days(1),
+                    now + chrono::Duration::days(1),
+                    None,
+                    Some(&app_id),
+                )
+                .expect("summary after idle tick");
+            assert_eq!(summary_no_delta.total_upload_bytes, 1_800);
+            assert_eq!(summary_no_delta.total_download_bytes, 13_000);
+
+            // New post-restart delta adds incrementally on top of seeded total
+            traffic2.add_bytes(&app_id, 200, 500);
+            coord2.process_tick(vec![]);
+            let summary_after_live = store2
+                .query_usage_summary(
+                    now - chrono::Duration::days(1),
+                    now + chrono::Duration::days(1),
+                    None,
+                    Some(&app_id),
+                )
+                .expect("summary after live tick");
+            assert_eq!(summary_after_live.total_upload_bytes, 2_000);
+            assert_eq!(summary_after_live.total_download_bytes, 13_500);
+        }
+
+        let _ = std::fs::remove_file(&tmp_db);
     }
 }

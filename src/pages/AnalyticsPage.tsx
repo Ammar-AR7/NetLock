@@ -25,6 +25,7 @@ import {
   formatBytes,
   formatDateTimeShort,
   formatDurationSpan,
+  formatIconSrc,
   formatSpeedBps,
 } from '@/core/utils/format';
 import { formatNetworkDisplayName, partitionNetworks } from '@/core/utils/network';
@@ -211,7 +212,7 @@ export const AnalyticsPage: React.FC = () => {
         if (b.totalBytes !== a.totalBytes) return b.totalBytes - a.totalBytes;
         return b.downloadBps + b.uploadBps - (a.downloadBps + a.uploadBps);
       })
-      .slice(0, 8);
+      .slice(0, 50);
   }, [snapshotQuery.data, telemetryApps, summaryQuery.data, resolvedWindow.isLive]);
 
   const maxConsumerBytes = Math.max(1, ...topConsumers.map((c) => c.totalBytes));
@@ -331,7 +332,7 @@ export const AnalyticsPage: React.FC = () => {
       </div>
 
       {/* Top Consumers & Network Interfaces */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
         <Card className="p-4 sm:p-5 space-y-3 min-w-0">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -343,7 +344,7 @@ export const AnalyticsPage: React.FC = () => {
           {topConsumers.length === 0 ? (
             <p className="text-xs text-[var(--muted-text)] py-4">{t.noAppsMatch}</p>
           ) : (
-            <div className="space-y-3">
+            <div className="max-h-[420px] overflow-y-auto pe-1.5 space-y-2.5">
               {topConsumers.map((item) => {
                 const dlPct = Math.round((item.downloadBytes / maxConsumerBytes) * 100);
                 const ulPct = Math.round((item.uploadBytes / maxConsumerBytes) * 100);
@@ -351,11 +352,23 @@ export const AnalyticsPage: React.FC = () => {
                   item.firstMs !== null && item.lastMs !== null
                     ? formatDurationSpan(Math.max(60_000, item.lastMs - item.firstMs), language)
                     : null;
+                const iconSrc = formatIconSrc(item.family?.icon_base64 ?? null);
 
                 return (
                   <div key={item.key} className="space-y-1.5 rounded-xl border border-[var(--surface-border)] p-2.5">
                     <div className="flex flex-wrap items-center justify-between text-xs gap-2">
-                      <div className="flex items-center gap-2 min-w-0">
+                      <div className="flex items-center gap-2 min-w-0 flex-1">
+                        {iconSrc ? (
+                          <img
+                            src={iconSrc}
+                            alt={item.name}
+                            className="w-7 h-7 rounded-lg object-contain bg-slate-500/10 p-0.5 shrink-0"
+                          />
+                        ) : (
+                          <div className="w-7 h-7 rounded-lg bg-[var(--primary-soft)] text-[var(--primary-color)] flex items-center justify-center text-[11px] font-black shrink-0">
+                            {item.name.trim().charAt(0).toUpperCase() || 'A'}
+                          </div>
+                        )}
                         <span className="font-bold truncate">{item.name}</span>
                         {trackedLabel && (
                           <span className="text-[10px] text-[var(--muted-text)] shrink-0">
@@ -426,7 +439,7 @@ export const AnalyticsPage: React.FC = () => {
           {rawNetworks.length === 0 ? (
             <p className="text-xs text-[var(--muted-text)] py-4">{t.noActiveNetwork}</p>
           ) : (
-            <div className="space-y-2.5">
+            <div className="max-h-[420px] overflow-y-auto pe-1.5 space-y-2.5">
               {(primaryNetworks.length > 0 ? primaryNetworks : secondaryNetworks).map((net) => (
                 <div
                   key={net.adapter_guid}

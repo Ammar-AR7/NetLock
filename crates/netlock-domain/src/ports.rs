@@ -40,6 +40,14 @@ pub trait TrafficRepository: Send + Sync {
         app_id: Option<&str>,
     ) -> DomainResult<UsageSummaryPayload>;
 
+    fn load_persisted_app_usage(
+        &self,
+        _active_network_profile_id: Option<&str>,
+        _today_start_utc: DateTime<Utc>,
+    ) -> DomainResult<Vec<AppTrafficStats>> {
+        Ok(Vec::new())
+    }
+
     fn prune_traffic_history(
         &self,
         granularity: HistoryGranularity,
@@ -94,6 +102,7 @@ pub trait TrafficMonitor: Send + Sync {
     fn is_etw_active(&self) -> bool;
     fn update_profiles(&self, _profiles: Vec<NetworkProfile>) {}
     fn sync_known_families(&self, _families: &[AppFamily]) {}
+    fn seed_persisted_usage(&self, _seeded: &[AppTrafficStats]) {}
     fn sync_enforcement_state(
         &self,
         _mode: FirewallMode,

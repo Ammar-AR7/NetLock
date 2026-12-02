@@ -168,6 +168,7 @@ impl SystemTrafficMonitor {
 
         *state.profiles.write() = initial_profiles;
         *state.attempt_tx.write() = Some(tx);
+        refresh_network_snapshot(&state, 1.0);
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let etw_state = Arc::clone(&state);
@@ -254,21 +255,32 @@ impl TrafficMonitor for SystemTrafficMonitor {
     }
 
     fn sync_known_families(&self, families: &[AppFamily]) {
-        let mut map = HashMap::new();
+        let mut fam_map = HashMap::new();
+        let mut path_map = HashMap::new();
         for fam in families {
             for exe in &fam.executables {
-                map.insert(exe.id.clone(), fam.id.clone());
+                fam_map.insert(exe.id.clone(), fam.id.clone());
+                path_map.insert(exe.id.clone(), exe.exe_path.clone());
             }
         }
         {
             let mut apps = self.state.apps.write();
             for (app_id, acc) in apps.iter_mut() {
-                if let Some(fid) = map.get(app_id) {
+                if let Some(fid) = fam_map.get(app_id) {
                     acc.family_id = fid.clone();
+                }
+                if acc.exe_path.is_empty() {
+                    if let Some(path) = path_map.get(app_id) {
+                        acc.exe_path = path.clone();
+                    }
                 }
             }
         }
-        *self.state.exe_to_family.write() = map;
+        *self.state.exe_to_family.write() = fam_map;
+    }
+
+    fn seed_persisted_usage(&self, seeded: &[AppTrafficStats]) {
+        apply_seeded_usage_to_state(&self.state, seeded);
     }
 
     fn sync_enforcement_state(
@@ -320,6 +332,152 @@ fn resolve_family_id(state: &SharedTrafficState, app_id: &str, exe_path: &str) -
     stable_family_id(None, &root)
 }
 
+fn apply_seeded_usage_to_state(state: &SharedTrafficState, seeded: &[AppTrafficStats]) {
+    if seeded.is_empty() {
+        return;
+    }
+    let known_families = state.exe_to_family.read();
+    let mut apps = state.apps.write();
+    for s in seeded {
+        if s.upload_bytes_total == 0 && s.download_bytes_total == 0 {
+            continue;
+        }
+        let resolved_fam = if !s.family_id.is_empty() {
+            s.family_id.clone()
+        } else if let Some(fid) = known_families.get(&s.app_id) {
+            fid.clone()
+        } else if !s.exe_path.is_empty() {
+            let root = crate::app_discovery::canonical_install_root(&parent_folder(&s.exe_path));
+            stable_family_id(None, &root)
+        } else {
+            String::new()
+        };
+
+        match apps.get_mut(&s.app_id) {
+            Some(acc) => {
+                if acc.exe_path.is_empty() && !s.exe_path.is_empty() {
+                    acc.exe_path = s.exe_path.clone();
+                }
+                if acc.family_id.is_empty() && !resolved_fam.is_empty() {
+                    acc.family_id = resolved_fam;
+                }
+                acc.upload_bytes_total = acc.upload_bytes_total.saturating_add(s.upload_bytes_total);
+                acc.download_bytes_total = acc.download_bytes_total.saturating_add(s.download_bytes_total);
+                acc.upload_bytes_active_network = acc
+                    .upload_bytes_active_network
+                    .saturating_add(s.upload_bytes_active_network);
+                acc.download_bytes_active_network = acc
+                    .download_bytes_active_network
+                    .saturating_add(s.download_bytes_active_network);
+                // Initialize prev_* alongside totals so live rates remain 0 B/s without a startup spike.
+                acc.prev_upload_bytes = acc.prev_upload_bytes.saturating_add(s.upload_bytes_total);
+                acc.prev_download_bytes = acc.prev_download_bytes.saturating_add(s.download_bytes_total);
+            }
+            None => {
+                apps.insert(
+                    s.app_id.clone(),
+                    AppAccumulator {
+                        exe_path: s.exe_path.clone(),
+                        family_id: resolved_fam,
+                        upload_bytes_total: s.upload_bytes_total,
+                        download_bytes_total: s.download_bytes_total,
+                        upload_bytes_active_network: s.upload_bytes_active_network,
+                        download_bytes_active_network: s.download_bytes_active_network,
+                        prev_upload_bytes: s.upload_bytes_total,
+                        prev_download_bytes: s.download_bytes_total,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn refresh_network_snapshot(state: &SharedTrafficState, elapsed_secs: f64) {
+    let adapters = enumerate_adapters();
+    let profiles = state.profiles.read().clone();
+    let mut prev_map = state.net_prev.write();
+    let mut net_infos = Vec::with_capacity(adapters.len());
+
+    for ad in adapters {
+        let entry = prev_map.entry(ad.adapter_guid.clone()).or_insert_with(|| NetSamplePrev {
+            initial_in: ad.in_octets,
+            initial_out: ad.out_octets,
+            last_in: ad.in_octets,
+            last_out: ad.out_octets,
+        });
+        let dl_delta = ad.in_octets.saturating_sub(entry.last_in);
+        let ul_delta = ad.out_octets.saturating_sub(entry.last_out);
+        entry.last_in = ad.in_octets;
+        entry.last_out = ad.out_octets;
+
+        let mut info = ActiveNetworkInfo {
+            adapter_guid: ad.adapter_guid,
+            interface_name: ad.interface_name,
+            friendly_name: ad.friendly_name,
+            ssid: ad.ssid,
+            kind: ad.kind,
+            is_connected: ad.is_connected,
+            is_vpn_or_warp: ad.is_vpn_or_warp,
+            ipv4_addresses: ad.ipv4_addresses,
+            ipv6_addresses: ad.ipv6_addresses,
+            assigned_profile_id: DEFAULT_UNKNOWN_NETWORK_PROFILE_ID.to_string(),
+            assigned_profile_name: "Default Policy".to_string(),
+            upload_bps: ((ul_delta as f64) / elapsed_secs) as u64,
+            download_bps: ((dl_delta as f64) / elapsed_secs) as u64,
+            upload_bytes_session: ad.out_octets.saturating_sub(entry.initial_out),
+            download_bytes_session: ad.in_octets.saturating_sub(entry.initial_in),
+        };
+        if let Some(p) = resolve_profile_for_adapter(&info, &profiles) {
+            info.assigned_profile_id = p.id.clone();
+            info.assigned_profile_name = p.name.clone();
+        }
+        net_infos.push(info);
+    }
+    drop(prev_map);
+    net_infos.sort_by(|a, b| {
+        crate::network_profiles::adapter_priority_score(b)
+            .cmp(&crate::network_profiles::adapter_priority_score(a))
+            .then_with(|| a.friendly_name.cmp(&b.friendly_name))
+    });
+    *state.networks.write() = net_infos;
+}
+
+fn recompute_live_rates(
+    state: &SharedTrafficState,
+    conn_counts: HashMap<String, u32>,
+    elapsed_secs: f64,
+) {
+    let mut apps = state.apps.write();
+    for acc in apps.values_mut() {
+        acc.active_connections = 0;
+    }
+    for (exe_path, count) in conn_counts {
+        let app_id = stable_app_id(&exe_path);
+        let resolved_fam = resolve_family_id(state, &app_id, &exe_path);
+        let acc = apps.entry(app_id).or_insert_with(|| AppAccumulator {
+            exe_path: exe_path.clone(),
+            family_id: resolved_fam.clone(),
+            ..Default::default()
+        });
+        if acc.exe_path.is_empty() {
+            acc.exe_path = exe_path;
+        }
+        if acc.family_id.is_empty() {
+            acc.family_id = resolved_fam;
+        }
+        acc.active_connections = count;
+    }
+    for acc in apps.values_mut() {
+        let ul_delta = acc.upload_bytes_total.saturating_sub(acc.prev_upload_bytes);
+        let dl_delta = acc.download_bytes_total.saturating_sub(acc.prev_download_bytes);
+        acc.prev_upload_bytes = acc.upload_bytes_total;
+        acc.prev_download_bytes = acc.download_bytes_total;
+        acc.upload_bps = ((ul_delta as f64) / elapsed_secs) as u64;
+        acc.download_bps = ((dl_delta as f64) / elapsed_secs) as u64;
+    }
+}
+
 fn run_sampler_loop(state: Arc<SharedTrafficState>, stop_flag: Arc<AtomicBool>) {
     let mut last_tick = Instant::now();
     let mut last_pid_prune = Instant::now();
@@ -330,53 +488,7 @@ fn run_sampler_loop(state: Arc<SharedTrafficState>, stop_flag: Arc<AtomicBool>) 
         last_tick = now;
 
         // 1. Sample network adapters + MIB octet deltas
-        let adapters = enumerate_adapters();
-        let profiles = state.profiles.read().clone();
-        let mut prev_map = state.net_prev.write();
-        let mut net_infos = Vec::with_capacity(adapters.len());
-
-        for ad in adapters {
-            let entry = prev_map.entry(ad.adapter_guid.clone()).or_insert_with(|| NetSamplePrev {
-                initial_in: ad.in_octets,
-                initial_out: ad.out_octets,
-                last_in: ad.in_octets,
-                last_out: ad.out_octets,
-            });
-            let dl_delta = ad.in_octets.saturating_sub(entry.last_in);
-            let ul_delta = ad.out_octets.saturating_sub(entry.last_out);
-            entry.last_in = ad.in_octets;
-            entry.last_out = ad.out_octets;
-
-            let mut info = ActiveNetworkInfo {
-                adapter_guid: ad.adapter_guid,
-                interface_name: ad.interface_name,
-                friendly_name: ad.friendly_name,
-                ssid: ad.ssid,
-                kind: ad.kind,
-                is_connected: ad.is_connected,
-                is_vpn_or_warp: ad.is_vpn_or_warp,
-                ipv4_addresses: ad.ipv4_addresses,
-                ipv6_addresses: ad.ipv6_addresses,
-                assigned_profile_id: DEFAULT_UNKNOWN_NETWORK_PROFILE_ID.to_string(),
-                assigned_profile_name: "Default Policy".to_string(),
-                upload_bps: ((ul_delta as f64) / elapsed_secs) as u64,
-                download_bps: ((dl_delta as f64) / elapsed_secs) as u64,
-                upload_bytes_session: ad.out_octets.saturating_sub(entry.initial_out),
-                download_bytes_session: ad.in_octets.saturating_sub(entry.initial_in),
-            };
-            if let Some(p) = resolve_profile_for_adapter(&info, &profiles) {
-                info.assigned_profile_id = p.id.clone();
-                info.assigned_profile_name = p.name.clone();
-            }
-            net_infos.push(info);
-        }
-        drop(prev_map);
-        net_infos.sort_by(|a, b| {
-            crate::network_profiles::adapter_priority_score(b)
-                .cmp(&crate::network_profiles::adapter_priority_score(a))
-                .then_with(|| a.friendly_name.cmp(&b.friendly_name))
-        });
-        *state.networks.write() = net_infos;
+        refresh_network_snapshot(&state, elapsed_secs);
 
         // 2. Sample active connections per PID and detect new outbound connections
         let (conn_counts, attempts) = sample_active_sockets(&state);
@@ -391,30 +503,7 @@ fn run_sampler_loop(state: Arc<SharedTrafficState>, stop_flag: Arc<AtomicBool>) 
         }
 
         // 3. Recompute per-app live B/s rates + active connection counts
-        {
-            let mut apps = state.apps.write();
-            for acc in apps.values_mut() {
-                acc.active_connections = 0;
-            }
-            for (exe_path, count) in conn_counts {
-                let app_id = stable_app_id(&exe_path);
-                let resolved_fam = resolve_family_id(&state, &app_id, &exe_path);
-                let acc = apps.entry(app_id).or_insert_with(|| AppAccumulator {
-                    exe_path: exe_path.clone(),
-                    family_id: resolved_fam,
-                    ..Default::default()
-                });
-                acc.active_connections = count;
-            }
-            for acc in apps.values_mut() {
-                let ul_delta = acc.upload_bytes_total.saturating_sub(acc.prev_upload_bytes);
-                let dl_delta = acc.download_bytes_total.saturating_sub(acc.prev_download_bytes);
-                acc.prev_upload_bytes = acc.upload_bytes_total;
-                acc.prev_download_bytes = acc.download_bytes_total;
-                acc.upload_bps = ((ul_delta as f64) / elapsed_secs) as u64;
-                acc.download_bps = ((dl_delta as f64) / elapsed_secs) as u64;
-            }
-        }
+        recompute_live_rates(&state, conn_counts, elapsed_secs);
 
         if now.duration_since(last_pid_prune) > Duration::from_secs(60) {
             state.pid_cache.write().clear();
@@ -812,9 +901,15 @@ unsafe extern "system" fn on_etw_event_record(record: *mut EVENT_RECORD) {
     let mut apps = state.apps.write();
     let acc = apps.entry(app_id).or_insert_with(|| AppAccumulator {
         exe_path: exe_path.clone(),
-        family_id: resolved_fam,
+        family_id: resolved_fam.clone(),
         ..Default::default()
     });
+    if acc.exe_path.is_empty() {
+        acc.exe_path = exe_path;
+    }
+    if acc.family_id.is_empty() {
+        acc.family_id = resolved_fam;
+    }
     if is_blocked_attempt {
         acc.blocked_attempt_bytes = acc.blocked_attempt_bytes.saturating_add(bytes);
     } else if is_outbound {
@@ -950,5 +1045,70 @@ mod tests {
             &blocked,
             &scoped
         ));
+    }
+
+    #[test]
+    fn seed_persisted_usage_preserves_totals_without_live_rate_spike() {
+        let state = SharedTrafficState {
+            apps: RwLock::new(HashMap::new()),
+            networks: RwLock::new(Vec::new()),
+            profiles: RwLock::new(Vec::new()),
+            exe_to_family: RwLock::new(HashMap::new()),
+            enforcement_mode: RwLock::new(FirewallMode::WhitelistGuard),
+            blocked_app_ids: RwLock::new(HashSet::new()),
+            active_scoped_runtime_exes: RwLock::new(HashSet::new()),
+            pid_cache: RwLock::new(HashMap::new()),
+            net_prev: RwLock::new(HashMap::new()),
+            etw_active: AtomicBool::new(false),
+            attempt_tx: RwLock::new(None),
+            seen_attempt_keys: RwLock::new(HashSet::new()),
+        };
+
+        let exe_path = r"c:\program files\demo\app.exe";
+        let app_id = stable_app_id(exe_path);
+        apply_seeded_usage_to_state(
+            &state,
+            &[AppTrafficStats {
+                app_id: app_id.clone(),
+                exe_path: exe_path.into(),
+                family_id: "fam_demo".into(),
+                upload_bps: 999,
+                download_bps: 999,
+                upload_bytes_active_network: 4_000,
+                download_bytes_active_network: 40_000,
+                upload_bytes_total: 10_000,
+                download_bytes_total: 90_000,
+                active_connections: 0,
+                blocked_attempt_bytes: 0,
+            }],
+        );
+
+        // Tick 1 with zero new traffic must compute 0 B/s rate despite 100 KB seeded totals
+        recompute_live_rates(&state, HashMap::new(), 1.0);
+        {
+            let apps = state.apps.read();
+            let acc = apps.get(&app_id).expect("seeded app present");
+            assert_eq!(acc.upload_bytes_total, 10_000);
+            assert_eq!(acc.download_bytes_total, 90_000);
+            assert_eq!(acc.upload_bytes_active_network, 4_000);
+            assert_eq!(acc.download_bytes_active_network, 40_000);
+            assert_eq!(acc.upload_bps, 0);
+            assert_eq!(acc.download_bps, 0);
+        }
+
+        // Subsequent live traffic delta must appear cleanly in both totals and rates
+        {
+            let mut apps = state.apps.write();
+            let acc = apps.get_mut(&app_id).unwrap();
+            acc.upload_bytes_total += 512;
+            acc.download_bytes_total += 2_048;
+        }
+        recompute_live_rates(&state, HashMap::new(), 1.0);
+        let apps = state.apps.read();
+        let acc = apps.get(&app_id).unwrap();
+        assert_eq!(acc.upload_bytes_total, 10_512);
+        assert_eq!(acc.download_bytes_total, 92_048);
+        assert_eq!(acc.upload_bps, 512);
+        assert_eq!(acc.download_bps, 2_048);
     }
 }

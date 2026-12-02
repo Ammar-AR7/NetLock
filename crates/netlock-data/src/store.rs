@@ -5,11 +5,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use chrono::{DateTime, Utc};
 use netlock_domain::{
     ActivityEventKind, ActivityLogEntry, AppExecutable, AppFamily, AppGroupingReason,
-    AppPeriodUsage, AppSettings, DEFAULT_UNKNOWN_NETWORK_PROFILE_ID, DiscoverySource, DomainError,
-    DomainResult, FirewallMode, HistoryGranularity, NetworkProfile, ProcessRole, RuleAction,
-    RuleRepository, SettingsRepository, SpeedLimitRule, TrafficHistoryBucket, TrafficPriority,
-    TrafficRepository, UpdateSnapshotRepository, UsageSummaryPayload, WuServiceSnapshot,
-    normalize_windows_path,
+    AppPeriodUsage, AppSettings, AppTrafficStats, DEFAULT_UNKNOWN_NETWORK_PROFILE_ID,
+    DiscoverySource, DomainError, DomainResult, FirewallMode, HistoryGranularity, NetworkProfile,
+    ProcessRole, RuleAction, RuleRepository, SettingsRepository, SpeedLimitRule,
+    TrafficHistoryBucket, TrafficPriority, TrafficRepository, UpdateSnapshotRepository,
+    UsageSummaryPayload, WuServiceSnapshot, normalize_windows_path,
 };
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -808,6 +808,90 @@ impl TrafficRepository for SqliteStore {
             per_app,
             buckets,
         })
+    }
+
+    fn load_persisted_app_usage(
+        &self,
+        active_network_profile_id: Option<&str>,
+        today_start_utc: DateTime<Utc>,
+    ) -> DomainResult<Vec<AppTrafficStats>> {
+        let db = self.db.lock();
+        let mut stmt = db.prepare(
+            "SELECT t.app_id,
+                    COALESCE(e.exe_path, ''),
+                    COALESCE(e.family_id, ''),
+                    t.network_profile_id,
+                    t.bucket_start,
+                    t.upload_bytes,
+                    t.download_bytes
+             FROM traffic_history t
+             LEFT JOIN app_executables e ON e.id = t.app_id
+             WHERE t.granularity = 'daily'
+               AND t.app_id IS NOT NULL",
+        )?;
+
+        let mut by_app: HashMap<String, AppTrafficStats> = HashMap::new();
+        while stmt.step_row()? {
+            let app_id = stmt.col_str(0)?;
+            if app_id.is_empty() {
+                continue;
+            }
+            let exe_path = stmt.col_str(1)?;
+            let family_id = stmt.col_str(2)?;
+            let net_profile_id = stmt.col_opt_str(3)?;
+            let bucket_start_raw = stmt.col_str(4)?;
+            let ul = stmt.col_i64(5)?.max(0) as u64;
+            let dl = stmt.col_i64(6)?.max(0) as u64;
+            if ul == 0 && dl == 0 {
+                continue;
+            }
+
+            let entry = by_app.entry(app_id.clone()).or_insert_with(|| AppTrafficStats {
+                app_id,
+                exe_path: exe_path.clone(),
+                family_id: family_id.clone(),
+                upload_bps: 0,
+                download_bps: 0,
+                upload_bytes_active_network: 0,
+                download_bytes_active_network: 0,
+                upload_bytes_total: 0,
+                download_bytes_total: 0,
+                active_connections: 0,
+                blocked_attempt_bytes: 0,
+            });
+            if entry.exe_path.is_empty() && !exe_path.is_empty() {
+                entry.exe_path = exe_path;
+            }
+            if entry.family_id.is_empty() && !family_id.is_empty() {
+                entry.family_id = family_id;
+            }
+            entry.upload_bytes_total = entry.upload_bytes_total.saturating_add(ul);
+            entry.download_bytes_total = entry.download_bytes_total.saturating_add(dl);
+
+            if let Some(active_id) = active_network_profile_id {
+                if net_profile_id.as_deref() == Some(active_id) {
+                    if let Ok(ts) = parse_dt(&bucket_start_raw) {
+                        if ts >= today_start_utc {
+                            entry.upload_bytes_active_network =
+                                entry.upload_bytes_active_network.saturating_add(ul);
+                            entry.download_bytes_active_network =
+                                entry.download_bytes_active_network.saturating_add(dl);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut out: Vec<AppTrafficStats> = by_app
+            .into_values()
+            .filter(|s| s.upload_bytes_total > 0 || s.download_bytes_total > 0)
+            .collect();
+        out.sort_by(|a, b| {
+            (b.upload_bytes_total + b.download_bytes_total)
+                .cmp(&(a.upload_bytes_total + a.download_bytes_total))
+                .then_with(|| a.app_id.cmp(&b.app_id))
+        });
+        Ok(out)
     }
 
     fn prune_traffic_history(

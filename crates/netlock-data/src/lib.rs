@@ -363,4 +363,101 @@ mod tests {
         assert_eq!(store.prune_orphaned_families().expect("prune orphan"), 1);
         assert!(store.list_families().unwrap().is_empty());
     }
+
+    #[test]
+    fn loads_persisted_app_usage_all_time_and_active_network_today() {
+        let store = SqliteStore::open_in_memory().expect("open memory sqlite");
+        let now = Utc::now();
+        let today_start = now
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight")
+            .and_utc();
+        let yesterday = today_start - chrono::Duration::days(1);
+
+        let exe_path = r"C:\Apps\Browser\browser.exe";
+        let fam_id = stable_family_id(Some("Demo"), &parent_folder(exe_path));
+        let app_id = stable_app_id(exe_path);
+
+        store
+            .upsert_family(&AppFamily {
+                id: fam_id.clone(),
+                name: "Browser".into(),
+                publisher: Some("Demo".into()),
+                publisher_verified: true,
+                install_root: parent_folder(exe_path),
+                icon_base64: None,
+                action: RuleAction::Allow,
+                speed_limit: SpeedLimitRule::default(),
+                executables: vec![AppExecutable {
+                    id: app_id.clone(),
+                    family_id: fam_id.clone(),
+                    name: "browser.exe".into(),
+                    exe_path: exe_path.into(),
+                    install_dir: parent_folder(exe_path),
+                    publisher: Some("Demo".into()),
+                    publisher_verified: true,
+                    product_name: None,
+                    version: None,
+                    icon_base64: None,
+                    action: RuleAction::Allow,
+                    speed_limit: SpeedLimitRule::default(),
+                    grouping_reason: AppGroupingReason::Root,
+                    parent_exe_id: None,
+                    is_running: false,
+                    active_pids: vec![],
+                    is_system_critical: false,
+                    is_windows_update_component: false,
+                    discovery_source: DiscoverySource::ProgramFiles,
+                    process_role: ProcessRole::Application,
+                    partial_guardrail_note: None,
+                    first_seen_at: now,
+                    last_seen_at: now,
+                }],
+                scoped_runtimes: vec![],
+            })
+            .expect("upsert browser family");
+
+        // Yesterday on active wifi + Today on other wifi + Today on active wifi
+        for (bucket_start, prof_id, ul, dl) in [
+            (yesterday, "net_home", 100, 1000),
+            (today_start, "net_office", 200, 2000),
+            (today_start, "net_home", 300, 3000),
+        ] {
+            store
+                .record_traffic_bucket(&TrafficHistoryBucket {
+                    bucket_start,
+                    granularity: HistoryGranularity::Daily,
+                    app_id: Some(app_id.clone()),
+                    network_profile_id: Some(prof_id.into()),
+                    upload_bytes: ul,
+                    download_bytes: dl,
+                })
+                .expect("record daily");
+            // Minute bucket must NOT be summed alongside Daily (prevents double-counting)
+            store
+                .record_traffic_bucket(&TrafficHistoryBucket {
+                    bucket_start,
+                    granularity: HistoryGranularity::Minute,
+                    app_id: Some(app_id.clone()),
+                    network_profile_id: Some(prof_id.into()),
+                    upload_bytes: ul,
+                    download_bytes: dl,
+                })
+                .expect("record minute");
+        }
+
+        let loaded = store
+            .load_persisted_app_usage(Some("net_home"), today_start)
+            .expect("load persisted app usage");
+        assert_eq!(loaded.len(), 1);
+        let st = &loaded[0];
+        assert_eq!(st.app_id, app_id);
+        assert_eq!(st.exe_path, exe_path);
+        assert_eq!(st.family_id, fam_id);
+        assert_eq!(st.upload_bytes_total, 600);
+        assert_eq!(st.download_bytes_total, 6000);
+        assert_eq!(st.upload_bytes_active_network, 300);
+        assert_eq!(st.download_bytes_active_network, 3000);
+    }
 }

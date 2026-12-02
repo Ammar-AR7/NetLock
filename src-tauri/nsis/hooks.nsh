@@ -3,7 +3,7 @@
   Pop $0
   nsExec::ExecToLog 'sc.exe stop NetLockService'
   Pop $0
-  Sleep 600
+  Sleep 1400
   nsExec::ExecToLog 'taskkill /F /IM netlock-service.exe /T'
   Pop $0
 !macroend
