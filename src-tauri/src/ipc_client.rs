@@ -318,6 +318,9 @@ fn handle_ipc_event(
                 tray_state.update_update_block(app, true);
             }
         }
+        IpcEvent::SettingsChanged(settings) => {
+            tray_state.update_from_settings(app, settings);
+        }
         IpcEvent::EngineStatusChanged(status) => {
             tray::update_tooltip_status(app, status.wfp_active, status.wfp_filter_count);
         }

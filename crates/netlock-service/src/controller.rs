@@ -391,6 +391,7 @@ impl NetLockCoordinator {
             format!("Firewall mode switched from {prev_mode:?} to {mode:?}"),
         );
         self.emit(IpcEvent::EngineStatusChanged(self.current_engine_status()));
+        self.emit(IpcEvent::SettingsChanged(settings.clone()));
 
         Ok(FirewallStatePayload {
             firewall_mode: settings.firewall_mode,
@@ -434,6 +435,7 @@ impl NetLockCoordinator {
                 "Windows Update blocker disabled & services restored from snapshot".into()
             },
         );
+        self.emit(IpcEvent::SettingsChanged(settings));
         Ok(report)
     }
 
@@ -443,6 +445,7 @@ impl NetLockCoordinator {
         settings.warp_dns_guard_enabled = enabled;
         self.store.save_settings(&settings)?;
         let count = self.reapply_enforcement_locked(&settings)?;
+        self.emit(IpcEvent::SettingsChanged(settings.clone()));
         Ok(FirewallStatePayload {
             firewall_mode: settings.firewall_mode,
             warp_dns_guard_enabled: settings.warp_dns_guard_enabled,
@@ -493,6 +496,7 @@ impl NetLockCoordinator {
             "Restore Default (Panic Reset) executed: Whitelist Guard active, Windows Update services restored".into(),
         );
         self.emit(IpcEvent::EngineStatusChanged(self.current_engine_status()));
+        self.emit(IpcEvent::SettingsChanged(settings.clone()));
 
         Ok(PanicResetReport {
             firewall_mode: settings.firewall_mode,
@@ -1002,7 +1006,9 @@ impl NetLockCoordinator {
             let st = self.set_firewall_mode(next.firewall_mode)?;
             next.windows_update_block_enabled = st.windows_update_block_enabled;
         }
-        Ok(next)
+        let persisted = self.store.load_settings().unwrap_or(next);
+        self.emit(IpcEvent::SettingsChanged(persisted.clone()));
+        Ok(persisted)
     }
 
     /// Periodic 1-second tick called by the service runtime loop:
@@ -1040,11 +1046,13 @@ impl NetLockCoordinator {
             (sw, rt.tick_counter)
         };
         if switched {
+            // Sync enforcement before NetworkChanged so SettingsChanged & EngineStatusChanged
+            // reach IPC subscribers (Tauri tray / UI) in causal order with profile switch.
+            self.sync_active_profile_enforcement(&active_profile);
             self.emit(IpcEvent::NetworkChanged {
                 active_networks: traffic_snap.active_networks.clone(),
                 applied_profile: active_profile.clone(),
             });
-            self.sync_active_profile_enforcement(&active_profile);
         }
 
         // 2. Accumulate interface bytes & check Data Quota thresholds

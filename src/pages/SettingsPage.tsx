@@ -218,7 +218,7 @@ export const SettingsPage: React.FC = () => {
       <Card className="p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3">
         <NetLockLogo variant="horizontal" size={42} />
         <div className="flex items-center gap-2">
-          <Badge variant="primary">v1.0.0</Badge>
+          <Badge variant="primary">v1.0.1</Badge>
           <Badge variant={connected ? 'success' : 'warning'}>
             {connected ? t.serviceConnectedBadge : t.serviceOfflineBadge}
           </Badge>

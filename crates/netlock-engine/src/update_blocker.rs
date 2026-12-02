@@ -74,26 +74,34 @@ fn apply_wu_firewall_rules() {
     if !is_process_elevated() {
         return;
     }
-    for &svc in WINDOWS_UPDATE_SERVICES {
-        // Delete existing matching rule first so toggling never leaves duplicate rules
-        let del = wu_delete_rule_args(svc);
-        let _ = run_netsh_silent(&del);
-        let mut add = wu_add_rule_args(svc).to_vec();
-        add.push("enable=yes".into());
-        if !run_netsh_silent(&add) {
-            warn!("Windows Firewall netsh WU block failed for service '{svc}'");
+    std::thread::scope(|scope| {
+        for &svc in WINDOWS_UPDATE_SERVICES {
+            scope.spawn(move || {
+                // Delete existing matching rule first so toggling never leaves duplicate rules
+                let del = wu_delete_rule_args(svc);
+                let _ = run_netsh_silent(&del);
+                let mut add = wu_add_rule_args(svc).to_vec();
+                add.push("enable=yes".into());
+                if !run_netsh_silent(&add) {
+                    warn!("Windows Firewall netsh WU block failed for service '{svc}'");
+                }
+            });
         }
-    }
+    });
 }
 
 fn remove_wu_firewall_rules() {
     if !is_process_elevated() {
         return;
     }
-    for &svc in WINDOWS_UPDATE_SERVICES {
-        let del = wu_delete_rule_args(svc);
-        let _ = run_netsh_silent(&del);
-    }
+    std::thread::scope(|scope| {
+        for &svc in WINDOWS_UPDATE_SERVICES {
+            scope.spawn(move || {
+                let del = wu_delete_rule_args(svc);
+                let _ = run_netsh_silent(&del);
+            });
+        }
+    });
 }
 
 struct ScHandleGuard(SC_HANDLE);
@@ -368,8 +376,6 @@ impl UpdateBlocker for WindowsUpdateBlocker {
         &self,
         snapshot_repo: &dyn UpdateSnapshotRepository,
     ) -> DomainResult<WindowsUpdateBlockReport> {
-        remove_wu_firewall_rules();
-
         let snapshots = snapshot_repo.load_wu_snapshots()?;
         let active_snaps: Vec<&WuServiceSnapshot> = snapshots
             .iter()
@@ -384,6 +390,8 @@ impl UpdateBlocker for WindowsUpdateBlocker {
                 restored_from_snapshot: false,
             });
         }
+
+        remove_wu_firewall_rules();
 
         let scm = match unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
         {

@@ -35,6 +35,11 @@ async fn ipc_request(
 ) -> Result<IpcResponse, String> {
     let timeout_ms = match request {
         IpcRequest::ScanApps { .. } | IpcRequest::PanicReset => 20_000,
+        IpcRequest::SetFirewallMode { .. }
+        | IpcRequest::SetUpdateBlock { .. }
+        | IpcRequest::SetWarpDnsGuard { .. }
+        | IpcRequest::UpsertNetworkProfile { .. }
+        | IpcRequest::RespondQuotaAlert { .. } => 15_000,
         _ => 6_000,
     };
 

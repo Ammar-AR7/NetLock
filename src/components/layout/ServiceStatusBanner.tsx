@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Link } from '@tanstack/react-router';
-import { useQueryClient } from '@tanstack/react-query';
+import { useIsMutating, useQueryClient } from '@tanstack/react-query';
 import { AlertCircle, BookOpen, Play, RefreshCw, ShieldAlert, Terminal } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
 import { useTranslation } from '@/core/i18n/useTranslation';
@@ -22,6 +22,7 @@ export const ServiceStatusBanner: React.FC<ServiceStatusBannerProps> = ({
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const { setFirewallMode } = useNetLockMutations();
+  const isSwitchingMode = useIsMutating({ mutationKey: ['netlock', 'set_firewall_mode'] }) > 0;
   const [actionError, setActionError] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<ServiceAction | null>(null);
 
@@ -107,6 +108,7 @@ export const ServiceStatusBanner: React.FC<ServiceStatusBannerProps> = ({
   }
 
   const wfpZeroWarning =
+    !isSwitchingMode &&
     Boolean(engineStatus) &&
     Boolean(firewallMode && firewallMode !== 'paused') &&
     (engineStatus?.wfp_filter_count ?? 0) === 0;

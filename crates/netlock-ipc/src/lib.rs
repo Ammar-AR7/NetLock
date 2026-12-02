@@ -258,6 +258,7 @@ pub enum IpcEvent {
     ActivityLogged(ActivityLogEntry),
     EngineStatusChanged(EngineStatus),
     AppTreeUpdated(Vec<AppFamily>),
+    SettingsChanged(AppSettings),
 }
 
 /// Server-to-client NDJSON envelope over `\\.\pipe\NetLockService`.
@@ -381,6 +382,12 @@ mod tests {
         assert!(line.contains(r#""type":"ask_to_connect""#));
         let decoded = decode_server_message(&line).expect("decode event");
         assert_eq!(decoded, prompt);
+
+        let settings_ev = IpcServerMessage::event(IpcEvent::SettingsChanged(AppSettings::default()));
+        let settings_line = encode_line(&settings_ev).expect("encode settings event");
+        assert!(settings_line.contains(r#""type":"settings_changed""#));
+        let settings_decoded = decode_server_message(&settings_line).expect("decode settings event");
+        assert_eq!(settings_decoded, settings_ev);
     }
 
     #[test]

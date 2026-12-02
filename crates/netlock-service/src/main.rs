@@ -723,4 +723,73 @@ mod tests {
         assert_eq!(after_off.firewall_mode, FirewallMode::WhitelistGuard);
         assert!(!after_off.windows_update_block_enabled);
     }
+
+    #[test]
+    fn process_tick_auto_switch_to_paused_profile_emits_settings_changed_before_network_changed() {
+        use netlock_ipc::IpcEvent;
+
+        let (coord, store, _fw) = build_test_coordinator();
+
+        let paused_profile = NetworkProfile {
+            id: "net_paused_wifi".into(),
+            name: "Trusted Paused Wi-Fi".into(),
+            is_default_unknown_policy: false,
+            adapter_guid: Some("{TEST-WIFI}".into()),
+            ssid: Some("TestSSID".into()),
+            adapter_kind: NetworkAdapterKind::Wifi,
+            auto_switch_mode: Some(FirewallMode::Paused),
+            ask_to_connect_enabled: false,
+            update_block_enabled: false,
+            quota_enabled: false,
+            quota_period: QuotaPeriod::Daily,
+            quota_limit_bytes: 0,
+            quota_action: QuotaAction::AskCutContinue,
+            quota_cut_active: false,
+            quota_continued_until: None,
+            bytes_used_today: 0,
+            bytes_used_month: 0,
+            last_connected_at: None,
+        };
+        store
+            .upsert_network_profile(&paused_profile)
+            .expect("seed paused profile");
+
+        let mut rx = coord.subscribe_events();
+        coord.process_tick(vec![]);
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+
+        let settings_idx = events
+            .iter()
+            .position(|ev| {
+                matches!(
+                    ev,
+                    IpcEvent::SettingsChanged(s) if s.firewall_mode == FirewallMode::Paused
+                )
+            })
+            .expect("expected IpcEvent::SettingsChanged with FirewallMode::Paused");
+
+        let net_idx = events
+            .iter()
+            .position(|ev| {
+                matches!(
+                    ev,
+                    IpcEvent::NetworkChanged { applied_profile, .. }
+                        if applied_profile.id == "net_paused_wifi"
+                )
+            })
+            .expect("expected IpcEvent::NetworkChanged for seeded profile");
+
+        assert!(
+            settings_idx < net_idx,
+            "SettingsChanged ({settings_idx}) must be emitted before NetworkChanged ({net_idx})"
+        );
+        assert_eq!(
+            store.load_settings().expect("persisted settings").firewall_mode,
+            FirewallMode::Paused
+        );
+    }
 }

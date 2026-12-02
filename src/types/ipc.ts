@@ -417,6 +417,7 @@ export type IpcEvent =
       data: { active_networks: ActiveNetworkInfo[]; applied_profile: NetworkProfile };
     }
   | { type: 'activity_logged'; data: ActivityLogEntry }
+  | { type: 'settings_changed'; data: AppSettings }
   | { type: 'engine_status_changed'; data: EngineStatus }
   | { type: 'app_tree_updated'; data: AppFamily[] };
 

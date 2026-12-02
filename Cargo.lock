@@ -337,7 +337,7 @@ dependencies = [
 
 [[package]]
 name = "netlock-data"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "chrono",
  "netlock-domain",
@@ -350,7 +350,7 @@ dependencies = [
 
 [[package]]
 name = "netlock-domain"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "chrono",
  "hex",
@@ -362,7 +362,7 @@ dependencies = [
 
 [[package]]
 name = "netlock-engine"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "base64",
  "chrono",
@@ -380,7 +380,7 @@ dependencies = [
 
 [[package]]
 name = "netlock-ipc"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "chrono",
  "netlock-domain",
@@ -391,7 +391,7 @@ dependencies = [
 
 [[package]]
 name = "netlock-service"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "chrono",

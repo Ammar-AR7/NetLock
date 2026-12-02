@@ -225,6 +225,20 @@ export function useLiveTelemetrySync(): void {
                     }
                   : prev
             );
+            void queryClient.invalidateQueries({ queryKey: QUERY_KEYS.snapshot });
+            break;
+          }
+          case 'settings_changed': {
+            const nextSettings = ev.data;
+            queryClient.setQueryData<SystemSnapshot | null | undefined>(
+              QUERY_KEYS.snapshot,
+              (prev) => (prev ? { ...prev, settings: nextSettings } : prev)
+            );
+            void syncTrayPreferences({
+              locale: useUIStore.getState().language,
+              firewallMode: nextSettings.firewall_mode,
+              windowsUpdateBlockEnabled: nextSettings.windows_update_block_enabled,
+            });
             break;
           }
           case 'activity_logged': {
@@ -272,9 +286,30 @@ export function useNetLockMutations() {
   };
 
   const setFirewallMode = useMutation({
+    mutationKey: ['netlock', 'set_firewall_mode'],
     mutationFn: (mode: FirewallMode) =>
       invokeIpc({ method: 'set_firewall_mode', params: { mode } }, 'firewall_state'),
     onSuccess: (res) => {
+      queryClient.setQueryData<SystemSnapshot | null | undefined>(
+        QUERY_KEYS.snapshot,
+        (prev) =>
+          prev
+            ? {
+                ...prev,
+                settings: {
+                  ...prev.settings,
+                  firewall_mode: res.data.firewall_mode,
+                  warp_dns_guard_enabled: res.data.warp_dns_guard_enabled,
+                  windows_update_block_enabled: res.data.windows_update_block_enabled,
+                },
+                engine_status: {
+                  ...prev.engine_status,
+                  wfp_filter_count: res.data.wfp_filter_count,
+                  wfp_active: res.data.firewall_mode !== 'paused' && res.data.wfp_filter_count > 0,
+                },
+              }
+            : prev
+      );
       void syncTrayPreferences({
         locale: language,
         firewallMode: res.data.firewall_mode,
@@ -288,6 +323,20 @@ export function useNetLockMutations() {
     mutationFn: (enabled: boolean) =>
       invokeIpc({ method: 'set_update_block', params: { enabled } }, 'update_block_result'),
     onSuccess: (res) => {
+      queryClient.setQueryData<SystemSnapshot | null | undefined>(
+        QUERY_KEYS.snapshot,
+        (prev) =>
+          prev
+            ? {
+                ...prev,
+                settings: {
+                  ...prev.settings,
+                  windows_update_block_enabled: res.data.enabled,
+                },
+                update_block_report: res.data,
+              }
+            : prev
+      );
       void syncTrayPreferences({
         locale: language,
         windowsUpdateBlockEnabled: res.data.enabled,
@@ -299,12 +348,53 @@ export function useNetLockMutations() {
   const setWarpDnsGuard = useMutation({
     mutationFn: (enabled: boolean) =>
       invokeIpc({ method: 'set_warp_dns_guard', params: { enabled } }, 'firewall_state'),
-    onSuccess: refreshAll,
+    onSuccess: (res) => {
+      queryClient.setQueryData<SystemSnapshot | null | undefined>(
+        QUERY_KEYS.snapshot,
+        (prev) =>
+          prev
+            ? {
+                ...prev,
+                settings: {
+                  ...prev.settings,
+                  firewall_mode: res.data.firewall_mode,
+                  warp_dns_guard_enabled: res.data.warp_dns_guard_enabled,
+                  windows_update_block_enabled: res.data.windows_update_block_enabled,
+                },
+                engine_status: {
+                  ...prev.engine_status,
+                  wfp_filter_count: res.data.wfp_filter_count,
+                },
+              }
+            : prev
+      );
+      refreshAll();
+    },
   });
 
   const panicReset = useMutation({
     mutationFn: () => invokeIpc({ method: 'panic_reset' }, 'panic_reset_result'),
     onSuccess: (res) => {
+      queryClient.setQueryData<SystemSnapshot | null | undefined>(
+        QUERY_KEYS.snapshot,
+        (prev) =>
+          prev
+            ? {
+                ...prev,
+                settings: {
+                  ...prev.settings,
+                  firewall_mode: res.data.firewall_mode,
+                  windows_update_block_enabled: res.data.windows_update_restored.enabled,
+                },
+                engine_status: {
+                  ...prev.engine_status,
+                  wfp_filter_count: res.data.filters_applied,
+                  wfp_active: res.data.filters_applied > 0,
+                },
+                update_block_report: res.data.windows_update_restored,
+              }
+            : prev
+      );
       void syncTrayPreferences({
         locale: language,
         firewallMode: res.data.firewall_mode,
