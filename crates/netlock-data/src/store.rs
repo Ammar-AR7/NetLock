@@ -269,8 +269,8 @@ impl SqliteStore {
         conn.execute(
             "INSERT INTO app_families(
                 id, name, publisher, publisher_verified, install_root,
-                icon_base64, action, download_kbps, upload_kbps, priority
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                icon_base64, action, download_kbps, upload_kbps, priority, is_system_group
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 publisher = excluded.publisher,
@@ -280,7 +280,8 @@ impl SqliteStore {
                 action = excluded.action,
                 download_kbps = excluded.download_kbps,
                 upload_kbps = excluded.upload_kbps,
-                priority = excluded.priority",
+                priority = excluded.priority,
+                is_system_group = excluded.is_system_group",
             &[
                 SqlParam::from(&family.id),
                 SqlParam::from(&family.name),
@@ -292,6 +293,7 @@ impl SqliteStore {
                 SqlParam::from(family.speed_limit.download_kbps),
                 SqlParam::from(family.speed_limit.upload_kbps),
                 SqlParam::from(&prio_s),
+                SqlParam::from(family.is_system_group),
             ],
         )?;
 
@@ -312,14 +314,14 @@ impl SqliteStore {
                     action, download_kbps, upload_kbps, priority,
                     grouping_reason_json, parent_exe_id, is_system_critical,
                     is_windows_update_component, discovery_source, process_role,
-                    partial_guardrail_note, first_seen_at, last_seen_at
+                    partial_guardrail_note, network_capable, first_seen_at, last_seen_at
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6,
                     ?7, ?8, ?9, ?10,
                     ?11, ?12, ?13, ?14,
                     ?15, ?16, ?17,
                     ?18, ?19, ?20,
-                    ?21, ?22, ?23
+                    ?21, ?22, ?23, ?24
                  )
                  ON CONFLICT(id) DO UPDATE SET
                     family_id = excluded.family_id,
@@ -342,6 +344,7 @@ impl SqliteStore {
                     discovery_source = excluded.discovery_source,
                     process_role = excluded.process_role,
                     partial_guardrail_note = excluded.partial_guardrail_note,
+                    network_capable = MAX(app_executables.network_capable, excluded.network_capable),
                     last_seen_at = excluded.last_seen_at",
                 &[
                     SqlParam::from(&exe.id),
@@ -365,6 +368,7 @@ impl SqliteStore {
                     SqlParam::from(&source_s),
                     SqlParam::from(&role_s),
                     SqlParam::from(exe.partial_guardrail_note.as_ref()),
+                    SqlParam::from(exe.network_capable),
                     SqlParam::from(&first_seen),
                     SqlParam::from(&last_seen),
                 ],
@@ -380,7 +384,7 @@ impl SqliteStore {
                     action, download_kbps, upload_kbps, priority,
                     grouping_reason_json, parent_exe_id, is_system_critical,
                     is_windows_update_component, discovery_source, process_role,
-                    partial_guardrail_note, first_seen_at, last_seen_at
+                    partial_guardrail_note, network_capable, first_seen_at, last_seen_at
              FROM app_executables
              WHERE family_id = ?1
              ORDER BY name COLLATE NOCASE ASC",
@@ -421,11 +425,31 @@ impl SqliteStore {
                 discovery_source,
                 process_role,
                 partial_guardrail_note: stmt.col_opt_str(20)?,
-                first_seen_at: parse_dt(&stmt.col_str(21)?)?,
-                last_seen_at: parse_dt(&stmt.col_str(22)?)?,
+                network_capable: stmt.col_bool(21)?,
+                first_seen_at: parse_dt(&stmt.col_str(22)?)?,
+                last_seen_at: parse_dt(&stmt.col_str(23)?)?,
             });
         }
         Ok(exes)
+    }
+
+    /// Marks `network_capable = 1` for an executable after runtime traffic/socket activity is observed.
+    /// Returns `true` if a row transitioned from `0` -> `1`.
+    pub fn promote_executable_network_capable(&self, app_id: &str) -> DomainResult<bool> {
+        let db = self.db.lock();
+        let mut stmt = db.prepare(
+            "SELECT 1 FROM app_executables WHERE id = ?1 AND network_capable = 0 LIMIT 1",
+        )?;
+        stmt.bind_all(&[SqlParam::from(app_id)])?;
+        let needs_promote = stmt.step_row()?;
+        drop(stmt);
+        if needs_promote {
+            db.execute(
+                "UPDATE app_executables SET network_capable = 1 WHERE id = ?1",
+                &[SqlParam::from(app_id)],
+            )?;
+        }
+        Ok(needs_promote)
     }
 }
 
@@ -434,9 +458,9 @@ impl RuleRepository for SqliteStore {
         let db = self.db.lock();
         let mut stmt = db.prepare(
             "SELECT id, name, publisher, publisher_verified, install_root,
-                    icon_base64, action, download_kbps, upload_kbps, priority
+                    icon_base64, action, download_kbps, upload_kbps, priority, is_system_group
              FROM app_families
-             ORDER BY name COLLATE NOCASE ASC",
+             ORDER BY is_system_group DESC, name COLLATE NOCASE ASC",
         )?;
         let mut raw_families = Vec::new();
         while stmt.step_row()? {
@@ -455,6 +479,7 @@ impl RuleRepository for SqliteStore {
                 },
                 executables: Vec::new(),
                 scoped_runtimes: Vec::new(),
+                is_system_group: stmt.col_bool(10)?,
             });
         }
         drop(stmt);
@@ -469,7 +494,7 @@ impl RuleRepository for SqliteStore {
         let db = self.db.lock();
         let mut stmt = db.prepare(
             "SELECT id, name, publisher, publisher_verified, install_root,
-                    icon_base64, action, download_kbps, upload_kbps, priority
+                    icon_base64, action, download_kbps, upload_kbps, priority, is_system_group
              FROM app_families WHERE id = ?1",
         )?;
         stmt.bind_all(&[SqlParam::from(family_id)])?;
@@ -491,6 +516,7 @@ impl RuleRepository for SqliteStore {
             },
             executables: Vec::new(),
             scoped_runtimes: Vec::new(),
+            is_system_group: stmt.col_bool(10)?,
         };
         drop(stmt);
         fam.executables = Self::load_executables_for_family(&db, &fam.id)?;

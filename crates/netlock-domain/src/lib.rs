@@ -35,6 +35,7 @@ mod tests {
             discovery_source: DiscoverySource::ProgramFiles,
             process_role: ProcessRole::default(),
             partial_guardrail_note: None,
+            network_capable: true,
             first_seen_at: now,
             last_seen_at: now,
         }
@@ -68,6 +69,7 @@ mod tests {
                 make_exe("grandchild_from_blocked", r"C:\Program Files\Acme\sub.exe", RuleAction::Inherit, Some("child_blocked")),
             ],
             scoped_runtimes: vec![],
+            is_system_group: false,
         };
 
         assert_eq!(family.effective_action_for("parent"), RuleAction::Allow);

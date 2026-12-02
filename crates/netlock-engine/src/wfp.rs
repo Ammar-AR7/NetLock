@@ -897,6 +897,7 @@ mod tests {
                     discovery_source: DiscoverySource::ProgramFiles,
                     process_role: netlock_domain::ProcessRole::Application,
                     partial_guardrail_note: None,
+                    network_capable: true,
                     first_seen_at: now,
                     last_seen_at: now,
                 },
@@ -922,11 +923,13 @@ mod tests {
                     discovery_source: DiscoverySource::ProgramFiles,
                     process_role: netlock_domain::ProcessRole::Helper,
                     partial_guardrail_note: None,
+                    network_capable: true,
                     first_seen_at: now,
                     last_seen_at: now,
                 },
             ],
             scoped_runtimes: vec![],
+            is_system_group: false,
         }
     }
 

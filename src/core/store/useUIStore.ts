@@ -35,11 +35,18 @@ export interface UIState {
   setFontFamily: (font: SupportedFontFamily) => void;
   applyColorPreset: (presetId: string) => void;
   setCustomAccentHex: (hex: string) => void;
+  commitCustomAccentHex: (hex: string) => void;
   setElementColor: (element: keyof CustomColorPalette, color: string) => void;
   addSwatch: (hex: string) => void;
   resetColorsToDefault: () => void;
   toggleSidebarCollapsed: () => void;
   setSidebarCollapsed: (collapsed: boolean) => void;
+}
+
+function normalizeHex6(hex: string): string | null {
+  const trimmed = hex.trim().toUpperCase();
+  const clean = trimmed.startsWith('#') ? trimmed : `#${trimmed}`;
+  return /^#[0-9A-F]{6}$/.test(clean) ? clean : null;
 }
 
 export const useUIStore = create<UIState>()(
@@ -60,7 +67,7 @@ export const useUIStore = create<UIState>()(
           if (theme === 'custom') {
             return {
               theme: 'custom',
-              customColors: ensureSmartPaletteContrast({ ...state.savedCustomPalette }),
+              customColors: ensureSmartPaletteContrast({ ...state.savedCustomPalette }, 'preserve'),
             };
           }
           const isDark = theme === 'dark';
@@ -111,11 +118,14 @@ export const useUIStore = create<UIState>()(
 
       setCustomAccentHex: (hex) =>
         set((state) => {
-          const clean = hex.trim().startsWith('#') ? hex.trim().toUpperCase() : `#${hex.trim().toUpperCase()}`;
-          if (!/^#[0-9A-F]{6}$/i.test(clean)) return state;
+          const clean = normalizeHex6(hex);
+          if (!clean) return state;
           const isDark = isDarkTheme(state.theme, state.customColors.canvasBg);
           const tinted = createTintedPalette(clean);
-          const nextPalette = isDark ? tinted.dark : tinted.light;
+          const nextPalette = {
+            ...(isDark ? tinted.dark : tinted.light),
+            primaryAccent: clean,
+          };
           return {
             primaryColor: clean,
             customColors: nextPalette,
@@ -123,12 +133,36 @@ export const useUIStore = create<UIState>()(
           };
         }),
 
+      commitCustomAccentHex: (hex) =>
+        set((state) => {
+          const clean = normalizeHex6(hex);
+          if (!clean) return state;
+          const isDark = isDarkTheme(state.theme, state.customColors.canvasBg);
+          const tinted = createTintedPalette(clean);
+          const nextPalette = {
+            ...(isDark ? tinted.dark : tinted.light),
+            primaryAccent: clean,
+          };
+          const nextSwatches = state.swatches.includes(clean)
+            ? state.swatches
+            : [clean, ...state.swatches].slice(0, 16);
+          return {
+            primaryColor: clean,
+            customColors: nextPalette,
+            savedCustomPalette: nextPalette,
+            swatches: nextSwatches,
+          };
+        }),
+
       setElementColor: (element, color) =>
         set((state) => {
+          const clean = normalizeHex6(color);
+          if (!clean) return state;
           const base = state.theme === 'custom' ? state.savedCustomPalette : state.customColors;
-          const updated = ensureSmartPaletteContrast({ ...base, [element]: color }, element);
+          const updated = ensureSmartPaletteContrast({ ...base, [element]: clean }, element);
           return {
             theme: 'custom',
+            primaryColor: element === 'primaryAccent' ? clean : state.primaryColor,
             customColors: updated,
             savedCustomPalette: updated,
           };
@@ -136,8 +170,8 @@ export const useUIStore = create<UIState>()(
 
       addSwatch: (hex) =>
         set((state) => {
-          const clean = hex.trim().toUpperCase();
-          if (!/^#[0-9A-F]{6}$/.test(clean) || state.swatches.includes(clean)) return state;
+          const clean = normalizeHex6(hex);
+          if (!clean || state.swatches.includes(clean)) return state;
           return { swatches: [clean, ...state.swatches].slice(0, 16) };
         }),
 
@@ -168,7 +202,7 @@ export const useUIStore = create<UIState>()(
 export function syncThemeDom(state: Pick<UIState, 'theme' | 'language' | 'fontSize' | 'fontFamily' | 'primaryColor' | 'customColors'>): void {
   if (typeof document === 'undefined') return;
   const root = document.documentElement;
-  const calibrated = ensureSmartPaletteContrast(state.customColors);
+  const calibrated = ensureSmartPaletteContrast(state.customColors, 'preserve');
   const dark = isDarkTheme(state.theme, calibrated.canvasBg);
 
   root.classList.toggle('dark', dark);

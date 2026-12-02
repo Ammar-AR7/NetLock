@@ -632,10 +632,12 @@ mod tests {
                         discovery_source: DiscoverySource::RunningProcess,
                         process_role: netlock_domain::ProcessRole::Application,
                         partial_guardrail_note: None,
+                        network_capable: true,
                         first_seen_at: now,
                         last_seen_at: now,
                     }],
                     scoped_runtimes: vec![],
+                    is_system_group: false,
                 }])
             }
         }
@@ -899,10 +901,12 @@ mod tests {
                         discovery_source: DiscoverySource::ProgramFiles,
                         process_role: ProcessRole::Application,
                         partial_guardrail_note: None,
+                        network_capable: true,
                         first_seen_at: now,
                         last_seen_at: now,
                     }],
                     scoped_runtimes: vec![],
+                    is_system_group: false,
                 })
                 .expect("seed family");
 
@@ -993,5 +997,75 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&tmp_db);
+    }
+
+    #[test]
+    fn build_snapshot_and_rule_updates_populate_live_running_pids() {
+        use netlock_domain::{AppExecutable, AppGroupingReason, DiscoverySource, ProcessRole, SpeedLimitRule};
+
+        let (coord, store, _fw) = build_test_coordinator();
+        let raw_exe = std::env::current_exe().expect("current test exe");
+        let self_exe = std::fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
+        let self_str = self_exe.to_string_lossy().into_owned();
+        let norm_self = netlock_domain::normalize_windows_path(&self_str);
+        let root = parent_folder(&norm_self);
+        let fam_id = stable_family_id(None, &root);
+        let exe_id = stable_app_id(&norm_self);
+        let now = Utc::now();
+
+        store
+            .upsert_family(&AppFamily {
+                id: fam_id.clone(),
+                name: "TestRunner".into(),
+                publisher: None,
+                publisher_verified: false,
+                install_root: root.clone(),
+                icon_base64: None,
+                action: RuleAction::Block,
+                speed_limit: SpeedLimitRule::default(),
+                executables: vec![AppExecutable {
+                    id: exe_id.clone(),
+                    family_id: fam_id.clone(),
+                    name: "test_runner.exe".into(),
+                    exe_path: norm_self,
+                    install_dir: root,
+                    publisher: None,
+                    publisher_verified: false,
+                    product_name: None,
+                    version: None,
+                    icon_base64: None,
+                    action: RuleAction::Block,
+                    speed_limit: SpeedLimitRule::default(),
+                    grouping_reason: AppGroupingReason::Root,
+                    parent_exe_id: None,
+                    is_running: false,
+                    active_pids: vec![],
+                    is_system_critical: false,
+                    is_windows_update_component: false,
+                    discovery_source: DiscoverySource::ProgramFiles,
+                    process_role: ProcessRole::Application,
+                    partial_guardrail_note: None,
+                    network_capable: false,
+                    first_seen_at: now,
+                    last_seen_at: now,
+                }],
+                scoped_runtimes: vec![],
+                is_system_group: false,
+            })
+            .expect("seed current process family");
+
+        let my_pid = std::process::id();
+        let snap = coord.build_snapshot().expect("build snapshot");
+        let snap_fam = snap.families.iter().find(|f| f.id == fam_id).expect("family in snapshot");
+        assert!(snap_fam.executables[0].is_running);
+        assert!(snap_fam.executables[0].active_pids.contains(&my_pid));
+        assert!(!snap_fam.executables[0].network_capable);
+
+        let updated = coord
+            .set_family_rule(&fam_id, RuleAction::Allow)
+            .expect("set family rule");
+        assert!(updated.executables[0].is_running);
+        assert!(updated.executables[0].active_pids.contains(&my_pid));
+        assert!(updated.executables[0].network_capable);
     }
 }

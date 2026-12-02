@@ -690,6 +690,63 @@ fn sample_active_sockets(state: &SharedTrafficState) -> (HashMap<String, u32>, V
     (counts, attempts)
 }
 
+/// Captures active non-loopback TCP/UDP owning PIDs for transient-process exceptions.
+pub fn active_socket_pids() -> HashSet<u32> {
+    let mut pids = HashSet::new();
+    unsafe {
+        let mut sz = 0u32;
+        let _ = GetExtendedTcpTable(None, &mut sz, false, AF_INET.0 as u32, TCP_TABLE_OWNER_PID_ALL, 0);
+        if sz > 0 {
+            let mut buf = vec![0u8; sz as usize];
+            if GetExtendedTcpTable(
+                Some(buf.as_mut_ptr().cast()),
+                &mut sz,
+                false,
+                AF_INET.0 as u32,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            ) == 0
+            {
+                let table = &*(buf.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>());
+                let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+                for row in rows {
+                    let local_ip = Ipv4Addr::from(row.dwLocalAddr.to_be());
+                    let remote_ip = Ipv4Addr::from(row.dwRemoteAddr.to_be());
+                    if !local_ip.is_loopback() && !remote_ip.is_loopback() && !remote_ip.is_unspecified() {
+                        pids.insert(row.dwOwningPid);
+                    }
+                }
+            }
+        }
+
+        let mut sz6 = 0u32;
+        let _ = GetExtendedTcpTable(None, &mut sz6, false, AF_INET6.0 as u32, TCP_TABLE_OWNER_PID_ALL, 0);
+        if sz6 > 0 {
+            let mut buf = vec![0u8; sz6 as usize];
+            if GetExtendedTcpTable(
+                Some(buf.as_mut_ptr().cast()),
+                &mut sz6,
+                false,
+                AF_INET6.0 as u32,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            ) == 0
+            {
+                let table = &*(buf.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>());
+                let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+                for row in rows {
+                    let local_ip = Ipv6Addr::from(row.ucLocalAddr);
+                    let remote_ip = Ipv6Addr::from(row.ucRemoteAddr);
+                    if !is_loopback_v6(local_ip) && !is_loopback_v6(remote_ip) && !remote_ip.is_unspecified() {
+                        pids.insert(row.dwOwningPid);
+                    }
+                }
+            }
+        }
+    }
+    pids
+}
+
 fn build_etw_properties_buffer(session_name_wide: &[u16]) -> Vec<u8> {
     let props_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
     let name_bytes = session_name_wide.len() * 2;

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BellRing,
+  Check,
   CheckCircle2,
   Lock,
   Palette,
@@ -12,10 +13,12 @@ import {
   Trash2,
   Wrench,
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { Badge } from '@/components/ui/Badge';
 import { NetLockLogo } from '@/components/brand/NetLockLogo';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
+import { ColorPickerPopover } from '@/components/ui/ColorPickerPopover';
 import { ConfirmModal } from '@/components/ui/ConfirmModal';
 import { Input } from '@/components/ui/Input';
 import { PageIntroBanner } from '@/components/ui/PageIntroBanner';
@@ -117,17 +120,38 @@ const BASELINE_GUARDRAILS: CoreGuardrail[] = [
 
 export const SettingsPage: React.FC = () => {
   const { t, language } = useTranslation();
-  const ui = useUIStore();
+  const ui = useUIStore(
+    useShallow((s) => ({
+      theme: s.theme,
+      language: s.language,
+      fontSize: s.fontSize,
+      fontFamily: s.fontFamily,
+      primaryColor: s.primaryColor,
+      customColors: s.customColors,
+      swatches: s.swatches,
+      setTheme: s.setTheme,
+      setLanguage: s.setLanguage,
+      setFontSize: s.setFontSize,
+      setFontFamily: s.setFontFamily,
+      applyColorPreset: s.applyColorPreset,
+      setCustomAccentHex: s.setCustomAccentHex,
+      commitCustomAccentHex: s.commitCustomAccentHex,
+      setElementColor: s.setElementColor,
+      resetColorsToDefault: s.resetColorsToDefault,
+    }))
+  );
   const hostStatus = useHostStatusQuery();
   const connected = hostStatus.data?.connection.connected ?? false;
   const snapshotQuery = useSnapshotQuery(connected);
   const { updateSettings } = useNetLockMutations();
 
   const [hexInput, setHexInput] = useState(ui.customColors.primaryAccent);
+  const [colorSaved, setColorSaved] = useState(false);
   const [svcFeedback, setSvcFeedback] = useState<string | null>(null);
   const [svcBusy, setSvcBusy] = useState(false);
   const [fullUninstallOpen, setFullUninstallOpen] = useState(false);
   const appearanceSyncTimerRef = useRef<number | null>(null);
+  const colorSavedTimerRef = useRef<number | null>(null);
   const latestSettingsRef = useRef(snapshotQuery.data?.settings);
   latestSettingsRef.current = snapshotQuery.data?.settings;
 
@@ -136,11 +160,29 @@ export const SettingsPage: React.FC = () => {
   const engineStatus = snapshotQuery.data?.engine_status;
 
   useEffect(() => {
+    setHexInput(ui.customColors.primaryAccent);
+  }, [ui.customColors.primaryAccent]);
+
+  useEffect(() => {
     return () => {
       if (appearanceSyncTimerRef.current !== null) {
         window.clearTimeout(appearanceSyncTimerRef.current);
       }
+      if (colorSavedTimerRef.current !== null) {
+        window.clearTimeout(colorSavedTimerRef.current);
+      }
     };
+  }, []);
+
+  const flashColorSaved = useCallback(() => {
+    setColorSaved(true);
+    if (colorSavedTimerRef.current !== null) {
+      window.clearTimeout(colorSavedTimerRef.current);
+    }
+    colorSavedTimerRef.current = window.setTimeout(() => {
+      colorSavedTimerRef.current = null;
+      setColorSaved(false);
+    }, 2000);
   }, []);
 
   const syncServiceAppearance = useCallback(
@@ -218,7 +260,7 @@ export const SettingsPage: React.FC = () => {
       <Card className="p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3">
         <NetLockLogo variant="horizontal" size={42} />
         <div className="flex items-center gap-2">
-          <Badge variant="primary">v1.0.2</Badge>
+          <Badge variant="primary">v1.0.3</Badge>
           <Badge variant={connected ? 'success' : 'warning'}>
             {connected ? t.serviceConnectedBadge : t.serviceOfflineBadge}
           </Badge>
@@ -238,7 +280,13 @@ export const SettingsPage: React.FC = () => {
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {colorSaved && (
+              <Badge variant="success" className="gap-1">
+                <Check className="w-3 h-3" />
+                <span>{t.colorSavedBadge}</span>
+              </Badge>
+            )}
             <Badge variant="success">
               {t.contrastBadge}: {contrastReport.grade} ({contrastReport.titleRatio}:1)
             </Badge>
@@ -248,6 +296,8 @@ export const SettingsPage: React.FC = () => {
               onClick={() => {
                 ui.resetColorsToDefault();
                 setHexInput('#0EA5E9');
+                syncServiceAppearance(ui.language, ui.theme, 'sky');
+                flashColorSaved();
               }}
             >
               <RotateCcw className="w-3.5 h-3.5" />
@@ -390,16 +440,17 @@ export const SettingsPage: React.FC = () => {
               {t.customHexLabel}
             </label>
             <div className="flex items-center gap-2">
-              <input
-                type="color"
-                value={ui.customColors.primaryAccent}
-                onChange={(e) => {
-                  const val = e.target.value.toUpperCase();
+              <ColorPickerPopover
+                color={ui.customColors.primaryAccent}
+                cssVarPreview="--primary-color"
+                swatches={ui.swatches}
+                label={t.customHexLabel}
+                onChangeComplete={(val) => {
                   setHexInput(val);
-                  ui.setCustomAccentHex(val);
-                  syncServiceAppearance(ui.language, ui.theme, val, 300);
+                  ui.commitCustomAccentHex(val);
+                  syncServiceAppearance(ui.language, ui.theme, val);
+                  flashColorSaved();
                 }}
-                className="w-11 h-10 rounded-xl border border-[var(--surface-border)] bg-transparent cursor-pointer shrink-0"
               />
               <Input
                 dir="ltr"
@@ -413,6 +464,7 @@ export const SettingsPage: React.FC = () => {
                       : `#${val.trim().toUpperCase()}`;
                     ui.setCustomAccentHex(normalized);
                     syncServiceAppearance(ui.language, ui.theme, normalized, 300);
+                    flashColorSaved();
                   }
                 }}
                 placeholder="#0EA5E9"
@@ -428,8 +480,13 @@ export const SettingsPage: React.FC = () => {
                     setHexInput(hex);
                     ui.setCustomAccentHex(hex);
                     syncServiceAppearance(ui.language, ui.theme, hex);
+                    flashColorSaved();
                   }}
-                  className="w-6 h-6 rounded-full border border-white/20 transition-transform hover:scale-110"
+                  className={`w-6 h-6 rounded-full border transition-transform hover:scale-110 ${
+                    hex.toUpperCase() === ui.customColors.primaryAccent.toUpperCase()
+                      ? 'border-white ring-2 ring-[var(--primary-color)]'
+                      : 'border-white/20'
+                  }`}
                   style={{ backgroundColor: hex }}
                 />
               ))}
@@ -443,25 +500,30 @@ export const SettingsPage: React.FC = () => {
             <div className="grid grid-cols-3 gap-2 text-xs">
               {(
                 [
-                  ['canvasBg', t.canvasBgLabel],
-                  ['cardBg', t.cardBgLabel],
-                  ['cardBorder', t.cardBorderLabel],
+                  ['canvasBg', t.canvasBgLabel, '--background'],
+                  ['cardBg', t.cardBgLabel, '--surface-card'],
+                  ['cardBorder', t.cardBorderLabel, '--surface-border'],
                 ] as const
-              ).map(([field, label]) => (
-                <label
+              ).map(([field, label, cssVar]) => (
+                <div
                   key={field}
-                  className="flex flex-col items-center gap-1.5 rounded-xl border border-[var(--surface-border)] p-2.5 cursor-pointer hover:bg-slate-500/5"
+                  className="flex flex-col items-center gap-1.5 rounded-xl border border-[var(--surface-border)] p-2.5 hover:bg-slate-500/5"
                 >
-                  <input
-                    type="color"
-                    value={ui.customColors[field]}
-                    onChange={(e) => ui.setElementColor(field, e.target.value.toUpperCase())}
-                    className="w-8 h-8 rounded-lg border-0 bg-transparent cursor-pointer"
+                  <ColorPickerPopover
+                    color={ui.customColors[field]}
+                    cssVarPreview={cssVar}
+                    label={label}
+                    triggerSize="sm"
+                    onChangeComplete={(hex) => {
+                      ui.setElementColor(field, hex);
+                      syncServiceAppearance(ui.language, 'custom', ui.customColors.primaryAccent);
+                      flashColorSaved();
+                    }}
                   />
                   <span className="text-[11px] font-semibold text-center truncate w-full">
                     {label}
                   </span>
-                </label>
+                </div>
               ))}
             </div>
           </div>

@@ -7,11 +7,12 @@ pub mod wfp;
 pub mod win_utils;
 
 pub use app_discovery::{
-    DiscoveredCandidate, WindowsAppDiscovery, canonical_install_root, classify_process_role,
-    compute_scoped_runtimes_for_families, group_executables_into_families,
-    is_os_infrastructure_exe, is_shared_runtime_exe, snapshot_running_processes,
+    DiscoveredCandidate, WINDOWS_SYSTEM_FAMILY_ID, WindowsAppDiscovery, canonical_install_root,
+    classify_process_role, compute_scoped_runtimes_for_families, detect_pe_network_capability,
+    group_executables_into_families, is_os_infrastructure_exe, is_shared_runtime_exe,
+    is_transient_artifact_path, snapshot_running_processes,
 };
-pub use etw_traffic::{OutboundAttemptEvent, SystemTrafficMonitor};
+pub use etw_traffic::{OutboundAttemptEvent, SystemTrafficMonitor, active_socket_pids};
 pub use network_profiles::{
     AdapterCounters, adapter_priority_score, enumerate_adapters, is_virtual_adapter,
     pick_primary_adapter, resolve_profile_for_adapter,

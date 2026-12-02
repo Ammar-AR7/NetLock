@@ -116,6 +116,10 @@ pub struct ScopedRuntimeUsage {
     pub pid_conflict_with_blocked_parent: bool,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Individual executable node inside an AppFamily tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppExecutable {
@@ -143,6 +147,8 @@ pub struct AppExecutable {
     pub process_role: ProcessRole,
     #[serde(default)]
     pub partial_guardrail_note: Option<String>,
+    #[serde(default = "default_true")]
+    pub network_capable: bool,
     pub first_seen_at: DateTime<Utc>,
     pub last_seen_at: DateTime<Utc>,
 }
@@ -162,6 +168,8 @@ pub struct AppFamily {
     pub executables: Vec<AppExecutable>,
     #[serde(default)]
     pub scoped_runtimes: Vec<ScopedRuntimeUsage>,
+    #[serde(default)]
+    pub is_system_group: bool,
 }
 
 impl AppFamily {

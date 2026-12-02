@@ -220,20 +220,20 @@ export function ensureContrastColor(
 
 export function ensureSmartPaletteContrast(
   palette: CustomColorPalette,
-  changedElement?: keyof CustomColorPalette
+  changedElement?: keyof CustomColorPalette | 'preserve'
 ): CustomColorPalette {
   const next: CustomColorPalette = { ...palette };
-  const canvasRgb = parseHexRgb(next.canvasBg, { r: 9, g: 13, b: 22 });
-  const canvasHsl = getHsl(canvasRgb.r, canvasRgb.g, canvasRgb.b);
-  const canvasLum = calculateLuminance(next.canvasBg);
-  const isCanvasDark = canvasLum < 0.5;
+  const preserveExactUserColors = changedElement !== undefined;
 
-  const cardRgbInitial = parseHexRgb(next.cardBg, { r: 17, g: 24, b: 39 });
-  const cardHslInitial = getHsl(cardRgbInitial.r, cardRgbInitial.g, cardRgbInitial.b);
-  const cardLumInitial = calculateLuminance(next.cardBg);
-  const isCardDarkInitial = cardLumInitial < 0.5;
+  if (!preserveExactUserColors) {
+    const canvasRgb = parseHexRgb(next.canvasBg, { r: 9, g: 13, b: 22 });
+    const canvasHsl = getHsl(canvasRgb.r, canvasRgb.g, canvasRgb.b);
+    const canvasLum = calculateLuminance(next.canvasBg);
+    const isCanvasDark = canvasLum < 0.5;
 
-  if (changedElement === 'canvasBg') {
+    const cardLumInitial = calculateLuminance(next.cardBg);
+    const isCardDarkInitial = cardLumInitial < 0.5;
+
     const polarityMismatch =
       isCanvasDark !== isCardDarkInitial && Math.abs(canvasLum - cardLumInitial) > 0.38;
     const tooClose =
@@ -254,57 +254,38 @@ export function ensureSmartPaletteContrast(
         next.cardBg = hslToHex(canvasHsl.h, Math.min(0.25, canvasHsl.s * 0.45), targetCardL);
       }
     }
-  } else if (changedElement === 'cardBg') {
-    const tooClose =
-      Math.abs(canvasLum - cardLumInitial) < 0.015 &&
-      getContrastRatio(next.canvasBg, next.cardBg) < 1.04;
-    if (tooClose) {
-      const nudgedL = isCardDarkInitial
-        ? Math.min(0.35, cardHslInitial.l + 0.04)
-        : cardHslInitial.l > 0.95
-          ? cardHslInitial.l - 0.035
-          : Math.min(0.995, cardHslInitial.l + 0.035);
-      next.cardBg = hslToHex(cardHslInitial.h, cardHslInitial.s, nudgedL);
+
+    const cardRgb = parseHexRgb(next.cardBg);
+    const cardHsl = getHsl(cardRgb.r, cardRgb.g, cardRgb.b);
+    const isSurfaceDark = calculateLuminance(next.cardBg) < 0.5;
+
+    const borderLum = calculateLuminance(next.cardBorder);
+    const borderContrastWithCard = getContrastRatio(next.cardBorder, next.cardBg);
+    const isBorderInvalidPolarity =
+      (!isSurfaceDark && borderLum < 0.45) || (isSurfaceDark && borderLum > 0.72);
+    const isBorderInvisible = borderContrastWithCard < 1.12;
+
+    if (isBorderInvalidPolarity || isBorderInvisible) {
+      if (isSurfaceDark) {
+        const borderL = Math.min(0.34, Math.max(0.15, cardHsl.l + 0.075));
+        next.cardBorder = hslToHex(
+          cardHsl.h,
+          Math.min(0.52, Math.max(0.2, cardHsl.s * 1.1)),
+          borderL
+        );
+      } else {
+        const borderL = Math.max(0.76, Math.min(0.9, cardHsl.l - 0.1));
+        next.cardBorder = hslToHex(
+          cardHsl.h,
+          Math.min(0.42, Math.max(0.16, cardHsl.s * 1.15)),
+          borderL
+        );
+      }
     }
   }
 
-  const cardRgb = parseHexRgb(next.cardBg);
-  const cardHsl = getHsl(cardRgb.r, cardRgb.g, cardRgb.b);
-  const isSurfaceDark = calculateLuminance(next.cardBg) < 0.5;
-
-  const borderLum = calculateLuminance(next.cardBorder);
-  const borderContrastWithCard = getContrastRatio(next.cardBorder, next.cardBg);
-  const isBorderInvalidPolarity =
-    (!isSurfaceDark && borderLum < 0.45) || (isSurfaceDark && borderLum > 0.72);
-  const isBorderInvisible = borderContrastWithCard < 1.12;
-
-  if (
-    changedElement === 'canvasBg' ||
-    changedElement === 'cardBg' ||
-    isBorderInvalidPolarity ||
-    isBorderInvisible
-  ) {
-    if (isSurfaceDark) {
-      const borderL = Math.min(0.34, Math.max(0.15, cardHsl.l + 0.075));
-      next.cardBorder = hslToHex(
-        cardHsl.h,
-        Math.min(0.52, Math.max(0.2, cardHsl.s * 1.1)),
-        borderL
-      );
-    } else {
-      const borderL = Math.max(0.76, Math.min(0.9, cardHsl.l - 0.1));
-      next.cardBorder = hslToHex(
-        cardHsl.h,
-        Math.min(0.42, Math.max(0.16, cardHsl.s * 1.15)),
-        borderL
-      );
-    }
-  }
-
-  if (getContrastRatio(next.primaryAccent, next.cardBg) < 2.15) {
-    next.primaryAccent = ensureContrastColor(next.primaryAccent, next.cardBg, 2.6, next.canvasBg);
-  }
-
+  // Always preserve exact user-chosen primaryAccent, canvasBg, cardBg, and cardBorder when changedElement is set;
+  // only calibrate foreground text colors so headings and labels stay readable.
   next.titleColor = ensureContrastColor(next.titleColor, next.cardBg, 4.5, next.canvasBg);
   next.mutedColor = ensureContrastColor(next.mutedColor, next.cardBg, 3.2, next.canvasBg);
 
@@ -331,26 +312,29 @@ export function createTintedPalette(
   const lightTitleColor = hslToHex(h, Math.min(0.35, Math.max(0.15, s * 0.3)), 0.1);
   const lightMutedColor = hslToHex(h, Math.min(0.32, Math.max(0.16, s * 0.35)), 0.34);
 
-  const darkAccent = ensureContrastColor(normalizedAccent, darkCardBg, 2.8, darkCanvasBg);
-  const lightAccent = ensureContrastColor(normalizedAccent, lightCardBg, 2.4, lightCanvasBg);
-
   return {
-    light: ensureSmartPaletteContrast({
-      canvasBg: lightCanvasBg,
-      cardBg: lightCardBg,
-      cardBorder: lightCardBorder,
-      titleColor: lightTitleColor,
-      mutedColor: lightMutedColor,
-      primaryAccent: lightAccent,
-    }),
-    dark: ensureSmartPaletteContrast({
-      canvasBg: darkCanvasBg,
-      cardBg: darkCardBg,
-      cardBorder: darkCardBorder,
-      titleColor: darkTitleColor,
-      mutedColor: darkMutedColor,
-      primaryAccent: darkAccent,
-    }),
+    light: ensureSmartPaletteContrast(
+      {
+        canvasBg: lightCanvasBg,
+        cardBg: lightCardBg,
+        cardBorder: lightCardBorder,
+        titleColor: lightTitleColor,
+        mutedColor: lightMutedColor,
+        primaryAccent: normalizedAccent,
+      },
+      'preserve'
+    ),
+    dark: ensureSmartPaletteContrast(
+      {
+        canvasBg: darkCanvasBg,
+        cardBg: darkCardBg,
+        cardBorder: darkCardBorder,
+        titleColor: darkTitleColor,
+        mutedColor: darkMutedColor,
+        primaryAccent: normalizedAccent,
+      },
+      'preserve'
+    ),
   };
 }
 

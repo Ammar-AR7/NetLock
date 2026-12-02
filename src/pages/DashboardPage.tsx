@@ -31,7 +31,9 @@ import {
 } from '@/core/query/useNetLockData';
 import { useTelemetryStore } from '@/core/store/useTelemetryStore';
 import { formatBytes, formatSpeedBps } from '@/core/utils/format';
-import type { AppFamily, AppPeriodUsage, UsageSummaryPayload } from '@/types/ipc';
+import type { AppFamily, AppPeriodUsage, AppTrafficStats, UsageSummaryPayload } from '@/types/ipc';
+
+const EMPTY_TELEMETRY_APPS: AppTrafficStats[] = [];
 
 type AppFilter = 'all' | 'running' | 'allowed' | 'blocked' | 'limited';
 
@@ -112,11 +114,15 @@ export const DashboardPage: React.FC = () => {
 
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<AppFilter>('all');
+  const [showAllTools, setShowAllTools] = useState(false);
   const [expandedFamilies, setExpandedFamilies] = useState<Record<string, boolean>>({});
   const [manualInputOpen, setManualInputOpen] = useState(false);
   const [manualPath, setManualPath] = useState('');
   const [timeRange, setTimeRange] = useState<TimeRangeSelection>(createDefaultTimeRange);
   const [inspectingFamily, setInspectingFamily] = useState<AppFamily | null>(null);
+  const liveTelemetryApps = useTelemetryStore((s) =>
+    filter === 'running' ? s.apps : EMPTY_TELEMETRY_APPS
+  );
 
   const resolvedWindow = useMemo(
     () => resolveTimeRangeWindow(timeRange, language),
@@ -140,6 +146,31 @@ export const DashboardPage: React.FC = () => {
   }, [usageSummaryQuery.data]);
 
   const families = snapshotQuery.data?.families ?? [];
+  const snapshotTrafficStats = snapshotQuery.data?.traffic_stats;
+
+  // Build active app IDs from live telemetry (when Running filter is active) and snapshot traffic stats.
+  const activeLiveAppIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (filter === 'running') {
+      for (const st of liveTelemetryApps) {
+        if (st.active_connections > 0 || st.upload_bps > 0 || st.download_bps > 0) {
+          ids.add(st.app_id);
+        }
+      }
+    }
+    for (const st of snapshotTrafficStats ?? []) {
+      if (
+        st.active_connections > 0 ||
+        st.upload_bps > 0 ||
+        st.download_bps > 0 ||
+        st.upload_bytes_total > 0 ||
+        st.download_bytes_total > 0
+      ) {
+        ids.add(st.app_id);
+      }
+    }
+    return ids;
+  }, [filter, liveTelemetryApps, snapshotTrafficStats]);
 
   const ruleCounts = useMemo(() => {
     let allowed = 0;
@@ -151,19 +182,50 @@ export const DashboardPage: React.FC = () => {
     return { allowed, blocked };
   }, [families]);
 
-  const filteredFamilies = useMemo(() => {
+  const { filteredFamilies, hiddenNonNetworkCount } = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return families.filter((fam) => {
-      if (filter === 'running' && !fam.executables.some((e) => e.is_running)) return false;
+    let hiddenCount = 0;
+
+    const list = families.filter((fam) => {
+      if (filter === 'running') {
+        const isRunningFamily =
+          fam.executables.some((e) => e.is_running || activeLiveAppIds.has(e.id)) ||
+          (fam.scoped_runtimes?.some((rt) => rt.active_pids.length > 0) ?? false);
+        if (!isRunningFamily) return false;
+      }
       if (filter === 'allowed' && fam.action !== 'allow') return false;
       if (filter === 'blocked' && fam.action !== 'block') return false;
-      if (
-        filter === 'limited' &&
-        !fam.speed_limit.download_kbps &&
-        !fam.speed_limit.upload_kbps &&
-        !fam.executables.some((e) => e.speed_limit.download_kbps || e.speed_limit.upload_kbps)
-      ) {
-        return false;
+      if (filter === 'limited') {
+        const famHasLimit =
+          Boolean(fam.speed_limit.download_kbps || fam.speed_limit.upload_kbps) ||
+          fam.speed_limit.priority !== 'normal' ||
+          fam.executables.some(
+            (e) =>
+              Boolean(e.speed_limit.download_kbps || e.speed_limit.upload_kbps) ||
+              e.speed_limit.priority !== 'normal'
+          );
+        if (!famHasLimit) return false;
+      }
+
+      if (!q && filter === 'all') {
+        const isEssentialOrNetwork =
+          Boolean(fam.is_system_group) ||
+          fam.action === 'allow' ||
+          fam.speed_limit.priority !== 'normal' ||
+          Boolean(fam.speed_limit.download_kbps || fam.speed_limit.upload_kbps) ||
+          fam.executables.some(
+            (e) =>
+              (e.network_capable ?? true) ||
+              e.is_running ||
+              e.action === 'allow' ||
+              e.speed_limit.priority !== 'normal' ||
+              Boolean(e.speed_limit.download_kbps || e.speed_limit.upload_kbps) ||
+              activeLiveAppIds.has(e.id)
+          );
+        if (!isEssentialOrNetwork) {
+          hiddenCount += 1;
+          if (!showAllTools) return false;
+        }
       }
 
       if (!q) return true;
@@ -186,7 +248,9 @@ export const DashboardPage: React.FC = () => {
         ) ?? false
       );
     });
-  }, [families, filter, search]);
+
+    return { filteredFamilies: list, hiddenNonNetworkCount: hiddenCount };
+  }, [families, filter, search, showAllTools, activeLiveAppIds]);
 
   const effectiveExpandedFamilies = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -358,24 +422,46 @@ export const DashboardPage: React.FC = () => {
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
-          {filterChips.map((chip) => {
-            const active = filter === chip.id;
-            return (
-              <button
-                key={chip.id}
-                type="button"
-                onClick={() => setFilter(chip.id)}
-                className={`px-3 py-1 rounded-full text-xs font-bold border transition-all ${
-                  active
-                    ? 'bg-[var(--primary-color)] text-[var(--color-primary-foreground)] border-transparent shadow-sm'
-                    : 'border-[var(--surface-border)] text-[var(--muted-text)] hover:text-[var(--foreground)] hover:bg-slate-500/10'
-                }`}
-              >
-                {chip.label}
-              </button>
-            );
-          })}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {filterChips.map((chip) => {
+              const active = filter === chip.id;
+              return (
+                <button
+                  key={chip.id}
+                  type="button"
+                  onClick={() => {
+                    setFilter(chip.id);
+                    if (chip.id === 'running' && connected) {
+                      void snapshotQuery.refetch();
+                    }
+                  }}
+                  className={`px-3 py-1 rounded-full text-xs font-bold border transition-all ${
+                    active
+                      ? 'bg-[var(--primary-color)] text-[var(--color-primary-foreground)] border-transparent shadow-sm'
+                      : 'border-[var(--surface-border)] text-[var(--muted-text)] hover:text-[var(--foreground)] hover:bg-slate-500/10'
+                  }`}
+                >
+                  {chip.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {filter === 'all' && !search.trim() && (
+            <button
+              type="button"
+              onClick={() => setShowAllTools((prev) => !prev)}
+              className={`px-3 py-1 rounded-full text-xs font-bold border transition-all ${
+                !showAllTools
+                  ? 'border-[var(--primary-color)]/45 bg-[var(--primary-soft)] text-[var(--primary-color)]'
+                  : 'border-[var(--surface-border)] text-[var(--muted-text)] hover:text-[var(--foreground)] hover:bg-slate-500/10'
+              }`}
+            >
+              {showAllTools ? t.filterShowAllTools : t.filterEssential}
+              {hiddenNonNetworkCount > 0 ? ` (${hiddenNonNetworkCount})` : ''}
+            </button>
+          )}
         </div>
 
         {manualInputOpen && (

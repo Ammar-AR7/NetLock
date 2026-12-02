@@ -45,6 +45,7 @@ export const AnalyticsPage: React.FC = () => {
   const [timeRange, setTimeRange] = useState<TimeRangeSelection>(createDefaultTimeRange);
   const [selectedAppId, setSelectedAppId] = useState<string>('');
   const [selectedProfileId, setSelectedProfileId] = useState<string>('');
+  const [topProfileId, setTopProfileId] = useState<string>('');
   const [eventFilter, setEventFilter] = useState<ActivityEventKind | null>(null);
   const [showSecondaryAdapters, setShowSecondaryAdapters] = useState(false);
   const [inspectingFamily, setInspectingFamily] = useState<AppFamily | null>(null);
@@ -60,6 +61,14 @@ export const AnalyticsPage: React.FC = () => {
     resolvedWindow.endIso,
     selectedProfileId || null,
     selectedAppId || null
+  );
+  const topWindowStart = resolvedWindow.isLive ? '2020-01-01T00:00:00.000Z' : resolvedWindow.startIso;
+  const topProfileSummaryQuery = useUsageSummaryQuery(
+    connected && topProfileId !== '',
+    topWindowStart,
+    resolvedWindow.endIso,
+    topProfileId || null,
+    null
   );
   const logsQuery = useActivityLogsQuery(connected, eventFilter);
 
@@ -154,6 +163,31 @@ export const AnalyticsPage: React.FC = () => {
       byKey.set(key, existing);
     };
 
+    if (topProfileId !== '') {
+      for (const p of topProfileSummaryQuery.data?.per_app ?? []) {
+        const fam = famByExeId.get(p.app_id) ?? null;
+        const exeName = fam?.executables.find((e) => e.id === p.app_id)?.name ?? p.app_id;
+        const key = fam?.id ?? p.app_id;
+        upsert(
+          key,
+          fam?.name ?? exeName,
+          fam,
+          0,
+          0,
+          p.download_bytes,
+          p.upload_bytes,
+          0,
+          p.first_bucket_at,
+          p.last_bucket_at
+        );
+      }
+
+      return Array.from(byKey.values())
+        .filter((item) => item.totalBytes > 0)
+        .sort((a, b) => b.totalBytes - a.totalBytes)
+        .slice(0, 50);
+    }
+
     for (const st of liveStats) {
       liveSeenIds.add(st.app_id);
       const normPath = st.exe_path.trim().toLowerCase();
@@ -213,7 +247,14 @@ export const AnalyticsPage: React.FC = () => {
         return b.downloadBps + b.uploadBps - (a.downloadBps + a.uploadBps);
       })
       .slice(0, 50);
-  }, [snapshotQuery.data, telemetryApps, summaryQuery.data, resolvedWindow.isLive]);
+  }, [
+    snapshotQuery.data,
+    telemetryApps,
+    summaryQuery.data,
+    topProfileSummaryQuery.data,
+    topProfileId,
+    resolvedWindow.isLive,
+  ]);
 
   const maxConsumerBytes = Math.max(1, ...topConsumers.map((c) => c.totalBytes));
   const rawNetworks =
@@ -334,12 +375,27 @@ export const AnalyticsPage: React.FC = () => {
       {/* Top Consumers & Network Interfaces */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
         <Card className="p-4 sm:p-5 space-y-3 min-w-0">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <BarChart3 className="w-4 h-4 text-[var(--primary-color)]" />
-              <h3 className="text-sm font-bold">{t.topConsumersTitle}</h3>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <BarChart3 className="w-4 h-4 text-[var(--primary-color)] shrink-0" />
+              <h3 className="text-sm font-bold truncate">{t.topConsumersTitle}</h3>
             </div>
-            <Badge variant="neutral">{resolvedWindow.isLive ? t.timeRangeLive : resolvedWindow.durationLabel}</Badge>
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label={t.topConsumersProfileLabel}
+                value={topProfileId}
+                onChange={(e) => setTopProfileId(e.target.value)}
+                className="h-8 max-w-[180px] rounded-xl border border-[var(--surface-border)] bg-[var(--surface-card)] px-2.5 text-[11px] font-semibold text-[var(--foreground)]"
+              >
+                <option value="">{t.topConsumersAllProfiles}</option>
+                {(snapshotQuery.data?.network_profiles ?? []).map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+              <Badge variant="neutral">{resolvedWindow.isLive ? t.timeRangeLive : resolvedWindow.durationLabel}</Badge>
+            </div>
           </div>
           {topConsumers.length === 0 ? (
             <p className="text-xs text-[var(--muted-text)] py-4">{t.noAppsMatch}</p>
@@ -416,11 +472,11 @@ export const AnalyticsPage: React.FC = () => {
 
                     <div className="h-2 rounded-full bg-slate-500/15 overflow-hidden flex">
                       <div
-                        className="h-full bg-emerald-500 transition-all"
+                        className="h-full bg-emerald-500"
                         style={{ width: `${Math.max(item.downloadBytes > 0 ? 2 : 0, dlPct)}%` }}
                       />
                       <div
-                        className="h-full bg-orange-500 transition-all"
+                        className="h-full bg-orange-500"
                         style={{ width: `${Math.max(item.uploadBytes > 0 ? 2 : 0, ulPct)}%` }}
                       />
                     </div>

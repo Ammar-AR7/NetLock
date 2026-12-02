@@ -1880,7 +1880,7 @@ dependencies = [
 
 [[package]]
 name = "netlock"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "chrono",
  "netlock-domain",
@@ -1899,7 +1899,7 @@ dependencies = [
 
 [[package]]
 name = "netlock-domain"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "chrono",
  "hex",
@@ -1911,7 +1911,7 @@ dependencies = [
 
 [[package]]
 name = "netlock-ipc"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "chrono",
  "netlock-domain",

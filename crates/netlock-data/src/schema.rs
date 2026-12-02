@@ -18,7 +18,8 @@ CREATE TABLE IF NOT EXISTS app_families (
     action TEXT NOT NULL,
     download_kbps INTEGER,
     upload_kbps INTEGER,
-    priority TEXT NOT NULL DEFAULT 'normal'
+    priority TEXT NOT NULL DEFAULT 'normal',
+    is_system_group INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS app_executables (
@@ -43,6 +44,7 @@ CREATE TABLE IF NOT EXISTS app_executables (
     discovery_source TEXT NOT NULL,
     process_role TEXT NOT NULL DEFAULT 'application',
     partial_guardrail_note TEXT,
+    network_capable INTEGER NOT NULL DEFAULT 1,
     first_seen_at TEXT NOT NULL,
     last_seen_at TEXT NOT NULL
 );
@@ -135,11 +137,18 @@ fn has_column(db: &SqliteDb, table: &str, column: &str) -> DomainResult<bool> {
     Ok(false)
 }
 
-/// Applies idempotent schema creation + v2 migration (preserving user per-exe rules and wiping corrupted pre-v2 buckets).
-/// Returns `true` when v2 migration wiped legacy buckets and requires a clean initial app scan.
+/// Applies idempotent schema creation + v2/v3 migrations (preserving user rules while
+/// consolidating legacy fragmented families into clean v3 buckets).
+/// Returns `true` when migration wiped legacy buckets and requires a clean app rescan.
 pub fn migrate(db: &SqliteDb) -> DomainResult<bool> {
     db.execute_batch(SCHEMA_SQL)?;
 
+    if !has_column(db, "app_families", "is_system_group")? {
+        db.execute(
+            "ALTER TABLE app_families ADD COLUMN is_system_group INTEGER NOT NULL DEFAULT 0",
+            &[],
+        )?;
+    }
     if !has_column(db, "app_executables", "process_role")? {
         db.execute(
             "ALTER TABLE app_executables ADD COLUMN process_role TEXT NOT NULL DEFAULT 'application'",
@@ -152,17 +161,25 @@ pub fn migrate(db: &SqliteDb) -> DomainResult<bool> {
             &[],
         )?;
     }
-
-    let mut v2_stmt = db.prepare("SELECT 1 FROM schema_migrations WHERE version = ?1 LIMIT 1")?;
-    v2_stmt.bind_all(&[SqlParam::from(2i64)])?;
-    let v2_exists = v2_stmt.step_row()?;
-    drop(v2_stmt);
-
-    if v2_exists {
+    if !has_column(db, "app_executables", "network_capable")? {
         db.execute(
-            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (1, datetime('now'))",
+            "ALTER TABLE app_executables ADD COLUMN network_capable INTEGER NOT NULL DEFAULT 1",
             &[],
         )?;
+    }
+
+    let mut v3_stmt = db.prepare("SELECT 1 FROM schema_migrations WHERE version = ?1 LIMIT 1")?;
+    v3_stmt.bind_all(&[SqlParam::from(3i64)])?;
+    let v3_exists = v3_stmt.step_row()?;
+    drop(v3_stmt);
+
+    if v3_exists {
+        for v in [1i64, 2i64] {
+            db.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?1, datetime('now'))",
+                &[SqlParam::from(v)],
+            )?;
+        }
         return Ok(false);
     }
 
@@ -173,24 +190,50 @@ pub fn migrate(db: &SqliteDb) -> DomainResult<bool> {
     db.transaction(|conn| {
         conn.execute(
             "INSERT OR REPLACE INTO preserved_rule_overrides(exe_path, action, download_kbps, upload_kbps, priority)
-             SELECT LOWER(TRIM(exe_path)), action, download_kbps, upload_kbps, priority
-             FROM app_executables
-             WHERE action IN ('allow', 'block')
-                OR download_kbps IS NOT NULL
-                OR upload_kbps IS NOT NULL
-                OR priority != 'normal'",
+             SELECT LOWER(TRIM(e.exe_path)),
+                    CASE
+                        WHEN e.action IN ('allow', 'block') THEN e.action
+                        WHEN e.grouping_reason_json LIKE '%\"root\"%' AND f.action IN ('allow', 'block') THEN f.action
+                        ELSE e.action
+                    END,
+                    COALESCE(e.download_kbps, CASE WHEN e.grouping_reason_json LIKE '%\"root\"%' THEN f.download_kbps ELSE NULL END),
+                    COALESCE(e.upload_kbps, CASE WHEN e.grouping_reason_json LIKE '%\"root\"%' THEN f.upload_kbps ELSE NULL END),
+                    CASE
+                        WHEN e.priority != 'normal' THEN e.priority
+                        WHEN e.grouping_reason_json LIKE '%\"root\"%' AND f.priority IS NOT NULL AND f.priority != 'normal' THEN f.priority
+                        ELSE e.priority
+                    END
+             FROM app_executables e
+             LEFT JOIN app_families f ON f.id = e.family_id
+             WHERE (
+                 e.action IN ('allow', 'block')
+                 OR e.download_kbps IS NOT NULL
+                 OR e.upload_kbps IS NOT NULL
+                 OR e.priority != 'normal'
+                 OR (
+                     e.grouping_reason_json LIKE '%\"root\"%'
+                     AND (
+                         f.action = 'allow'
+                         OR f.download_kbps IS NOT NULL
+                         OR f.upload_kbps IS NOT NULL
+                         OR (f.priority IS NOT NULL AND f.priority != 'normal')
+                     )
+                 )
+             )
+             AND LOWER(e.exe_path) NOT LIKE '%build-script-%'
+             AND LOWER(e.exe_path) NOT LIKE '%\\target-stage\\%'
+             AND LOWER(e.exe_path) NOT LIKE '%\\target\\debug\\%'
+             AND LOWER(e.exe_path) NOT LIKE '%\\target\\release\\build\\%'",
             &[],
         )?;
         conn.execute("DELETE FROM app_executables", &[])?;
         conn.execute("DELETE FROM app_families", &[])?;
-        conn.execute(
-            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (1, datetime('now'))",
-            &[],
-        )?;
-        conn.execute(
-            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (2, datetime('now'))",
-            &[],
-        )?;
+        for v in [1i64, 2i64, 3i64] {
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?1, datetime('now'))",
+                &[SqlParam::from(v)],
+            )?;
+        }
         Ok(())
     })?;
 

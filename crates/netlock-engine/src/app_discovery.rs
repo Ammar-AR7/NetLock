@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
@@ -42,8 +43,10 @@ use windows::core::PCWSTR;
 use winreg::RegKey;
 use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS};
 
-use crate::etw_traffic::lookup_pid_exe_path;
+use crate::etw_traffic::{active_socket_pids, lookup_pid_exe_path};
 use crate::win_utils::{OwnedHandle, from_wide_slice, to_wide_null, windows_root};
+
+pub const WINDOWS_SYSTEM_FAMILY_ID: &str = "fam_windows_system";
 
 #[derive(Debug, Clone)]
 pub struct DiscoveredCandidate {
@@ -123,6 +126,77 @@ pub fn is_windows_os_dir(dir: &str) -> bool {
         || norm.starts_with(&format!("{win}\\syswow64\\"))
         || norm == format!("{win}\\winsxs")
         || norm.starts_with(&format!("{win}\\winsxs\\"))
+        || norm == format!("{win}\\immersivecontrolpanel")
+        || norm.starts_with(&format!("{win}\\immersivecontrolpanel\\"))
+        || norm == format!("{win}\\systemresources")
+        || norm.starts_with(&format!("{win}\\systemresources\\"))
+        || norm == format!("{win}\\servicing")
+        || norm.starts_with(&format!("{win}\\servicing\\"))
+        || norm == format!("{win}\\diagnostics")
+        || norm.starts_with(&format!("{win}\\diagnostics\\"))
+}
+
+pub fn is_transient_artifact_path(exe_path: &str) -> bool {
+    let norm = normalize_windows_path(exe_path);
+    let fname = norm.rsplit('\\').next().unwrap_or(&norm);
+    norm.contains(r"\target-stage\")
+        || norm.contains(r"\target\debug\")
+        || norm.contains(r"\target\release\build\")
+        || norm.contains(r"\appdata\local\temp\")
+        || fname.starts_with("build-script-")
+}
+
+fn is_standalone_user_windows_app(norm_path: &str) -> bool {
+    let win = normalize_windows_path(&windows_root());
+    if norm_path.contains(r"\program files\windowsapps\") {
+        return true;
+    }
+    let sys_apps_prefix = format!("{win}\\systemapps\\");
+    if let Some(rest) = norm_path.strip_prefix(&sys_apps_prefix) {
+        let pkg = rest.split('\\').next().unwrap_or("");
+        return pkg.starts_with("microsoft.microsoftedge")
+            || pkg.starts_with("microsoft.windows.photos")
+            || pkg.starts_with("microsoft.windowscalculator")
+            || pkg.starts_with("microsoft.windowsterminal")
+            || pkg.starts_with("microsoft.windowsstore")
+            || pkg.starts_with("microsoft.screensketch");
+    }
+    false
+}
+
+fn is_windows_system_exe(
+    exe_path: &str,
+    publisher: Option<&str>,
+    publisher_verified: bool,
+    role: ProcessRole,
+) -> bool {
+    if role == ProcessRole::SharedRuntime {
+        return false;
+    }
+    let norm = normalize_windows_path(exe_path);
+    if is_standalone_user_windows_app(&norm) {
+        return false;
+    }
+    let win = normalize_windows_path(&windows_root());
+    let win_prefix = format!("{win}\\");
+    if !norm.starts_with(&win_prefix) {
+        return false;
+    }
+    let parent = parent_folder(&norm);
+    if parent != win && is_windows_os_dir(&parent) {
+        return true;
+    }
+    if norm.starts_with(&format!("{win}\\systemapps\\")) {
+        return true;
+    }
+    if matches!(
+        exe_file_name_lower(&norm).as_str(),
+        "explorer.exe" | "regedit.exe" | "helppane.exe" | "splwow64.exe" | "hh.exe" | "write.exe"
+    ) {
+        return true;
+    }
+    publisher_verified
+        && publisher.is_some_and(|p| p.to_ascii_lowercase().contains("microsoft"))
 }
 
 fn is_generic_drop_dir(root: &str) -> bool {
@@ -240,7 +314,123 @@ fn msix_package_family_key(folder: &str) -> String {
     lower
 }
 
+fn normalize_publisher_token(pub_name: &str) -> String {
+    let mut s = pub_name.trim().to_ascii_lowercase();
+    for suffix in [
+        ", incorporated",
+        ", inc.",
+        ", inc",
+        " incorporated",
+        " inc.",
+        " inc",
+        ", llc",
+        " llc",
+        ", ltd.",
+        ", ltd",
+        " ltd.",
+        " ltd",
+        " corporation",
+        " corp.",
+        " corp",
+        " gmbh",
+        " co.",
+    ] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            s = stripped.trim_end_matches(&[',', '.', ' '][..]).to_string();
+        }
+    }
+    s.trim().to_string()
+}
+
+fn clean_app_token(raw: &str) -> Option<String> {
+    let mut token = raw.trim().to_ascii_lowercase();
+    if token.is_empty() {
+        return None;
+    }
+    if let Some((head, _)) = token.split_once('(') {
+        token = head.trim().to_string();
+    }
+    if token.contains('_') && token.contains('.') {
+        // Handle MSIX keys such as `microsoft.powertoys_8wekyb3d8bbwe` -> `powertoys`
+        let base = token.split('_').next().unwrap_or(&token);
+        if let Some((_, app_part)) = base.rsplit_once('.') {
+            token = app_part.to_string();
+        }
+    }
+    let cleaned: String = token
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.')
+        .collect();
+    let trimmed = cleaned.trim_matches('.').to_string();
+    if trimmed.len() < 4
+        || matches!(
+            trimmed.as_str(),
+            "app"
+                | "apps"
+                | "application"
+                | "bin"
+                | "client"
+                | "agent"
+                | "launcher"
+                | "windows"
+                | "microsoft"
+                | "google"
+                | "adobe"
+                | "programs"
+                | "programfiles"
+                | "programfilesx86"
+                | "programdata"
+                | "appdata"
+                | "local"
+                | "roaming"
+                | "commonfiles"
+                | "update"
+                | "updater"
+                | "helper"
+                | "setup"
+                | "installer"
+                | "uninstall"
+                | "tools"
+                | "service"
+                | "services"
+                | "runtime"
+                | "system"
+                | "temp"
+                | "winui3apps"
+                | "microsoftcorporation"
+                | "microsoftwindows"
+                | "windowsoperatingsystem"
+        )
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn app_unification_token(c: &DiscoveredCandidate, install_root: &str) -> Option<String> {
+    let leaf = install_root.rsplit('\\').next().unwrap_or("");
+    if let Some(tok) = clean_app_token(leaf) {
+        return Some(tok);
+    }
+    if let Some(prod) = c.product_name.as_deref() {
+        if !is_generic_windows_product_name(prod) {
+            if let Some(tok) = clean_app_token(prod) {
+                return Some(tok);
+            }
+        }
+    }
+    None
+}
+
 fn base_family_key_for_candidate(c: &DiscoveredCandidate, role: ProcessRole) -> String {
+    if is_windows_system_exe(
+        &c.exe_path,
+        c.publisher.as_deref(),
+        c.publisher_verified,
+        role,
+    ) {
+        return WINDOWS_SYSTEM_FAMILY_ID.to_string();
+    }
     if matches!(role, ProcessRole::OsInfrastructure | ProcessRole::SharedRuntime)
         || is_windows_os_dir(&c.install_dir)
     {
@@ -326,6 +516,12 @@ pub fn group_executables_into_families(
         let mut chosen_fam_key = base_keys[idx].clone();
 
         if !matches!(role, ProcessRole::OsInfrastructure | ProcessRole::SharedRuntime)
+            && !is_windows_system_exe(
+                &c.exe_path,
+                c.publisher.as_deref(),
+                c.publisher_verified,
+                role,
+            )
             && !is_windows_os_dir(&c.install_dir)
         {
             for (&cpid, &ppid) in c.active_pids.iter().zip(c.parent_pids.iter()) {
@@ -351,18 +547,67 @@ pub fn group_executables_into_families(
             .push((c, role));
     }
 
+    // Pass 2: Unify multi-folder installations sharing a verified publisher + non-generic app token
+    // while keeping any unsigned sibling helpers inside each folder attached to the parent family.
+    let mut bucket_merge_target: HashMap<String, String> = HashMap::new();
+    let mut token_groups: HashMap<(String, String), Vec<String>> = HashMap::new();
+    for (bucket_id, members) in &fam_buckets {
+        if bucket_id == WINDOWS_SYSTEM_FAMILY_ID {
+            continue;
+        }
+        let Some((c, _)) = members.iter().find(|(m, r)| {
+            m.publisher_verified
+                && !matches!(r, ProcessRole::OsInfrastructure | ProcessRole::SharedRuntime)
+                && !is_windows_os_dir(&m.install_dir)
+        }) else {
+            continue;
+        };
+        let Some(pub_norm) = c
+            .publisher
+            .as_deref()
+            .map(normalize_publisher_token)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let install_root = canonical_install_root(&c.install_dir);
+        if let Some(app_tok) = app_unification_token(c, &install_root) {
+            token_groups
+                .entry((pub_norm, app_tok))
+                .or_default()
+                .push(bucket_id.clone());
+        }
+    }
+    for ((pub_norm, app_tok), keys) in token_groups {
+        if keys.len() >= 2 {
+            let unified_id = stable_family_id(Some(&format!("unified:{pub_norm}")), &app_tok);
+            for k in keys {
+                bucket_merge_target.insert(k, unified_id.clone());
+            }
+        }
+    }
+    if !bucket_merge_target.is_empty() {
+        let mut merged_buckets: HashMap<String, Vec<(DiscoveredCandidate, ProcessRole)>> =
+            HashMap::with_capacity(fam_buckets.len());
+        for (bucket_id, members) in fam_buckets {
+            let target_id = bucket_merge_target.get(&bucket_id).cloned().unwrap_or(bucket_id);
+            merged_buckets.entry(target_id).or_default().extend(members);
+        }
+        fam_buckets = merged_buckets;
+    }
+
     let mut families = Vec::with_capacity(fam_buckets.len());
     for (fam_id, members) in fam_buckets {
         if members.is_empty() {
             continue;
         }
 
-        let candidate_fam_root = canonical_install_root(&members[0].0.install_dir);
-        let folder_stem = candidate_fam_root
-            .rsplit('\\')
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let is_system_group = fam_id == WINDOWS_SYSTEM_FAMILY_ID;
+        let candidate_fam_root = if is_system_group {
+            normalize_windows_path(&format!("{}\\system32", windows_root()))
+        } else {
+            canonical_install_root(&members[0].0.install_dir)
+        };
 
         let mut sorted = members;
         sorted.sort_by_key(|(a, role)| {
@@ -379,19 +624,23 @@ pub fn group_executables_into_families(
                 ProcessRole::OsInfrastructure => 4,
             };
             let is_helper = is_helper_exe_name(&norm);
-            let at_app_root = parent_folder(&norm) == candidate_fam_root;
+            let is_secondary_store = norm.contains(r"\programdata\") || norm.contains(r"\appdata\");
+            let member_root = canonical_install_root(&parent_folder(&norm));
+            let at_app_root = parent_folder(&norm) == member_root;
+            let member_stem = member_root.rsplit('\\').next().unwrap_or("");
             let stem = norm
                 .rsplit('\\')
                 .next()
                 .unwrap_or(&norm)
                 .trim_end_matches(".exe");
-            let matches_folder = !folder_stem.is_empty()
-                && (folder_stem == stem || folder_stem.contains(stem));
+            let matches_folder = !member_stem.is_empty()
+                && (member_stem == stem || member_stem.contains(stem));
             let depth = norm.matches('\\').count();
             (
-                is_os_or_rt,
-                role_rank,
+                if is_system_group { false } else { is_os_or_rt },
+                if is_system_group { 0u8 } else { role_rank },
                 is_helper,
+                is_secondary_store,
                 !at_app_root,
                 !matches_folder,
                 depth,
@@ -401,15 +650,31 @@ pub fn group_executables_into_families(
         });
 
         let root = &sorted[0].0;
-        let fam_name = root
-            .product_name
-            .clone()
-            .filter(|s| !s.trim().is_empty() && !is_generic_windows_product_name(s))
-            .unwrap_or_else(|| root.display_name.clone());
-        let fam_icon = sorted.iter().find_map(|(m, _)| m.icon_base64.clone());
-        let fam_publisher = sorted.iter().find_map(|(m, _)| m.publisher.clone());
-        let fam_verified = sorted.iter().any(|(m, _)| m.publisher_verified);
-        let fam_root = canonical_install_root(&root.install_dir);
+        let (fam_name, fam_icon, fam_publisher, fam_verified, fam_root) = if is_system_group {
+            let explorer_icon = sorted
+                .iter()
+                .find(|(m, _)| normalize_windows_path(&m.exe_path).ends_with(r"\explorer.exe"))
+                .and_then(|(m, _)| m.icon_base64.clone())
+                .or_else(|| sorted.iter().find_map(|(m, _)| m.icon_base64.clone()));
+            (
+                "Windows System".to_string(),
+                explorer_icon,
+                Some("Microsoft Windows".to_string()),
+                true,
+                candidate_fam_root.clone(),
+            )
+        } else {
+            let n = root
+                .product_name
+                .clone()
+                .filter(|s| !s.trim().is_empty() && !is_generic_windows_product_name(s))
+                .unwrap_or_else(|| root.display_name.clone());
+            let i = sorted.iter().find_map(|(m, _)| m.icon_base64.clone());
+            let p = sorted.iter().find_map(|(m, _)| m.publisher.clone());
+            let v = sorted.iter().any(|(m, _)| m.publisher_verified);
+            let r = canonical_install_root(&root.install_dir);
+            (n, i, p, v, r)
+        };
 
         let executables: Vec<AppExecutable> = sorted
             .into_iter()
@@ -463,6 +728,8 @@ pub fn group_executables_into_families(
                 } else {
                     base_role
                 };
+                let network_capable =
+                    detect_pe_network_capability(&m.exe_path, m.discovery_source, process_role);
 
                 AppExecutable {
                     id: exe_id,
@@ -490,6 +757,7 @@ pub fn group_executables_into_families(
                     discovery_source: m.discovery_source,
                     process_role,
                     partial_guardrail_note,
+                    network_capable,
                     first_seen_at: now,
                     last_seen_at: now,
                 }
@@ -507,6 +775,7 @@ pub fn group_executables_into_families(
             speed_limit: SpeedLimitRule::default(),
             executables,
             scoped_runtimes: Vec::new(),
+            is_system_group,
         });
     }
 
@@ -523,14 +792,39 @@ pub fn group_executables_into_families(
     families
 }
 
-/// Populates two-tier `AppFamily.scoped_runtimes` links for live `SharedRuntime` PIDs spawned by user apps,
-/// and returns normalized `.exe` paths temporarily allowed via `Allow` parent families.
+/// Populates live `active_pids`/`is_running` states AND two-tier `AppFamily.scoped_runtimes` links
+/// for running processes, returning normalized `.exe` paths temporarily allowed via `Allow` parent families.
 pub fn compute_scoped_runtimes_for_families(
     families: &mut [AppFamily],
     running_procs: &[(u32, u32, String)],
 ) -> Vec<String> {
+    let mut pids_by_app_id: HashMap<String, Vec<u32>> = HashMap::new();
+    for (pid, _ppid, exe_path) in running_procs {
+        if *pid <= 4 {
+            continue;
+        }
+        let norm = normalize_windows_path(exe_path);
+        pids_by_app_id
+            .entry(stable_app_id(&norm))
+            .or_default()
+            .push(*pid);
+    }
+    for pids in pids_by_app_id.values_mut() {
+        pids.sort_unstable();
+        pids.dedup();
+    }
+
     for fam in families.iter_mut() {
         fam.scoped_runtimes.clear();
+        for exe in &mut fam.executables {
+            let live_pids = pids_by_app_id
+                .get(&exe.id)
+                .or_else(|| pids_by_app_id.get(&stable_app_id(&exe.exe_path)))
+                .cloned()
+                .unwrap_or_default();
+            exe.active_pids = live_pids;
+            exe.is_running = !exe.active_pids.is_empty();
+        }
     }
 
     let mut exe_id_to_family_idx: HashMap<String, usize> = HashMap::new();
@@ -547,7 +841,10 @@ pub fn compute_scoped_runtimes_for_families(
                 exe.id.clone(),
                 (fam.id.clone(), exe.name.clone(), exe.exe_path.clone(), eff),
             );
-            if !matches!(role, ProcessRole::OsInfrastructure | ProcessRole::SharedRuntime) {
+            if !fam.is_system_group
+                && !is_windows_os_dir(&exe.exe_path)
+                && !matches!(role, ProcessRole::OsInfrastructure | ProcessRole::SharedRuntime)
+            {
                 exe_id_to_family_idx.insert(exe.id.clone(), idx);
             }
         }
@@ -701,14 +998,40 @@ pub fn canonical_install_root(dir: &str) -> String {
         }
         return format!("{}\\{}\\{}", parts[0], parts[1], parts[2]);
     }
-    // Collapse `...\AppData\Local\Programs\<AppName>\...` up to `<AppName>`
+    // Collapse `...\AppData\Local\<App>\...` while preserving distinct sub-products under
+    // `Programs`, `Google`, `Microsoft`, and `Packages`.
     if let Some(pos) = parts
-        .windows(3)
-        .position(|w| w[0] == "appdata" && w[1] == "local" && w[2] == "programs")
+        .windows(2)
+        .position(|w| w[0] == "appdata" && w[1] == "local")
     {
-        if parts.len() > pos + 3 {
-            return parts[..=pos + 3].join("\\");
+        if let Some(&third) = parts.get(pos + 2) {
+            if matches!(third, "programs" | "google" | "microsoft" | "packages") {
+                if parts.len() > pos + 3 {
+                    return parts[..=pos + 3].join("\\");
+                }
+            } else if third != "temp" {
+                return parts[..=pos + 2].join("\\");
+            }
         }
+    }
+    // Collapse `...\AppData\Roaming\<App>\...` (and `Microsoft\<Product>`)
+    if let Some(pos) = parts
+        .windows(2)
+        .position(|w| w[0] == "appdata" && w[1] == "roaming")
+    {
+        if let Some(&third) = parts.get(pos + 2) {
+            if third == "microsoft" && parts.len() > pos + 3 {
+                return parts[..=pos + 3].join("\\");
+            }
+            return parts[..=pos + 2].join("\\");
+        }
+    }
+    // Collapse `C:\ProgramData\<Vendor>\...` (and `ProgramData\Microsoft\<Product>`)
+    if parts.len() >= 3 && parts[1] == "programdata" {
+        if parts[2] == "microsoft" && parts.len() >= 4 {
+            return parts[..4].join("\\");
+        }
+        return parts[..3].join("\\");
     }
     if parts.len() >= 2 && matches!(parts.last().copied(), Some("bin" | "win64" | "x64" | "amd64")) {
         return parts[..parts.len() - 1].join("\\");
@@ -811,6 +1134,211 @@ impl WindowsAppDiscovery {
         debug!("AppDiscovery processed {} candidate executables", candidates.len());
         group_executables_into_families(candidates)
     }
+}
+
+const NETWORK_IMPORT_TOKENS: &[&str] = &[
+    "ws2_32",
+    "wsock32",
+    "winhttp",
+    "wininet",
+    "mswsock",
+    "dnsapi",
+    "iphlpapi",
+    "secur32",
+    "schannel",
+    "crypt32",
+    "libssl",
+    "curl",
+    "chromium",
+    "electron",
+    "node",
+    "mscoree",
+];
+
+fn is_network_dll_name(lower_name: &str) -> bool {
+    NETWORK_IMPORT_TOKENS
+        .iter()
+        .any(|tok| lower_name.contains(tok))
+}
+
+#[derive(Clone, Copy)]
+struct PeSectionRange {
+    virt_addr: u32,
+    virt_span: u32,
+    raw_offset: u32,
+}
+
+fn rva_to_file_offset(sections: &[PeSectionRange], rva: u32) -> Option<u64> {
+    for sec in sections {
+        let end = sec.virt_addr.saturating_add(sec.virt_span);
+        if rva >= sec.virt_addr && rva < end {
+            return Some(u64::from(sec.raw_offset) + u64::from(rva - sec.virt_addr));
+        }
+    }
+    None
+}
+
+fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
+    let slice: [u8; 2] = bytes.get(offset..offset + 2)?.try_into().ok()?;
+    Some(u16::from_le_bytes(slice))
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice: [u8; 4] = bytes.get(offset..offset + 4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(slice))
+}
+
+fn read_ascii_cstring_at_rva(
+    file: &mut std::fs::File,
+    sections: &[PeSectionRange],
+    rva: u32,
+) -> Option<String> {
+    let offset = rva_to_file_offset(sections, rva)?;
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = [0u8; 96];
+    let n = file.read(&mut buf).ok()?;
+    if n == 0 {
+        return None;
+    }
+    let end = buf[..n].iter().position(|&b| b == 0).unwrap_or(n);
+    let raw = std::str::from_utf8(&buf[..end]).ok()?;
+    Some(raw.to_ascii_lowercase())
+}
+
+fn scan_pe_descriptor_dll_names(
+    file: &mut std::fs::File,
+    sections: &[PeSectionRange],
+    dir_rva: u32,
+    entry_size: usize,
+    name_rva_offset: usize,
+) -> Option<bool> {
+    if dir_rva == 0 {
+        return Some(false);
+    }
+    let file_off = rva_to_file_offset(sections, dir_rva)?;
+    file.seek(SeekFrom::Start(file_off)).ok()?;
+    let max_entries = 256usize;
+    let mut buf = vec![0u8; entry_size * max_entries];
+    let bytes_read = file.read(&mut buf).ok()?;
+    if bytes_read < entry_size {
+        return Some(false);
+    }
+    let count = bytes_read / entry_size;
+    for idx in 0..count {
+        let base = idx * entry_size;
+        let Some(name_rva) = read_u32_le(&buf, base + name_rva_offset) else {
+            break;
+        };
+        if name_rva == 0 {
+            break;
+        }
+        if let Some(dll_lower) = read_ascii_cstring_at_rva(file, sections, name_rva) {
+            if is_network_dll_name(&dll_lower) {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
+}
+
+fn pe_references_network_libs(path: &Path) -> Option<bool> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut dos = [0u8; 64];
+    file.read_exact(&mut dos).ok()?;
+    if &dos[0..2] != b"MZ" {
+        return None;
+    }
+    let e_lfanew = read_u32_le(&dos, 0x3C)? as u64;
+    file.seek(SeekFrom::Start(e_lfanew)).ok()?;
+
+    // Read NT headers + up to 64 sections in one bounded 4 KiB read
+    let mut nt_buf = [0u8; 4096];
+    let n = file.read(&mut nt_buf).ok()?;
+    let hdr = &nt_buf[..n];
+    if hdr.get(0..4) != Some(b"PE\0\0") {
+        return None;
+    }
+    let num_sections = read_u16_le(hdr, 6)? as usize;
+    let opt_size = read_u16_le(hdr, 20)? as usize;
+    let opt_off = 24usize;
+    let opt_magic = read_u16_le(hdr, opt_off)?;
+    let (data_dir_off, num_dirs_off) = match opt_magic {
+        0x10B => (opt_off + 96, opt_off + 92),  // PE32
+        0x20B => (opt_off + 112, opt_off + 108), // PE32+
+        _ => return None,
+    };
+    let num_dirs = read_u32_le(hdr, num_dirs_off).unwrap_or(0) as usize;
+    let sec_off = opt_off + opt_size;
+    let clamped_sections = num_sections.min(64);
+    let mut sections = Vec::with_capacity(clamped_sections);
+    for i in 0..clamped_sections {
+        let base = sec_off + i * 40;
+        if base + 40 > hdr.len() {
+            break;
+        }
+        let virt_size = read_u32_le(hdr, base + 8)?;
+        let virt_addr = read_u32_le(hdr, base + 12)?;
+        let raw_size = read_u32_le(hdr, base + 16)?;
+        let raw_offset = read_u32_le(hdr, base + 20)?;
+        sections.push(PeSectionRange {
+            virt_addr,
+            virt_span: virt_size.max(raw_size),
+            raw_offset,
+        });
+    }
+
+    // Managed .NET CLR descriptor (DataDirectory[14]) always indicates CLR/network runtime
+    if num_dirs > 14 && read_u32_le(hdr, data_dir_off + 14 * 8).unwrap_or(0) != 0 {
+        return Some(true);
+    }
+
+    // DataDirectory[1] = Standard Import Table (20-byte IMAGE_IMPORT_DESCRIPTOR, Name at +12)
+    if num_dirs > 1 {
+        let imp_rva = read_u32_le(hdr, data_dir_off + 8).unwrap_or(0);
+        if scan_pe_descriptor_dll_names(&mut file, &sections, imp_rva, 20, 12) == Some(true) {
+            return Some(true);
+        }
+    }
+
+    // DataDirectory[13] = Delay-Load Import Table (32-byte ImgDelayDescr, rvaDLLName at +4)
+    if num_dirs > 13 {
+        let delay_rva = read_u32_le(hdr, data_dir_off + 13 * 8).unwrap_or(0);
+        if scan_pe_descriptor_dll_names(&mut file, &sections, delay_rva, 32, 4) == Some(true) {
+            return Some(true);
+        }
+    }
+
+    Some(false)
+}
+
+/// Detects whether an executable can perform network I/O via discovery role/source or fast PE import inspection.
+/// Fail-safe returns `true` when an unreadable/unopened binary cannot be inspected so user visibility is never lost.
+pub fn detect_pe_network_capability(
+    exe_path: &str,
+    source: DiscoverySource,
+    role: ProcessRole,
+) -> bool {
+    if matches!(role, ProcessRole::SharedRuntime | ProcessRole::Service)
+        || matches!(source, DiscoverySource::WindowsService | DiscoverySource::StartMenu)
+    {
+        return true;
+    }
+    let norm = normalize_windows_path(exe_path);
+    if norm.contains(r"\windowsapps\") {
+        return true;
+    }
+    pe_references_network_libs(Path::new(exe_path)).unwrap_or(true)
+}
+
+fn retain_non_transient_entries(by_path: &mut HashMap<String, ScannedEntry>) {
+    if !by_path.keys().any(|p| is_transient_artifact_path(p)) {
+        return;
+    }
+    let sock_pids = active_socket_pids();
+    by_path.retain(|norm_path, entry| {
+        !is_transient_artifact_path(norm_path)
+            || entry.pids.iter().any(|pid| sock_pids.contains(pid))
+    });
 }
 
 fn source_priority(source: DiscoverySource) -> u8 {
@@ -921,6 +1449,7 @@ impl AppDiscovery for WindowsAppDiscovery {
             insert_scanned_entry(&mut by_path, norm, DiscoverySource::WindowsService, None);
         }
 
+        retain_non_transient_entries(&mut by_path);
         Ok(self.build_candidates_and_group(by_path, include_icons))
     }
 
@@ -933,6 +1462,7 @@ impl AppDiscovery for WindowsAppDiscovery {
         let mut missing_roots = HashSet::new();
         let mut ancestor_pids = HashSet::new();
         let mut pid_to_ppid = HashMap::new();
+        let mut cached_sock_pids: Option<HashSet<u32>> = None;
 
         for (pid, ppid, _exe_path) in &procs {
             pid_to_ppid.insert(*pid, *ppid);
@@ -941,20 +1471,27 @@ impl AppDiscovery for WindowsAppDiscovery {
         let mut has_missing = false;
         for (pid, ppid, exe_path) in &procs {
             let norm = normalize_windows_path(exe_path);
-            if !known_exe_ids.contains(&stable_app_id(&norm)) {
-                has_missing = true;
-                missing_roots.insert(canonical_install_root(&parent_folder(&norm)));
-                ancestor_pids.insert(*pid);
-                let mut cur = *ppid;
-                for _ in 0..16 {
-                    if cur <= 4 || !ancestor_pids.insert(cur) {
-                        break;
-                    }
-                    let Some(&next) = pid_to_ppid.get(&cur) else {
-                        break;
-                    };
-                    cur = next;
+            if known_exe_ids.contains(&stable_app_id(&norm)) {
+                continue;
+            }
+            if is_transient_artifact_path(&norm) {
+                let socks = cached_sock_pids.get_or_insert_with(active_socket_pids);
+                if !socks.contains(pid) {
+                    continue;
                 }
+            }
+            has_missing = true;
+            missing_roots.insert(canonical_install_root(&parent_folder(&norm)));
+            ancestor_pids.insert(*pid);
+            let mut cur = *ppid;
+            for _ in 0..16 {
+                if cur <= 4 || !ancestor_pids.insert(cur) {
+                    break;
+                }
+                let Some(&next) = pid_to_ppid.get(&cur) else {
+                    break;
+                };
+                cur = next;
             }
         }
 
@@ -984,6 +1521,7 @@ impl AppDiscovery for WindowsAppDiscovery {
             entry.ppids.push(ppid);
         }
 
+        retain_non_transient_entries(&mut by_path);
         Ok(self.build_candidates_and_group(by_path, include_icons))
     }
 }
@@ -2058,17 +2596,32 @@ mod tests {
         ];
 
         let families = group_executables_into_families(candidates);
-        assert_eq!(families.len(), 5);
+        assert_eq!(families.len(), 4);
         for fam in &families {
             assert_ne!(fam.name, "Microsoft® Windows® Operating System");
-            assert_eq!(fam.executables.len(), 1);
         }
-        let svchost_fam = families
+        let sys_fam = families
             .iter()
-            .find(|f| f.executables[0].exe_path.ends_with("svchost.exe"))
-            .expect("svchost standalone");
-        assert!(svchost_fam.executables[0].partial_guardrail_note.is_some());
-        assert_eq!(svchost_fam.executables[0].process_role, ProcessRole::OsInfrastructure);
+            .find(|f| f.id == WINDOWS_SYSTEM_FAMILY_ID)
+            .expect("consolidated Windows System group");
+        assert!(sys_fam.is_system_group);
+        assert_eq!(sys_fam.name, "Windows System");
+        assert_eq!(sys_fam.executables.len(), 2);
+
+        let svchost_exe = sys_fam
+            .executables
+            .iter()
+            .find(|e| e.exe_path.ends_with("svchost.exe"))
+            .expect("svchost inside Windows System");
+        assert!(svchost_exe.partial_guardrail_note.is_some());
+        assert_eq!(svchost_exe.process_role, ProcessRole::OsInfrastructure);
+
+        for independent in ["Avast Antivirus", "NetLock", "Unigram"] {
+            assert!(
+                families.iter().any(|f| f.name == independent && !f.is_system_group && f.executables.len() == 1),
+                "expected standalone non-system family '{independent}'"
+            );
+        }
     }
 
     #[test]
@@ -2205,10 +2758,12 @@ mod tests {
                 discovery_source: DiscoverySource::RunningProcess,
                 process_role: ProcessRole::Application,
                 partial_guardrail_note: None,
+                network_capable: true,
                 first_seen_at: now,
                 last_seen_at: now,
             }],
             scoped_runtimes: vec![],
+            is_system_group: false,
         });
         let conflict_procs = vec![
             (3500, 400, r"C:\Users\AMMAR\AppData\Local\Programs\Antigravity\Antigravity.exe".to_string()),
@@ -2247,5 +2802,355 @@ mod tests {
         assert!(parsed[0].exe_path.ends_with("Unigram.exe"));
         assert_eq!(parsed[0].display_name.as_deref(), Some("Unigram"));
         assert_eq!(parsed[0].publisher.as_deref(), Some("Unigram Team"));
+    }
+
+    #[test]
+    fn compute_scoped_runtimes_populates_and_clears_live_pids_and_is_running() {
+        let now = Utc::now();
+        let active_exe = r"C:\Apps\Live\live.exe";
+        let idle_exe = r"C:\Apps\Live\helper.exe";
+        let fam_id = stable_family_id(None, r"c:\apps\live");
+
+        let mut families = vec![AppFamily {
+            id: fam_id.clone(),
+            name: "Live App".into(),
+            publisher: None,
+            publisher_verified: false,
+            install_root: r"c:\apps\live".into(),
+            icon_base64: None,
+            action: RuleAction::Block,
+            speed_limit: SpeedLimitRule::default(),
+            executables: vec![
+                AppExecutable {
+                    id: stable_app_id(active_exe),
+                    family_id: fam_id.clone(),
+                    name: "live.exe".into(),
+                    exe_path: active_exe.into(),
+                    install_dir: r"c:\apps\live".into(),
+                    publisher: None,
+                    publisher_verified: false,
+                    product_name: None,
+                    version: None,
+                    icon_base64: None,
+                    action: RuleAction::Block,
+                    speed_limit: SpeedLimitRule::default(),
+                    grouping_reason: AppGroupingReason::Root,
+                    parent_exe_id: None,
+                    is_running: false,
+                    active_pids: vec![],
+                    is_system_critical: false,
+                    is_windows_update_component: false,
+                    discovery_source: DiscoverySource::ProgramFiles,
+                    process_role: ProcessRole::Application,
+                    partial_guardrail_note: None,
+                    network_capable: true,
+                    first_seen_at: now,
+                    last_seen_at: now,
+                },
+                AppExecutable {
+                    id: stable_app_id(idle_exe),
+                    family_id: fam_id,
+                    name: "helper.exe".into(),
+                    exe_path: idle_exe.into(),
+                    install_dir: r"c:\apps\live".into(),
+                    publisher: None,
+                    publisher_verified: false,
+                    product_name: None,
+                    version: None,
+                    icon_base64: None,
+                    action: RuleAction::Inherit,
+                    speed_limit: SpeedLimitRule::default(),
+                    grouping_reason: AppGroupingReason::SameInstallFolder,
+                    parent_exe_id: None,
+                    is_running: true,
+                    active_pids: vec![99999],
+                    is_system_critical: false,
+                    is_windows_update_component: false,
+                    discovery_source: DiscoverySource::ProgramFiles,
+                    process_role: ProcessRole::Helper,
+                    partial_guardrail_note: None,
+                    network_capable: true,
+                    first_seen_at: now,
+                    last_seen_at: now,
+                },
+            ],
+            scoped_runtimes: vec![],
+            is_system_group: false,
+        }];
+
+        let procs = vec![
+            (4200, 100, r"C:\Apps\Live\live.exe".to_string()),
+            (4100, 100, r"c:/apps/live/LIVE.EXE".to_string()),
+            (4200, 100, r"C:\Apps\Live\live.exe".to_string()),
+        ];
+        let _ = compute_scoped_runtimes_for_families(&mut families, &procs);
+        assert!(families[0].executables[0].is_running);
+        assert_eq!(families[0].executables[0].active_pids, vec![4100, 4200]);
+        assert!(!families[0].executables[1].is_running);
+        assert!(families[0].executables[1].active_pids.is_empty());
+
+        let _ = compute_scoped_runtimes_for_families(&mut families, &[]);
+        assert!(!families[0].executables[0].is_running);
+        assert!(families[0].executables[0].active_pids.is_empty());
+    }
+
+    #[test]
+    fn windows_system_consolidates_internals_and_keeps_user_apps_and_shells_standalone() {
+        let candidates = vec![
+            DiscoveredCandidate {
+                exe_path: r"C:\Windows\explorer.exe".into(),
+                display_name: "Windows Explorer".into(),
+                install_dir: r"c:\windows".into(),
+                publisher: Some("Microsoft Windows".into()),
+                publisher_verified: true,
+                product_name: Some("Microsoft® Windows® Operating System".into()),
+                version: None,
+                icon_base64: Some("data:image/png;base64,EXP".into()),
+                active_pids: vec![],
+                parent_pids: vec![],
+                discovery_source: DiscoverySource::RunningProcess,
+            },
+            DiscoveredCandidate {
+                exe_path: r"C:\Windows\System32\DriverStore\FileRepository\igfx\igfxCUIService.exe".into(),
+                display_name: "igfxCUIService Module".into(),
+                install_dir: r"c:\windows\system32\driverstore\filerepository\igfx".into(),
+                publisher: Some("Intel Corporation".into()),
+                publisher_verified: true,
+                product_name: Some("Intel Common User Interface".into()),
+                version: None,
+                icon_base64: None,
+                active_pids: vec![],
+                parent_pids: vec![],
+                discovery_source: DiscoverySource::WindowsService,
+            },
+            DiscoveredCandidate {
+                exe_path: r"C:\Windows\SystemApps\ShellExperienceHost_cw5n1h2txyewy\ShellExperienceHost.exe".into(),
+                display_name: "Windows Shell Experience Host".into(),
+                install_dir: r"c:\windows\systemapps\shellexperiencehost_cw5n1h2txyewy".into(),
+                publisher: Some("Microsoft Windows".into()),
+                publisher_verified: true,
+                product_name: None,
+                version: None,
+                icon_base64: None,
+                active_pids: vec![],
+                parent_pids: vec![],
+                discovery_source: DiscoverySource::ProgramFiles,
+            },
+            DiscoveredCandidate {
+                exe_path: r"C:\Windows\System32\cmd.exe".into(),
+                display_name: "Windows Command Processor".into(),
+                install_dir: r"c:\windows\system32".into(),
+                publisher: Some("Microsoft Windows".into()),
+                publisher_verified: true,
+                product_name: None,
+                version: None,
+                icon_base64: None,
+                active_pids: vec![],
+                parent_pids: vec![],
+                discovery_source: DiscoverySource::ProgramFiles,
+            },
+            DiscoveredCandidate {
+                exe_path: r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe".into(),
+                display_name: "Microsoft Edge".into(),
+                install_dir: r"c:\program files (x86)\microsoft\edge\application".into(),
+                publisher: Some("Microsoft Corporation".into()),
+                publisher_verified: true,
+                product_name: Some("Microsoft Edge".into()),
+                version: None,
+                icon_base64: None,
+                active_pids: vec![],
+                parent_pids: vec![],
+                discovery_source: DiscoverySource::ProgramFiles,
+            },
+            DiscoveredCandidate {
+                exe_path: r"C:\Program Files\WindowsApps\38833FF26BA1D.UnigramPreview_4.8.1.0_x64__g9c9v27vpyspw\Unigram.exe".into(),
+                display_name: "Unigram".into(),
+                install_dir: r"c:\program files\windowsapps\38833ff26ba1d.unigrampreview_4.8.1.0_x64__g9c9v27vpyspw".into(),
+                publisher: Some("Unigram Team".into()),
+                publisher_verified: true,
+                product_name: Some("Unigram".into()),
+                version: None,
+                icon_base64: None,
+                active_pids: vec![],
+                parent_pids: vec![],
+                discovery_source: DiscoverySource::ProgramFiles,
+            },
+        ];
+
+        let families = group_executables_into_families(candidates);
+        assert_eq!(families.len(), 4); // Windows System, cmd.exe, Microsoft Edge, Unigram
+        let sys = families
+            .iter()
+            .find(|f| f.id == WINDOWS_SYSTEM_FAMILY_ID)
+            .expect("Windows System family");
+        assert!(sys.is_system_group);
+        assert_eq!(sys.name, "Windows System");
+        assert_eq!(sys.executables.len(), 3);
+        assert_eq!(sys.icon_base64.as_deref(), Some("data:image/png;base64,EXP"));
+        assert!(families.iter().any(|f| !f.is_system_group && f.executables[0].name == "Windows Command Processor"));
+        assert!(families.iter().any(|f| !f.is_system_group && f.name == "Microsoft Edge"));
+        assert!(families.iter().any(|f| !f.is_system_group && f.name == "Unigram"));
+    }
+
+    #[test]
+    fn deduplicates_multi_path_apps_and_skips_transient_build_artifacts() {
+        assert_eq!(
+            canonical_install_root(r"C:\Users\AMMAR\AppData\Local\PowerToys\WinUI3Apps"),
+            r"c:\users\ammar\appdata\local\powertoys"
+        );
+        assert_eq!(
+            canonical_install_root(r"C:\ProgramData\Battle.net\Agent\Agent.8919"),
+            r"c:\programdata\battle.net"
+        );
+        assert_eq!(
+            canonical_install_root(r"C:\Users\AMMAR\AppData\Local\Google\Chrome\Application"),
+            r"c:\users\ammar\appdata\local\google\chrome"
+        );
+
+        let candidates = vec![
+            DiscoveredCandidate {
+                exe_path: r"C:\Program Files\PowerToys\PowerToys.exe".into(),
+                display_name: "PowerToys".into(),
+                install_dir: r"c:\program files\powertoys".into(),
+                publisher: Some("Microsoft Corporation".into()),
+                publisher_verified: true,
+                product_name: Some("PowerToys".into()),
+                version: None,
+                icon_base64: None,
+                active_pids: vec![],
+                parent_pids: vec![],
+                discovery_source: DiscoverySource::ProgramFiles,
+            },
+            DiscoveredCandidate {
+                exe_path: r"C:\Users\AMMAR\AppData\Local\PowerToys\WinUI3Apps\PowerToys.Settings.exe".into(),
+                display_name: "PowerToys Settings".into(),
+                install_dir: r"c:\users\ammar\appdata\local\powertoys\winui3apps".into(),
+                publisher: Some("Microsoft Corporation".into()),
+                publisher_verified: true,
+                product_name: Some("PowerToys".into()),
+                version: None,
+                icon_base64: None,
+                active_pids: vec![],
+                parent_pids: vec![],
+                discovery_source: DiscoverySource::ProgramFiles,
+            },
+            DiscoveredCandidate {
+                exe_path: r"C:\Program Files (x86)\Battle.net\Battle.net.exe".into(),
+                display_name: "Battle.net".into(),
+                install_dir: r"c:\program files (x86)\battle.net".into(),
+                publisher: Some("Blizzard Entertainment, Inc.".into()),
+                publisher_verified: true,
+                product_name: Some("Battle.net".into()),
+                version: None,
+                icon_base64: None,
+                active_pids: vec![],
+                parent_pids: vec![],
+                discovery_source: DiscoverySource::ProgramFiles,
+            },
+            DiscoveredCandidate {
+                exe_path: r"C:\ProgramData\Battle.net\Agent\Agent.8919\Agent.exe".into(),
+                display_name: "Battle.net Update Agent".into(),
+                install_dir: r"c:\programdata\battle.net\agent\agent.8919".into(),
+                publisher: Some("Blizzard Entertainment, LLC".into()),
+                publisher_verified: true,
+                product_name: Some("Battle.net Update Agent".into()),
+                version: None,
+                icon_base64: None,
+                active_pids: vec![],
+                parent_pids: vec![],
+                discovery_source: DiscoverySource::ProgramFiles,
+            },
+            DiscoveredCandidate {
+                exe_path: r"C:\Users\AMMAR\AppData\Local\Programs\Gemini\Gemini.exe".into(),
+                display_name: "Gemini".into(),
+                install_dir: r"c:\users\ammar\appdata\local\programs\gemini".into(),
+                publisher: Some("Google LLC".into()),
+                publisher_verified: true,
+                product_name: Some("Gemini".into()),
+                version: None,
+                icon_base64: None,
+                active_pids: vec![],
+                parent_pids: vec![],
+                discovery_source: DiscoverySource::ProgramFiles,
+            },
+            DiscoveredCandidate {
+                exe_path: r"C:\Users\AMMAR\AppData\Local\Gemini\app-1.0\helper.exe".into(),
+                display_name: "Gemini Helper".into(),
+                install_dir: r"c:\users\ammar\appdata\local\gemini\app-1.0".into(),
+                publisher: Some("Google LLC".into()),
+                publisher_verified: true,
+                product_name: Some("Gemini".into()),
+                version: None,
+                icon_base64: None,
+                active_pids: vec![],
+                parent_pids: vec![],
+                discovery_source: DiscoverySource::ProgramFiles,
+            },
+        ];
+
+        let families = group_executables_into_families(candidates);
+        assert_eq!(families.len(), 3);
+        let pt = families.iter().find(|f| f.name == "PowerToys").expect("1 PowerToys family");
+        assert_eq!(pt.executables.len(), 2);
+        let bnet = families.iter().find(|f| f.name == "Battle.net").expect("1 Battle.net family");
+        assert_eq!(bnet.executables.len(), 2);
+        assert_eq!(bnet.executables[0].name, "Battle.net");
+        let gem = families.iter().find(|f| f.name == "Gemini").expect("1 Gemini family");
+        assert_eq!(gem.executables.len(), 2);
+
+        assert!(is_transient_artifact_path(r"E:\Projects\DeskTop\NetBlock\target-stage\release\build\foo\build-script-build.exe"));
+        assert!(is_transient_artifact_path(r"E:\Proj\target\debug\deps\foo.exe"));
+        assert!(is_transient_artifact_path(r"C:\Users\AMMAR\AppData\Local\Temp\inst123.exe"));
+        assert!(!is_transient_artifact_path(r"C:\Program Files\PowerToys\PowerToys.exe"));
+    }
+
+    #[test]
+    fn detects_pe_network_capability_from_import_table() {
+        let make_minimal_pe64 = |dll_name: &[u8]| -> Vec<u8> {
+            let mut buf = vec![0u8; 0x600];
+            buf[0..2].copy_from_slice(b"MZ");
+            buf[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+
+            // PE Header at 0x80
+            buf[0x80..0x84].copy_from_slice(b"PE\0\0");
+            buf[0x80 + 6..0x80 + 8].copy_from_slice(&1u16.to_le_bytes()); // 1 section
+            buf[0x80 + 20..0x80 + 22].copy_from_slice(&240u16.to_le_bytes()); // OptHeader size
+            let opt = 0x80 + 24;
+            buf[opt..opt + 2].copy_from_slice(&0x20Bu16.to_le_bytes()); // PE32+
+            buf[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+            buf[opt + 120..opt + 124].copy_from_slice(&0x1000u32.to_le_bytes()); // Import RVA
+            buf[opt + 124..opt + 128].copy_from_slice(&40u32.to_le_bytes()); // Import Size
+
+            // Section 0 at opt + 240: RVA 0x1000, size 0x400, PointerToRawData 0x200
+            let sec = opt + 240;
+            buf[sec + 8..sec + 12].copy_from_slice(&0x400u32.to_le_bytes());
+            buf[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+            buf[sec + 16..sec + 20].copy_from_slice(&0x400u32.to_le_bytes());
+            buf[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes());
+
+            // Import descriptor at file 0x200 -> Name RVA 0x1040 (file 0x240)
+            buf[0x200 + 12..0x200 + 16].copy_from_slice(&0x1040u32.to_le_bytes());
+            buf[0x240..0x240 + dll_name.len()].copy_from_slice(dll_name);
+            buf
+        };
+
+        let offline_path = std::env::temp_dir().join(format!("netlock_pe_offline_{}.exe", std::process::id()));
+        let net_path = std::env::temp_dir().join(format!("netlock_pe_net_{}.exe", std::process::id()));
+        std::fs::write(&offline_path, make_minimal_pe64(b"KERNEL32.dll\0")).expect("write offline PE");
+        std::fs::write(&net_path, make_minimal_pe64(b"WS2_32.dll\0")).expect("write net PE");
+
+        assert!(!detect_pe_network_capability(
+            &offline_path.to_string_lossy(),
+            DiscoverySource::ProgramFiles,
+            ProcessRole::Application,
+        ));
+        assert!(detect_pe_network_capability(
+            &net_path.to_string_lossy(),
+            DiscoverySource::ProgramFiles,
+            ProcessRole::Application,
+        ));
+
+        let _ = std::fs::remove_file(&offline_path);
+        let _ = std::fs::remove_file(&net_path);
     }
 }

@@ -11,13 +11,14 @@ use netlock_domain::{
     CoreGuardrail, DEFAULT_UNKNOWN_NETWORK_PROFILE_ID, DiscoverySource, DomainError, DomainResult,
     EngineStatus, FirewallEngine, FirewallMode, HistoryGranularity, NetworkProfile, ProcessRole,
     QuotaDecision, RuleAction, RuleRepository, SettingsRepository, SpeedLimitRule, SpeedLimiter,
-    TrafficHistoryBucket, TrafficMonitor, TrafficRepository, UpdateBlocker,
+    TrafficHistoryBucket, TrafficMonitor, TrafficPriority, TrafficRepository, UpdateBlocker,
     UpdateSnapshotRepository, WindowsUpdateBlockReport, normalize_windows_path, parent_folder,
     stable_app_id, stable_family_id,
 };
 use netlock_engine::{
-    OutboundAttemptEvent, compute_scoped_runtimes_for_families, is_virtual_adapter,
-    pick_primary_adapter, resolve_profile_for_adapter, snapshot_running_processes,
+    OutboundAttemptEvent, WINDOWS_SYSTEM_FAMILY_ID, compute_scoped_runtimes_for_families,
+    is_virtual_adapter, pick_primary_adapter, resolve_profile_for_adapter,
+    snapshot_running_processes,
 };
 use netlock_ipc::{
     AskToConnectPrompt, FirewallStatePayload, IpcError, IpcEvent, IpcRequest, IpcResponse,
@@ -43,6 +44,8 @@ struct ActiveRuntimeState {
     last_app_bytes: HashMap<String, (u64, u64)>,
     last_net_bytes: HashMap<String, (u64, u64)>,
     last_scoped_allow_exes: Vec<String>,
+    last_running_app_ids: HashSet<String>,
+    promoted_network_capable_ids: HashSet<String>,
     tick_counter: u64,
     last_minute_prune: DateTime<Utc>,
     service_installed: bool,
@@ -97,6 +100,8 @@ impl NetLockCoordinator {
                 last_app_bytes: HashMap::new(),
                 last_net_bytes: HashMap::new(),
                 last_scoped_allow_exes: Vec::new(),
+                last_running_app_ids: HashSet::new(),
+                promoted_network_capable_ids: HashSet::new(),
                 tick_counter: 0,
                 last_minute_prune: Utc::now(),
                 service_installed,
@@ -389,14 +394,16 @@ impl NetLockCoordinator {
     pub fn build_snapshot(&self) -> DomainResult<SystemSnapshot> {
         let settings = self.store.load_settings()?;
         let mut families = self.store.list_families()?;
+        let traffic_stats = self.traffic.snapshot_apps();
         if !families.is_empty() {
             let procs = snapshot_running_processes();
             let _ = compute_scoped_runtimes_for_families(&mut families, &procs);
+            self.runtime.lock().last_running_app_ids = Self::collect_running_app_ids(&families);
+            Self::apply_effective_network_capability(&mut families, &traffic_stats);
         }
         let network_profiles = self.store.list_network_profiles()?;
         let recent_activity = self.store.list_activities(100, 0, None)?;
         let active_networks = self.traffic.snapshot_networks();
-        let traffic_stats = self.traffic.snapshot_apps();
         let update_block_report = self.runtime.lock().last_update_report.clone();
 
         Ok(SystemSnapshot {
@@ -589,6 +596,9 @@ impl NetLockCoordinator {
                 exe.action = action;
                 updated_root = true;
             }
+            if action == RuleAction::Allow {
+                exe.network_capable = true;
+            }
         }
         if !updated_root {
             if let Some(first) = family.executables.first_mut() {
@@ -598,6 +608,7 @@ impl NetLockCoordinator {
         self.store.upsert_family(&family)?;
         let settings = self.store.load_settings()?;
         let _ = self.reapply_enforcement_locked(&settings);
+        self.hydrate_family_runtime(&mut family);
         self.log_and_emit(
             if action == RuleAction::Allow {
                 ActivityEventKind::ConnectionAllowed
@@ -627,12 +638,16 @@ impl NetLockCoordinator {
                     return Err(DomainError::ImmutableGuardrail(exe.name.clone()));
                 }
                 exe.action = action;
+                if action == RuleAction::Allow {
+                    exe.network_capable = true;
+                }
                 exe_name = exe.name.clone();
             }
         }
         self.store.upsert_family(&target)?;
         let settings = self.store.load_settings()?;
         let _ = self.reapply_enforcement_locked(&settings);
+        self.hydrate_family_runtime(&mut target);
         self.log_and_emit(
             if action == RuleAction::Allow {
                 ActivityEventKind::ConnectionAllowed
@@ -668,10 +683,18 @@ impl NetLockCoordinator {
 
         match &target {
             SpeedLimitTarget::Family(_) => {
+                if limit.is_active() || limit.priority != TrafficPriority::Normal {
+                    for exe in &mut family.executables {
+                        exe.network_capable = true;
+                    }
+                }
                 family.speed_limit = limit;
             }
             SpeedLimitTarget::Executable(eid) => {
                 if let Some(exe) = family.executables.iter_mut().find(|e| &e.id == eid) {
+                    if limit.is_active() || limit.priority != TrafficPriority::Normal {
+                        exe.network_capable = true;
+                    }
                     exe.speed_limit = limit;
                 }
             }
@@ -679,6 +702,7 @@ impl NetLockCoordinator {
         self.store.upsert_family(&family)?;
         let settings = self.store.load_settings()?;
         let _ = self.reapply_enforcement_locked(&settings);
+        self.hydrate_family_runtime(&mut family);
         Ok(family)
     }
 
@@ -714,11 +738,13 @@ impl NetLockCoordinator {
                 speed_limit: SpeedLimitRule::default(),
                 executables: Vec::new(),
                 scoped_runtimes: Vec::new(),
+                is_system_group: false,
             },
         };
 
         if let Some(existing_exe) = family.executables.iter_mut().find(|e| e.id == exe_id) {
             existing_exe.action = action;
+            existing_exe.network_capable = true;
             existing_exe.last_seen_at = now;
         } else {
             family.executables.push(AppExecutable {
@@ -743,6 +769,7 @@ impl NetLockCoordinator {
                 discovery_source: DiscoverySource::Manual,
                 process_role: ProcessRole::Application,
                 partial_guardrail_note: None,
+                network_capable: true,
                 first_seen_at: now,
                 last_seen_at: now,
             });
@@ -754,7 +781,74 @@ impl NetLockCoordinator {
         }
         let settings = self.store.load_settings()?;
         let _ = self.reapply_enforcement_locked(&settings);
+        self.hydrate_family_runtime(&mut family);
         Ok(family)
+    }
+
+    fn collect_running_app_ids(families: &[AppFamily]) -> HashSet<String> {
+        families
+            .iter()
+            .flat_map(|f| f.executables.iter())
+            .filter(|e| e.is_running)
+            .map(|e| e.id.clone())
+            .collect()
+    }
+
+    fn apply_effective_network_capability(
+        families: &mut [AppFamily],
+        traffic_stats: &[AppTrafficStats],
+    ) {
+        let active_net_ids: HashSet<&str> = traffic_stats
+            .iter()
+            .filter(|s| {
+                s.upload_bytes_total > 0
+                    || s.download_bytes_total > 0
+                    || s.active_connections > 0
+                    || s.blocked_attempt_bytes > 0
+            })
+            .map(|s| s.app_id.as_str())
+            .collect();
+
+        for fam in families.iter_mut() {
+            let fam_override = fam.action == RuleAction::Allow
+                || fam.speed_limit.is_active()
+                || fam.speed_limit.priority != TrafficPriority::Normal;
+            for exe in &mut fam.executables {
+                if !exe.network_capable
+                    && (fam_override
+                        || exe.action == RuleAction::Allow
+                        || exe.speed_limit.is_active()
+                        || exe.speed_limit.priority != TrafficPriority::Normal
+                        || active_net_ids.contains(exe.id.as_str()))
+                {
+                    exe.network_capable = true;
+                }
+            }
+        }
+    }
+
+    fn promote_runtime_network_capable(&self, candidate_ids: &[String]) {
+        if candidate_ids.is_empty() {
+            return;
+        }
+        let fresh_ids: Vec<String> = {
+            let mut rt = self.runtime.lock();
+            candidate_ids
+                .iter()
+                .filter(|id| rt.promoted_network_capable_ids.insert((*id).clone()))
+                .cloned()
+                .collect()
+        };
+        for app_id in fresh_ids {
+            let _ = self.store.promote_executable_network_capable(&app_id);
+        }
+    }
+
+    fn hydrate_family_runtime(&self, family: &mut AppFamily) {
+        let procs = snapshot_running_processes();
+        let _ = compute_scoped_runtimes_for_families(std::slice::from_mut(family), &procs);
+        let traffic_stats = self.traffic.snapshot_apps();
+        Self::apply_effective_network_capability(std::slice::from_mut(family), &traffic_stats);
     }
 
     fn merge_discovered_families_locked(
@@ -782,7 +876,11 @@ impl NetLockCoordinator {
             if let Some(prev_fam) = existing_fams.get(&fam.id) {
                 fam.action = prev_fam.action;
                 fam.speed_limit = prev_fam.speed_limit.clone();
-                if preserve_existing_names && !prev_fam.name.trim().is_empty() {
+                fam.is_system_group |= prev_fam.is_system_group;
+                if fam.id == WINDOWS_SYSTEM_FAMILY_ID {
+                    fam.is_system_group = true;
+                    fam.name = "Windows System".to_string();
+                } else if preserve_existing_names && !prev_fam.name.trim().is_empty() {
                     fam.name = prev_fam.name.clone();
                 }
                 if fam.publisher.is_none() {
@@ -799,6 +897,7 @@ impl NetLockCoordinator {
                 if let Some(prev_exe) = existing_exes.get(&exe.id) {
                     exe.action = prev_exe.action;
                     exe.speed_limit = prev_exe.speed_limit.clone();
+                    exe.network_capable |= prev_exe.network_capable;
                     exe.first_seen_at = prev_exe.first_seen_at;
                     if preserve_existing_names {
                         exe.grouping_reason = prev_exe.grouping_reason.clone();
@@ -840,9 +939,12 @@ impl NetLockCoordinator {
             let _ = self.store.delete_preserved_overrides(&consumed_override_paths);
         }
         let mut all = self.store.list_families()?;
+        let traffic_stats = self.traffic.snapshot_apps();
         if !all.is_empty() {
             let procs = snapshot_running_processes();
             let _ = compute_scoped_runtimes_for_families(&mut all, &procs);
+            self.runtime.lock().last_running_app_ids = Self::collect_running_app_ids(&all);
+            Self::apply_effective_network_capability(&mut all, &traffic_stats);
         }
         self.traffic.sync_known_families(&all);
         let settings = self.store.load_settings()?;
@@ -1193,12 +1295,23 @@ impl NetLockCoordinator {
                     if !families.is_empty() {
                         let procs = snapshot_running_processes();
                         let current_scoped = compute_scoped_runtimes_for_families(&mut families, &procs);
-                        let changed = self.runtime.lock().last_scoped_allow_exes != current_scoped;
-                        if changed {
+                        let current_running = Self::collect_running_app_ids(&families);
+                        let (scoped_changed, running_changed) = {
+                            let mut rt = self.runtime.lock();
+                            let sc = rt.last_scoped_allow_exes != current_scoped;
+                            let rc = rt.last_running_app_ids != current_running;
+                            if rc {
+                                rt.last_running_app_ids = current_running;
+                            }
+                            (sc, rc)
+                        };
+                        if scoped_changed {
                             if let Ok(settings) = self.store.load_settings() {
                                 let _guard = self.op_lock.lock();
                                 let _ = self.reapply_enforcement_locked(&settings);
                             }
+                            self.emit(IpcEvent::AppTreeUpdated(families));
+                        } else if running_changed {
                             self.emit(IpcEvent::AppTreeUpdated(families));
                         }
                     }
@@ -1280,6 +1393,7 @@ impl NetLockCoordinator {
             .unwrap_or(hour_bucket);
 
         let mut deltas = Vec::new();
+        let mut active_net_apps = Vec::new();
         let should_prune_minute = {
             let mut rt = self.runtime.lock();
             for app in apps {
@@ -1293,6 +1407,9 @@ impl NetLockCoordinator {
                 if ul > 0 || dl > 0 {
                     deltas.push((app.app_id.clone(), ul, dl));
                 }
+                if ul > 0 || dl > 0 || app.active_connections > 0 || app.blocked_attempt_bytes > 0 {
+                    active_net_apps.push(app.app_id.clone());
+                }
             }
             if now.signed_duration_since(rt.last_minute_prune) >= ChronoDuration::hours(1) {
                 rt.last_minute_prune = now;
@@ -1301,6 +1418,7 @@ impl NetLockCoordinator {
                 false
             }
         };
+        self.promote_runtime_network_capable(&active_net_apps);
 
         for (app_id, ul, dl) in deltas {
             let _ = self.store.record_traffic_bucket(&TrafficHistoryBucket {
@@ -1356,6 +1474,7 @@ impl NetLockCoordinator {
         for attempt in attempts {
             let norm = normalize_windows_path(&attempt.exe_path);
             let app_id = stable_app_id(&norm);
+            self.promote_runtime_network_capable(std::slice::from_ref(&app_id));
 
             // Skip if already session-permitted or already explicitly allowed
             let already_allowed = {

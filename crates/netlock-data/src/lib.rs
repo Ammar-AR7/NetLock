@@ -77,6 +77,7 @@ mod tests {
                     discovery_source: DiscoverySource::ProgramFiles,
                     process_role: ProcessRole::Application,
                     partial_guardrail_note: None,
+                    network_capable: true,
                     first_seen_at: now,
                     last_seen_at: now,
                 },
@@ -105,11 +106,13 @@ mod tests {
                     discovery_source: DiscoverySource::RunningProcess,
                     process_role: ProcessRole::Helper,
                     partial_guardrail_note: Some("test note".into()),
+                    network_capable: true,
                     first_seen_at: now,
                     last_seen_at: now,
                 },
             ],
             scoped_runtimes: vec![],
+            is_system_group: false,
         };
 
         store.upsert_family(&family).expect("upsert family");
@@ -358,10 +361,114 @@ mod tests {
                 speed_limit: SpeedLimitRule::default(),
                 executables: vec![],
                 scoped_runtimes: vec![],
+                is_system_group: false,
             })
             .expect("insert orphan");
         assert_eq!(store.prune_orphaned_families().expect("prune orphan"), 1);
         assert!(store.list_families().unwrap().is_empty());
+    }
+
+    #[test]
+    fn v3_migration_preserves_family_rules_skips_build_scripts_and_persists_new_flags() {
+        let db = crate::sqlite::SqliteDb::open_in_memory().expect("open raw sqlite");
+        db.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+             INSERT INTO schema_migrations VALUES (1, datetime('now'));
+             INSERT INTO schema_migrations VALUES (2, datetime('now'));
+             CREATE TABLE app_families (
+                 id TEXT PRIMARY KEY, name TEXT NOT NULL, publisher TEXT,
+                 publisher_verified INTEGER NOT NULL DEFAULT 0, install_root TEXT NOT NULL,
+                 icon_base64 TEXT, action TEXT NOT NULL, download_kbps INTEGER,
+                 upload_kbps INTEGER, priority TEXT NOT NULL DEFAULT 'normal'
+             );
+             CREATE TABLE app_executables (
+                 id TEXT PRIMARY KEY, family_id TEXT NOT NULL, name TEXT NOT NULL,
+                 exe_path TEXT NOT NULL UNIQUE, install_dir TEXT NOT NULL, publisher TEXT,
+                 publisher_verified INTEGER NOT NULL DEFAULT 0, product_name TEXT,
+                 version TEXT, icon_base64 TEXT, action TEXT NOT NULL,
+                 download_kbps INTEGER, upload_kbps INTEGER, priority TEXT NOT NULL DEFAULT 'normal',
+                 grouping_reason_json TEXT NOT NULL, parent_exe_id TEXT,
+                 is_system_critical INTEGER NOT NULL DEFAULT 0,
+                 is_windows_update_component INTEGER NOT NULL DEFAULT 0,
+                 discovery_source TEXT NOT NULL, process_role TEXT NOT NULL DEFAULT 'application',
+                 partial_guardrail_note TEXT, first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL
+             );
+             INSERT INTO app_families VALUES ('fam_pt', 'PowerToys', 'Microsoft Corporation', 1, 'c:\\program files\\powertoys', NULL, 'allow', 2048, NULL, 'high');
+             INSERT INTO app_executables VALUES ('app_pt', 'fam_pt', 'PowerToys.exe', 'C:\\Program Files\\PowerToys\\PowerToys.exe', 'C:\\Program Files\\PowerToys', 'Microsoft Corporation', 1, 'PowerToys', NULL, NULL, 'allow', NULL, NULL, 'normal', '{\"kind\":\"root\"}', NULL, 0, 0, 'program_files', 'application', NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+             INSERT INTO app_families VALUES ('fam_bs', 'build-script-build', NULL, 0, 'c:\\proj\\target-stage\\debug\\build', NULL, 'allow', NULL, NULL, 'normal');
+             INSERT INTO app_executables VALUES ('app_bs', 'fam_bs', 'build-script-build.exe', 'E:\\Proj\\target-stage\\debug\\build\\build-script-build.exe', 'E:\\Proj\\target-stage\\debug\\build', NULL, 0, NULL, NULL, NULL, 'allow', NULL, NULL, 'normal', '{\"kind\":\"root\"}', NULL, 0, 0, 'running_process', 'application', NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+        )
+        .expect("seed v2 tables");
+
+        let store = SqliteStore::from_db(db).expect("migrate v2 -> v3");
+        assert!(store.take_v2_rescan_needed());
+        assert!(store.list_families().expect("purged pre-v3 fragmented families").is_empty());
+
+        let overrides = store.load_preserved_overrides().expect("preserved overrides");
+        let pt = overrides
+            .get(r"c:\program files\powertoys\powertoys.exe")
+            .expect("PowerToys override preserved");
+        assert_eq!(pt.0, RuleAction::Allow);
+        assert_eq!(pt.1.download_kbps, Some(2048));
+        assert_eq!(pt.1.priority, TrafficPriority::High);
+        assert!(
+            !overrides.contains_key(r"e:\proj\target-stage\debug\build\build-script-build.exe"),
+            "transient build script must not be carried over"
+        );
+
+        let now = Utc::now();
+        let fam_id = "fam_windows_system".to_string();
+        let tool_path = r"C:\Windows\System32\calc_tool.exe";
+        let tool_id = stable_app_id(tool_path);
+        let fam = AppFamily {
+            id: fam_id.clone(),
+            name: "Windows System".into(),
+            publisher: Some("Microsoft Windows".into()),
+            publisher_verified: true,
+            install_root: r"c:\windows\system32".into(),
+            icon_base64: None,
+            action: RuleAction::Block,
+            speed_limit: SpeedLimitRule::default(),
+            executables: vec![AppExecutable {
+                id: tool_id.clone(),
+                family_id: fam_id.clone(),
+                name: "calc_tool.exe".into(),
+                exe_path: tool_path.into(),
+                install_dir: r"c:\windows\system32".into(),
+                publisher: Some("Microsoft Windows".into()),
+                publisher_verified: true,
+                product_name: None,
+                version: None,
+                icon_base64: None,
+                action: RuleAction::Block,
+                speed_limit: SpeedLimitRule::default(),
+                grouping_reason: AppGroupingReason::Root,
+                parent_exe_id: None,
+                is_running: false,
+                active_pids: vec![],
+                is_system_critical: false,
+                is_windows_update_component: false,
+                discovery_source: DiscoverySource::ProgramFiles,
+                process_role: ProcessRole::Application,
+                partial_guardrail_note: None,
+                network_capable: false,
+                first_seen_at: now,
+                last_seen_at: now,
+            }],
+            scoped_runtimes: vec![],
+            is_system_group: true,
+        };
+        store.upsert_family(&fam).expect("upsert system group");
+        let loaded = store.get_family(&fam_id).expect("get").expect("present");
+        assert!(loaded.is_system_group);
+        assert!(!loaded.executables[0].network_capable);
+
+        assert!(store.promote_executable_network_capable(&tool_id).expect("promote network_capable"));
+        assert!(!store.promote_executable_network_capable(&tool_id).expect("idempotent promote"));
+        // Subsequent scan with network_capable = false must keep promoted = true (MAX)
+        store.upsert_family(&fam).expect("rescan upsert");
+        let after = store.get_family(&fam_id).expect("get after").expect("present");
+        assert!(after.executables[0].network_capable);
     }
 
     #[test]
@@ -411,10 +518,12 @@ mod tests {
                     discovery_source: DiscoverySource::ProgramFiles,
                     process_role: ProcessRole::Application,
                     partial_guardrail_note: None,
+                    network_capable: true,
                     first_seen_at: now,
                     last_seen_at: now,
                 }],
                 scoped_runtimes: vec![],
+                is_system_group: false,
             })
             .expect("upsert browser family");
 

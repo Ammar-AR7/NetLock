@@ -51,6 +51,7 @@ export interface AppExecutable {
   is_running: boolean;
   is_system_critical: boolean;
   is_windows_update_component: boolean;
+  network_capable?: boolean;
   discovery_source: DiscoverySource;
   process_role?: ProcessRole;
   partial_guardrail_note?: string | null;
@@ -79,6 +80,7 @@ export interface AppFamily {
   icon_base64: string | null;
   action: RuleAction;
   speed_limit: SpeedLimitRule;
+  is_system_group?: boolean;
   executables: AppExecutable[];
   scoped_runtimes?: ScopedRuntimeUsage[];
 }

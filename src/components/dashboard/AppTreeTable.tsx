@@ -30,6 +30,7 @@ import {
   type RuleAction,
   type SpeedLimitRule,
   type SpeedLimitTarget,
+  type TrafficPriority,
   resolveEffectiveAction,
 } from '@/types/ipc';
 import { SpeedLimitEditorModal } from './SpeedLimitPopover';
@@ -148,6 +149,31 @@ export const AppTreeTable: React.FC<AppTreeTableProps> = ({
     return `${[dl, ul].filter(Boolean).join(' ')} KB/s`;
   };
 
+  const renderPriorityBadge = (priority: TrafficPriority, hasSpeedCap: boolean) => {
+    if (priority === 'high') {
+      return (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-amber-500/40 bg-amber-500/15 text-amber-500 text-[10px] font-bold">
+          <ArrowUp className="w-2.5 h-2.5 shrink-0" />
+          <span>{t.priorityHighLabel}</span>
+        </span>
+      );
+    }
+    if (priority === 'low') {
+      return (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-slate-500/35 bg-slate-500/10 text-[var(--muted-text)] text-[10px] font-bold">
+          <ArrowDown className="w-2.5 h-2.5 shrink-0" />
+          <span>{t.priorityLowLabel}</span>
+        </span>
+      );
+    }
+    if (!hasSpeedCap) return null;
+    return (
+      <span className="inline-flex items-center px-2 py-0.5 rounded-full border border-[var(--surface-border)] text-[var(--muted-text)] text-[10px] font-semibold">
+        {t.priorityNormalLabel}
+      </span>
+    );
+  };
+
   if (families.length === 0) {
     return (
       <div className="rounded-2xl border border-dashed border-[var(--surface-border)] bg-[var(--surface-card)] p-8 text-center text-sm text-[var(--muted-text)]">
@@ -163,11 +189,11 @@ export const AppTreeTable: React.FC<AppTreeTableProps> = ({
           <table className="w-full border-collapse text-start">
             <thead>
               <tr className="border-b border-[var(--surface-border)] bg-slate-500/5 text-[11px] font-bold uppercase tracking-wider text-[var(--muted-text)]">
-                <th className="py-3 px-4 text-start min-w-[260px]">{t.colApplication}</th>
-                <th className="py-3 px-3 text-start min-w-[165px]">{t.colRule}</th>
-                <th className="py-3 px-3 text-start min-w-[140px]">{t.colSpeedLimit}</th>
-                <th className="py-3 px-3 text-start min-w-[145px]">{t.colLiveSpeed}</th>
-                <th className="py-3 px-4 text-start min-w-[160px]">{t.colNetworkData}</th>
+                <th className="py-3 px-3.5 text-start min-w-[215px]">{t.colApplication}</th>
+                <th className="py-3 px-3 text-start min-w-[140px]">{t.colRule}</th>
+                <th className="py-3 px-3 text-start min-w-[135px]">{t.colSpeedLimit}</th>
+                <th className="py-3 px-3 text-start min-w-[115px]">{t.colLiveSpeed}</th>
+                <th className="py-3 px-3.5 text-start min-w-[125px]">{t.colNetworkData}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--surface-border)] text-xs">
@@ -252,6 +278,12 @@ export const AppTreeTable: React.FC<AppTreeTableProps> = ({
                                   <BadgeCheck className="w-3.5 h-3.5 text-sky-500 shrink-0" />
                                 </span>
                               ) : null}
+                              {fam.is_system_group && (
+                                <Badge variant="info" className="text-[10px]">
+                                  <ShieldCheck className="w-3 h-3" />
+                                  {t.systemGroupBadge}
+                                </Badge>
+                              )}
                               <Badge variant="neutral" className="text-[10px]">
                                 <FolderTree className="w-3 h-3" />
                                 {fam.executables.length} {t.membersCount}
@@ -265,7 +297,7 @@ export const AppTreeTable: React.FC<AppTreeTableProps> = ({
                             <p
                               dir="ltr"
                               title={fam.install_root}
-                              className="text-[11px] text-[var(--muted-text)] truncate max-w-[280px] font-mono mt-0.5"
+                              className="text-[11px] text-[var(--muted-text)] truncate max-w-[230px] xl:max-w-[300px] font-mono mt-0.5"
                             >
                               {fam.publisher ? `${fam.publisher} • ` : ''}
                               {fam.install_root}
@@ -292,7 +324,7 @@ export const AppTreeTable: React.FC<AppTreeTableProps> = ({
                         </div>
                       </td>
 
-                      {/* Family Speed Limiter + Inspect */}
+                      {/* Family Speed Limiter + Priority + Inspect */}
                       <td className="py-3 px-3">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <button
@@ -305,7 +337,9 @@ export const AppTreeTable: React.FC<AppTreeTableProps> = ({
                               })
                             }
                             className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border text-[11px] font-mono font-semibold transition-colors ${
-                              fam.speed_limit.download_kbps || fam.speed_limit.upload_kbps
+                              fam.speed_limit.download_kbps ||
+                              fam.speed_limit.upload_kbps ||
+                              fam.speed_limit.priority !== 'normal'
                                 ? 'border-[var(--primary-color)]/40 bg-[var(--primary-soft)] text-[var(--primary-color)]'
                                 : 'border-[var(--surface-border)] text-[var(--muted-text)] hover:text-[var(--foreground)] hover:bg-slate-500/10'
                             }`}
@@ -313,6 +347,10 @@ export const AppTreeTable: React.FC<AppTreeTableProps> = ({
                             <Gauge className="w-3.5 h-3.5 shrink-0" />
                             <span>{formatCapBadge(fam.speed_limit)}</span>
                           </button>
+                          {renderPriorityBadge(
+                            fam.speed_limit.priority,
+                            Boolean(fam.speed_limit.download_kbps || fam.speed_limit.upload_kbps)
+                          )}
                           {onInspectFamily && (
                             <button
                               type="button"
@@ -391,7 +429,9 @@ export const AppTreeTable: React.FC<AppTreeTableProps> = ({
                             fam.executables.some((item) => item.id === exe.parent_exe_id)
                         );
                         const activeLimit =
-                          exe.speed_limit.download_kbps || exe.speed_limit.upload_kbps
+                          exe.speed_limit.download_kbps ||
+                          exe.speed_limit.upload_kbps ||
+                          exe.speed_limit.priority !== 'normal'
                             ? exe.speed_limit
                             : fam.speed_limit;
 
@@ -492,20 +532,26 @@ export const AppTreeTable: React.FC<AppTreeTableProps> = ({
                             </td>
 
                             <td className="py-2.5 px-3">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setLimitEdit({
-                                    target: { scope: 'executable', id: exe.id },
-                                    title: exe.name,
-                                    limit: exe.speed_limit,
-                                  })
-                                }
-                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[var(--surface-border)] text-[11px] font-mono text-[var(--muted-text)] hover:text-[var(--foreground)] hover:bg-slate-500/10"
-                              >
-                                <Gauge className="w-3 h-3" />
-                                <span>{formatCapBadge(activeLimit)}</span>
-                              </button>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setLimitEdit({
+                                      target: { scope: 'executable', id: exe.id },
+                                      title: exe.name,
+                                      limit: exe.speed_limit,
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[var(--surface-border)] text-[11px] font-mono text-[var(--muted-text)] hover:text-[var(--foreground)] hover:bg-slate-500/10"
+                                >
+                                  <Gauge className="w-3 h-3" />
+                                  <span>{formatCapBadge(activeLimit)}</span>
+                                </button>
+                                {renderPriorityBadge(
+                                  activeLimit.priority,
+                                  Boolean(activeLimit.download_kbps || activeLimit.upload_kbps)
+                                )}
+                              </div>
                             </td>
 
                             <td className="py-2.5 px-3">
