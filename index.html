@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="ar" dir="rtl" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>NetLock — Internet Access Control</title>
+    <link rel="icon" type="image/svg+xml" href="/logo.svg" />
+    <script>
+      (function () {
+        try {
+          var search = window.location.search || '';
+          var isSplash = search.indexOf('view=splash') !== -1;
+          var root = document.documentElement;
+          if (isSplash) {
+            root.style.background = 'transparent';
+            root.style.setProperty('--background', 'transparent');
+          }
+          var raw = localStorage.getItem('netlock-ui-preferences');
+          if (raw) {
+            var parsed = JSON.parse(raw);
+            var st = parsed && parsed.state ? parsed.state : parsed;
+            var lang = st && st.language === 'en' ? 'en' : 'ar';
+            var theme = st && st.theme ? st.theme : 'dark';
+            var accent =
+              st && st.customColors && st.customColors.primaryAccent
+                ? st.customColors.primaryAccent
+                : '#0EA5E9';
+            var canvas =
+              st && st.customColors && st.customColors.canvasBg
+                ? st.customColors.canvasBg
+                : theme === 'light'
+                  ? '#F2F4F9'
+                  : '#090D16';
+            root.setAttribute('lang', lang);
+            root.setAttribute('dir', lang === 'ar' ? 'rtl' : 'ltr');
+            if (theme === 'light') {
+              root.classList.remove('dark');
+              root.classList.add('light');
+            } else {
+              root.classList.add('dark');
+              root.classList.remove('light');
+            }
+            root.style.setProperty('--primary-color', accent);
+            root.style.setProperty('--background', isSplash ? 'transparent' : canvas);
+          }
+        } catch (_) {}
+      })();
+    </script>
+  </head>
+  <body class="bg-background text-foreground antialiased">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,73 @@
+import React, { useEffect, useState } from 'react';
+import { NetLockLogo } from '@/components/brand/NetLockLogo';
+import { finishSplash } from '@/core/ipc/client';
+import { syncThemeDom, useUIStore } from '@/core/store/useUIStore';
+import { isDarkTheme } from '@/core/theme/palette';
+
+export const SplashScreenApp: React.FC = () => {
+  const uiState = useUIStore();
+  const dark = isDarkTheme(uiState.theme, uiState.customColors.canvasBg);
+  const [progress, setProgress] = useState(18);
+
+  useEffect(() => {
+    syncThemeDom(uiState);
+    // Preserve transparent frameless canvas around the rounded splash card after theme sync.
+    document.documentElement.style.background = 'transparent';
+    document.documentElement.style.setProperty('--background', 'transparent');
+    document.body.style.backgroundColor = 'transparent';
+  }, [uiState]);
+
+  useEffect(() => {
+    const raf = window.requestAnimationFrame(() => setProgress(100));
+    const timer = window.setTimeout(() => {
+      void finishSplash();
+    }, 700);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.clearTimeout(timer);
+    };
+  }, []);
+
+  return (
+    <div className="h-screen w-screen overflow-hidden bg-transparent p-2.5 flex items-center justify-center select-none">
+      <div
+        className="relative w-full h-full rounded-3xl border shadow-2xl flex flex-col items-center justify-between px-7 py-6 overflow-hidden"
+        style={{
+          backgroundColor: dark ? '#0A1525' : '#FCFCFE',
+          borderColor: dark ? 'rgba(68, 223, 151, 0.22)' : 'rgba(11, 159, 216, 0.22)',
+        }}
+      >
+        {/* Subtle brand gradient halo */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute -top-16 left-1/2 -translate-x-1/2 w-72 h-40 rounded-full blur-3xl opacity-25"
+          style={{
+            background: 'linear-gradient(135deg, #0B9FD8 0%, #19C4A3 50%, #44DF97 100%)',
+          }}
+        />
+
+        <div className="relative z-10 flex-1 flex items-center justify-center">
+          <NetLockLogo variant="full" size={88} isDark={dark} />
+        </div>
+
+        {/* Sleek fast progress track */}
+        <div className="relative z-10 w-full max-w-[240px] space-y-1.5">
+          <div
+            className="h-1.5 w-full rounded-full overflow-hidden"
+            style={{
+              backgroundColor: dark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(15, 23, 42, 0.08)',
+            }}
+          >
+            <div
+              className="h-full rounded-full transition-all duration-700 ease-out"
+              style={{
+                width: `${progress}%`,
+                background: 'linear-gradient(90deg, #0B9FD8 0%, #19C4A3 50%, #44DF97 100%)',
+              }}
+            />
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

@@ -1,0 +1,68 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "NetLock",
+  "version": "1.0.0",
+  "identifier": "com.netlock.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "NetLock",
+        "visible": false,
+        "focus": false,
+        "dragDropEnabled": false,
+        "width": 1280,
+        "height": 840,
+        "minWidth": 720,
+        "minHeight": 560,
+        "resizable": true,
+        "fullscreen": false
+      },
+      {
+        "label": "splash",
+        "title": "NetLock",
+        "url": "index.html?view=splash",
+        "visible": true,
+        "center": true,
+        "decorations": false,
+        "transparent": true,
+        "resizable": false,
+        "skipTaskbar": true,
+        "alwaysOnTop": true,
+        "width": 420,
+        "height": 290
+      }
+    ],
+    "withGlobalTauri": true,
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "windows": {
+      "nsis": {
+        "installMode": "perMachine",
+        "installerHooks": "nsis/hooks.nsh"
+      }
+    },
+    "resources": {
+      "resources/netlock-service.exe": "resources/netlock-service.exe",
+      "resources/WinDivert.dll": "resources/WinDivert.dll",
+      "resources/WinDivert64.sys": "resources/WinDivert64.sys"
+    },
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ]
+  }
+}

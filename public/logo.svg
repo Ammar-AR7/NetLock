@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <linearGradient id="netlockGrad" x1="160" y1="940" x2="864" y2="84" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B9FD8" />
+      <stop offset="50%" stop-color="#19C4A3" />
+      <stop offset="100%" stop-color="#44DF97" />
+    </linearGradient>
+  </defs>
+  <path
+    fill="url(#netlockGrad)"
+    fill-rule="evenodd"
+    d="M284 344 V286 A228 228 0 0 1 740 286 V344 H656 V286 A144 144 0 0 0 368 286 V344 Z"
+  />
+  <path
+    fill="url(#netlockGrad)"
+    d="M176 392 H302 L710 782 V392 H848 V936 H722 L314 546 V936 H176 Z"
+  />
+</svg>

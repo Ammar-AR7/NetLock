@@ -1,0 +1,23 @@
+# Dependencies & frontend build artifacts
+node_modules/
+dist/
+
+# Rust / Cargo / Tauri build outputs
+target/
+target-stage/
+src-tauri/target/
+src-tauri/target-stage/
+*.pdb
+
+# Runtime databases, logs, and environment files
+*.db
+*.db-wal
+*.db-shm
+*.log
+.env
+.env.*
+
+# Packaged installers & staged native binaries
+NetLock_Setup.exe
+src-tauri/resources/netlock-service.exe
+src-tauri/resources/WinDivert*
