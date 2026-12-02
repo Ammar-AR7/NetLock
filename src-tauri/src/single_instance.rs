@@ -81,6 +81,33 @@ fn focus_existing_netlock_window() {
 }
 
 #[cfg(target_os = "windows")]
+fn resolve_create_mutex_error(
+    err_hresult: windows::core::HRESULT,
+    pipe_name: &str,
+    minimize_requested: bool,
+) -> SingleInstanceOutcome {
+    use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+    let is_access_denied = err_hresult == ERROR_ACCESS_DENIED.to_hresult();
+    let pipe_activated = if !minimize_requested {
+        try_send_show_pipe(pipe_name)
+    } else {
+        false
+    };
+
+    if is_access_denied || pipe_activated {
+        if !minimize_requested && !pipe_activated {
+            focus_existing_netlock_window();
+        }
+        SingleInstanceOutcome::ActivatedExisting
+    } else {
+        SingleInstanceOutcome::Primary(SingleInstanceGuard {
+            handle: windows::Win32::Foundation::HANDLE::default(),
+        })
+    }
+}
+
+#[cfg(target_os = "windows")]
 pub fn acquire_or_activate_with(
     mutex_name: &str,
     pipe_name: &str,
@@ -108,15 +135,7 @@ pub fn acquire_or_activate_with(
                 SingleInstanceOutcome::Primary(SingleInstanceGuard { handle })
             }
         }
-        Err(_) => {
-            // If mutex creation failed due to an existing restricted handle, try activating it.
-            if !minimize_requested && !try_send_show_pipe(pipe_name) {
-                focus_existing_netlock_window();
-            }
-            SingleInstanceOutcome::Primary(SingleInstanceGuard {
-                handle: windows::Win32::Foundation::HANDLE::default(),
-            })
-        }
+        Err(err) => resolve_create_mutex_error(err.code(), pipe_name, minimize_requested),
     }
 }
 
@@ -260,5 +279,67 @@ mod tests {
         assert!(activated.load(Ordering::SeqCst));
 
         drop(guard);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn error_access_denied_returns_activated_existing_without_pipe() {
+        use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+        let unused_pipe = format!(
+            r"\\.\pipe\NetLockMissingPipeTest_{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        // Use minimize_requested=true to avoid sleeping 10x50ms on missing pipe while testing ERROR_ACCESS_DENIED.
+        let outcome_min =
+            resolve_create_mutex_error(ERROR_ACCESS_DENIED.to_hresult(), &unused_pipe, true);
+        assert!(matches!(outcome_min, SingleInstanceOutcome::ActivatedExisting));
+
+        let outcome_show =
+            resolve_create_mutex_error(ERROR_ACCESS_DENIED.to_hresult(), &unused_pipe, false);
+        assert!(matches!(outcome_show, SingleInstanceOutcome::ActivatedExisting));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn non_access_denied_error_with_live_pipe_activates_existing() {
+        use windows::Win32::Foundation::E_FAIL;
+
+        let pipe_name = format!(
+            r"\\.\pipe\NetLockErrPipeTest_{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let pipe_srv = pipe_name.clone();
+        let activated = Arc::new(AtomicBool::new(false));
+        let activated_srv = activated.clone();
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("build test tokio runtime");
+        let srv_handle = rt.spawn(async move {
+            use tokio::io::AsyncReadExt;
+            use tokio::net::windows::named_pipe::ServerOptions;
+
+            let mut server = ServerOptions::new()
+                .first_pipe_instance(true)
+                .create(&pipe_srv)
+                .expect("create test error-fallback pipe");
+            server.connect().await.expect("accept test client");
+            let mut buf = [0u8; 64];
+            let n = server.read(&mut buf).await.expect("read SHOW command");
+            if String::from_utf8_lossy(&buf[..n])
+                .trim()
+                .eq_ignore_ascii_case("SHOW")
+            {
+                activated_srv.store(true, Ordering::SeqCst);
+            }
+        });
+
+        std::thread::sleep(Duration::from_millis(60));
+        let outcome = resolve_create_mutex_error(E_FAIL, &pipe_name, false);
+        assert!(matches!(outcome, SingleInstanceOutcome::ActivatedExisting));
+        rt.block_on(srv_handle).expect("server join");
+        assert!(activated.load(Ordering::SeqCst));
     }
 }
