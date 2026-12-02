@@ -36,20 +36,13 @@ pub struct AdapterCounters {
     pub out_octets: u64,
 }
 
-/// Pure profile matcher: matches `adapter_guid` first, then Wi-Fi `ssid`, else falls back to default unknown policy.
+/// Pure profile matcher: when Wi-Fi `ssid` is present, matches `ssid` first (preferring matching `adapter_guid`);
+/// matches `adapter_guid` alone only for profiles with no non-empty `ssid`; else falls back to default unknown policy.
 pub fn resolve_profile_for_adapter<'a>(
     adapter: &ActiveNetworkInfo,
     profiles: &'a [NetworkProfile],
 ) -> Option<&'a NetworkProfile> {
     let norm_guid = adapter.adapter_guid.trim().to_ascii_lowercase();
-    if let Some(p) = profiles.iter().find(|p| {
-        p.adapter_guid
-            .as_deref()
-            .map(|g| g.trim().to_ascii_lowercase() == norm_guid)
-            .unwrap_or(false)
-    }) {
-        return Some(p);
-    }
 
     if let Some(ssid) = &adapter.ssid {
         let norm_ssid = ssid.trim().to_ascii_lowercase();
@@ -59,10 +52,37 @@ pub fn resolve_profile_for_adapter<'a>(
                     .as_deref()
                     .map(|s| s.trim().to_ascii_lowercase() == norm_ssid)
                     .unwrap_or(false)
+                    && p.adapter_guid
+                        .as_deref()
+                        .map(|g| g.trim().to_ascii_lowercase() == norm_guid)
+                        .unwrap_or(false)
+            }) {
+                return Some(p);
+            }
+            if let Some(p) = profiles.iter().find(|p| {
+                p.ssid
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase() == norm_ssid)
+                    .unwrap_or(false)
             }) {
                 return Some(p);
             }
         }
+    }
+
+    if let Some(p) = profiles.iter().find(|p| {
+        let profile_has_ssid = p
+            .ssid
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        !profile_has_ssid
+            && p.adapter_guid
+                .as_deref()
+                .map(|g| g.trim().to_ascii_lowercase() == norm_guid)
+                .unwrap_or(false)
+    }) {
+        return Some(p);
     }
 
     profiles
@@ -526,5 +546,59 @@ mod tests {
         assert!(adapter_priority_score(&wifi) > adapter_priority_score(&vmnet));
         assert!(adapter_priority_score(&wifi) > adapter_priority_score(&apipa));
         assert!(adapter_priority_score(&wifi) > adapter_priority_score(&wifi_direct));
+    }
+
+    #[test]
+    fn ssid_takes_precedence_over_shared_wifi_adapter_guid() {
+        let default_p = NetworkProfile::default_unknown_policy();
+        let mk_wifi_profile = |id: &str, ssid: &str| NetworkProfile {
+            id: id.into(),
+            name: ssid.into(),
+            is_default_unknown_policy: false,
+            adapter_guid: Some("{WIFI-CARD-GUID}".into()),
+            ssid: Some(ssid.into()),
+            adapter_kind: NetworkAdapterKind::Wifi,
+            auto_switch_mode: Some(FirewallMode::WhitelistGuard),
+            ask_to_connect_enabled: true,
+            update_block_enabled: false,
+            quota_enabled: false,
+            quota_period: QuotaPeriod::Daily,
+            quota_limit_bytes: 0,
+            quota_action: QuotaAction::AskCutContinue,
+            quota_cut_active: false,
+            quota_continued_until: None,
+            bytes_used_today: 0,
+            bytes_used_month: 0,
+            last_connected_at: None,
+        };
+        let ammar = mk_wifi_profile("wifi_ammar", "Ammar");
+        let rswifi = mk_wifi_profile("wifi_rs5g", "rsWiFi-5G");
+        let profiles = vec![default_p, ammar, rswifi];
+
+        let adapter_rs = ActiveNetworkInfo {
+            adapter_guid: "{WIFI-CARD-GUID}".into(),
+            interface_name: "Intel(R) Wi-Fi 6".into(),
+            friendly_name: "Wi-Fi".into(),
+            ssid: Some("rsWiFi-5G".into()),
+            kind: NetworkAdapterKind::Wifi,
+            is_connected: true,
+            is_vpn_or_warp: false,
+            ipv4_addresses: vec!["192.168.1.50".into()],
+            ipv6_addresses: vec![],
+            assigned_profile_id: String::new(),
+            assigned_profile_name: String::new(),
+            upload_bps: 0,
+            download_bps: 0,
+            upload_bytes_session: 0,
+            download_bytes_session: 0,
+        };
+        let matched = resolve_profile_for_adapter(&adapter_rs, &profiles).expect("rsWiFi-5G profile");
+        assert_eq!(matched.id, "wifi_rs5g");
+
+        // Unknown SSID on the same Wi-Fi card GUID must NOT be hijacked by Ammar or rsWiFi-5G!
+        let mut adapter_other = adapter_rs;
+        adapter_other.ssid = Some("CafeGuest".into());
+        let fallback = resolve_profile_for_adapter(&adapter_other, &profiles).expect("default fallback");
+        assert_eq!(fallback.id, DEFAULT_UNKNOWN_NETWORK_PROFILE_ID);
     }
 }

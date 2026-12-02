@@ -823,13 +823,49 @@ impl NetLockCoordinator {
     }
 
     pub fn upsert_network_profile(&self, profile: NetworkProfile) -> DomainResult<NetworkProfile> {
-        let _guard = self.op_lock.lock();
-        self.store.upsert_network_profile(&profile)?;
-        let profiles = self.store.list_network_profiles()?;
-        self.traffic.update_profiles(profiles);
-        let settings = self.store.load_settings()?;
-        let _ = self.reapply_enforcement_locked(&settings);
+        let (is_active_primary, active_nets) = {
+            let _guard = self.op_lock.lock();
+            self.store.upsert_network_profile(&profile)?;
+            let profiles = self.store.list_network_profiles()?;
+            self.traffic.update_profiles(profiles.clone());
+            let active_nets = self.traffic.snapshot_networks();
+            let is_active = pick_primary_adapter(&active_nets)
+                .and_then(|n| resolve_profile_for_adapter(n, &profiles))
+                .is_some_and(|p| p.id == profile.id);
+            let settings = self.store.load_settings()?;
+            let _ = self.reapply_enforcement_locked(&settings);
+            (is_active, active_nets)
+        };
+
+        if is_active_primary {
+            self.sync_active_profile_enforcement(&profile);
+            self.emit(IpcEvent::NetworkChanged {
+                active_networks: active_nets,
+                applied_profile: profile.clone(),
+            });
+        }
         Ok(profile)
+    }
+
+    fn sync_active_profile_enforcement(&self, active_profile: &NetworkProfile) {
+        let Ok(cur_settings) = self.store.load_settings() else {
+            return;
+        };
+        let desired_mode = active_profile
+            .auto_switch_mode
+            .unwrap_or(cur_settings.firewall_mode);
+        if desired_mode != FirewallMode::Paused
+            && active_profile.update_block_enabled != cur_settings.windows_update_block_enabled
+        {
+            let _ = self.set_update_block(active_profile.update_block_enabled);
+        }
+        if let Some(auto_mode) = active_profile.auto_switch_mode {
+            if let Ok(latest) = self.store.load_settings() {
+                if latest.firewall_mode != auto_mode {
+                    let _ = self.set_firewall_mode(auto_mode);
+                }
+            }
+        }
     }
 
     pub fn respond_ask_to_connect(
@@ -1008,16 +1044,7 @@ impl NetLockCoordinator {
                 active_networks: traffic_snap.active_networks.clone(),
                 applied_profile: active_profile.clone(),
             });
-            if let Ok(cur_settings) = self.store.load_settings() {
-                if active_profile.update_block_enabled && !cur_settings.windows_update_block_enabled {
-                    let _ = self.set_update_block(true);
-                }
-                if let Some(auto_mode) = active_profile.auto_switch_mode {
-                    if cur_settings.firewall_mode != auto_mode {
-                        let _ = self.set_firewall_mode(auto_mode);
-                    }
-                }
-            }
+            self.sync_active_profile_enforcement(&active_profile);
         }
 
         // 2. Accumulate interface bytes & check Data Quota thresholds

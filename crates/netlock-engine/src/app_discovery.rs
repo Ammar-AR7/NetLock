@@ -1261,11 +1261,11 @@ fn scan_program_folders() -> Vec<String> {
     }
     for env_var in ["ProgramFiles", "ProgramFiles(x86)"] {
         if let Ok(val) = std::env::var(env_var) {
-            roots.push((PathBuf::from(val), 3));
+            roots.push((PathBuf::from(val), 6));
         }
     }
 
-    const PER_ROOT_EXE_LIMIT: usize = 800;
+    const PER_ROOT_EXE_LIMIT: usize = 2500;
     let mut exes = Vec::new();
     let mut seen_dirs = HashSet::new();
     for (root, depth) in roots {

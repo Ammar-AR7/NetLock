@@ -685,4 +685,42 @@ mod tests {
             IpcResponse::UsageSummary(s) if s.granularity_used == HistoryGranularity::Minute
         ));
     }
+
+    #[test]
+    fn upserting_active_network_profile_applies_mode_and_update_block_symmetrically() {
+        let (coord, store, _fw) = build_test_coordinator();
+
+        let mut profile = NetworkProfile {
+            id: "net_test".into(),
+            name: "Test Net".into(),
+            is_default_unknown_policy: false,
+            adapter_guid: Some("{TEST-WIFI}".into()),
+            ssid: Some("TestSSID".into()),
+            adapter_kind: NetworkAdapterKind::Wifi,
+            auto_switch_mode: Some(FirewallMode::MonitorOnly),
+            ask_to_connect_enabled: true,
+            update_block_enabled: true,
+            quota_enabled: false,
+            quota_period: QuotaPeriod::Daily,
+            quota_limit_bytes: 0,
+            quota_action: QuotaAction::AskCutContinue,
+            quota_cut_active: false,
+            quota_continued_until: None,
+            bytes_used_today: 0,
+            bytes_used_month: 0,
+            last_connected_at: None,
+        };
+        coord.upsert_network_profile(profile.clone()).expect("upsert active profile on");
+        let after_on = store.load_settings().expect("settings after enable");
+        assert_eq!(after_on.firewall_mode, FirewallMode::MonitorOnly);
+        assert!(after_on.windows_update_block_enabled);
+
+        // Toggle update_block_enabled -> false & mode -> WhitelistGuard symmetrically
+        profile.update_block_enabled = false;
+        profile.auto_switch_mode = Some(FirewallMode::WhitelistGuard);
+        coord.upsert_network_profile(profile).expect("upsert active profile off");
+        let after_off = store.load_settings().expect("settings after disable");
+        assert_eq!(after_off.firewall_mode, FirewallMode::WhitelistGuard);
+        assert!(!after_off.windows_update_block_enabled);
+    }
 }
