@@ -1,0 +1,140 @@
+<div align="center">
+  <img src="public/logo.png" alt="NetLock Logo" width="88" />
+  <h1>NetLock</h1>
+  <p><strong>Smart Windows WFP Firewall, Process Lineage Guard &amp; Real-Time Traffic Monitor</strong></p>
+  <p>جدار حماية ذكي لويندوز، وحارس استهلاك الشبكة وإدارة التبعيات بالوقت الحقيقي</p>
+
+  <p>
+    <a href="https://github.com/Ammar-AR7/NetLock/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/Release-v1.0.0-10B981?style=for-the-badge" alt="Release v1.0.0" /></a>
+    <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0EA5E9?style=for-the-badge" alt="Windows 10/11 x64" />
+    <img src="https://img.shields.io/badge/Engine-Rust%20%2B%20WFP%20%2B%20ETW%20%2B%20WinDivert-F97316?style=for-the-badge" alt="Rust WFP ETW WinDivert" />
+    <img src="https://img.shields.io/badge/UI-Tauri%20v2%20%2B%20React%20%2B%20TypeScript-6366F1?style=for-the-badge" alt="Tauri v2 React" />
+    <img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-64748B?style=for-the-badge" alt="License" />
+  </p>
+
+  <p>
+    <a href="#-download--quick-start">Download v1.0.0</a> •
+    <a href="#-key-features">Features</a> •
+    <a href="#-how-to-use">How to Use</a> •
+    <a href="#-architecture">Architecture</a> •
+    <a href="#-نظرة-عامة-بالعربية">العربية</a>
+  </p>
+</div>
+
+---
+
+<div align="center">
+  <img src="docs/screenshots/netlock-dashboard.jpg" alt="NetLock Dashboard Screenshot" width="100%" />
+</div>
+
+---
+
+## Why NetLock?
+
+Most desktop firewalls either overwhelm you with raw socket tables, break when a system-wide VPN (`Cloudflare WARP`, WireGuard, OpenVPN) is enabled, or lose track of child tools (`language_server.exe`, `node.exe`, updaters, WebView hosts) spawned by modern apps.
+
+**NetLock** combines a lightweight **Rust Windows Service** operating directly on the **Windows Filtering Platform (WFP)** with a crisp **Tauri v2 + React** desktop console — giving you instant visibility, pre-VPN enforcement, smart parent-child inheritance, and per-app bandwidth shaping with near-zero idle footprint.
+
+---
+
+## ✨ Key Features
+
+- **Pre-VPN WFP Firewall Enforcement**
+  - Evaluates `FWPM_CONDITION_ALE_APP_ID` at `ALE_AUTH_CONNECT` & `ALE_AUTH_RECV_ACCEPT` **before** VPN/WARP tunnel encapsulation, so blocked apps can never leak through a system-wide VPN.
+  - Built-in immutable **Core Guardrails** keep Loopback, DHCP (`67/68/546/547`), System DNS (`53`), RDP (`3389`), and optional **Cloudflare WARP & Encrypted DNS (`DoH/DoT/DNSCrypt`)** working safely.
+- **Process Lineage v2 & Two-Tier Scoped Runtimes**
+  - Automatically groups desktop apps with their dedicated helpers (e.g., IDE + `language_server.exe` + updaters) while enforcing hard boundaries around OS launchers (`svchost.exe`, `services.exe`, `explorer.exe`) so unrelated apps never merge into a single Windows bucket.
+  - Shared runtimes (`cmd.exe`, `powershell.exe`, `node.exe`, `msedgewebview2.exe`) keep their own standalone rule **and** appear dynamically under the parent app that spawned them with scoped session inheritance and conflict detection.
+  - Native **Microsoft Store (UWP / MSIX)** discovery (`WindowsApps` & `AppModel`) so apps like Unigram, WhatsApp, or Store utilities appear cleanly by name and icon.
+- **Accurate Real-Time ETW Traffic & Historical Analytics**
+  - Consumes `Microsoft-Windows-Kernel-Network` ETW events in real time with filtering for loopback, link-local, multicast, and broadcast noise.
+  - Separates blocked outbound send attempts from actual internet consumption, with per-app and per-network historical rollups (5-minute, hourly, daily) across custom date ranges.
+- **Per-App Speed Limiting (`WinDivert`)**
+  - Throttle download and upload speeds (`KB/s`) per application family or individual executable with High / Normal / Low packet priority.
+- **Network Profiles & Data Quotas**
+  - Matches Wi-Fi `SSID` first (then wired adapter GUID, then Default Policy), automatically switching firewall mode (`Whitelist Guard`, `Monitor Only`, `Paused`), Windows Update blocking, Ask-to-Connect prompts, and daily/monthly data caps with **Cut / Continue** alerts.
+- **Reversible Windows Update Blocker & Panic Reset**
+  - Atomically snapshots and suspends Windows Update services (`wuauserv`, `UsoSvc`, `BITS`, `DoSvc`, `WaaSMedicSvc`) and blocks updater binaries via WFP — with one-click **Restore Default** recovery.
+- **Bilingual RTL/LTR Desktop Experience**
+  - Full **Arabic (RTL)** and **English (LTR)** UI, Light/Dark/Custom themes, smart auto-expanding child search, single-instance guard (`Local\NetLockDesktopSingleInstanceMutex`), and silent System Tray operation.
+
+---
+
+## 📥 Download & Quick Start
+
+1. Download **`NetLock_1.0.0_x64-setup.exe`** from the [**v1.0.0 Release Page**](https://github.com/Ammar-AR7/NetLock/releases/tag/v1.0.0).
+2. Run the installer (UAC Administrator prompt required once to register and start `NetLockService` + `WinDivert` driver cleanly).
+3. Launch **NetLock** from the Start Menu or System Tray.
+
+---
+
+## 🧭 How to Use
+
+### 1. Protection Modes
+| Mode | Arabic | Behavior |
+| :--- | :--- | :--- |
+| **Whitelist Guard** | الحظر الفوري | Blocks all non-whitelisted apps by default while preserving Core Guardrails. |
+| **Monitor Only** | حظر المحدد فقط | Permits general traffic and blocks only explicitly blocked apps while logging activity. |
+| **Paused** | إيقاف الحظر | Removes all NetLock WFP filters, clears speed limits, and restores Windows Update services. |
+
+### 2. Managing Apps, Child Helpers & Shared Runtimes
+- Toggle any **Application Family** between **Allow** and **Block**; dedicated child executables inherit the parent decision automatically (`Inherit`), or can be overridden individually.
+- Search any parent app, child helper (`language_server`), or runtime (`node`, `cmd`): matching families **auto-expand** and float matching child entries to the top.
+- Use **Set Speed Limit** (`KB/s`) to cap download/upload speeds or click **Inspect** to view per-app historical charts and duration spans.
+
+### 3. Per-Network Automation
+- Open **Network Profiles & Quotas** to bind specific Wi-Fi SSIDs (e.g., Home vs Mobile Hotspot) to their own firewall mode, Windows Update block toggle, Ask-to-Connect setting, and daily/monthly data quota.
+
+---
+
+## 🏗 Architecture
+
+```text
+NetLock/
+├── crates/
+│   ├── netlock-domain/   # Pure domain models, ProcessRole, AppFamily, ScopedRuntimeUsage, ports
+│   ├── netlock-ipc/      # Named-pipe IPC protocol & event contracts
+│   ├── netlock-data/     # SQLite persistence, schema v2 migrations, traffic history rollups
+│   ├── netlock-engine/   # WFP policy compiler, ETW network consumer, WinDivert pacer, UWP/PE discovery
+│   └── netlock-service/  # Windows Service host (SCM), NetLockCoordinator runtime & pipe server
+├── src-tauri/            # Tauri v2 desktop host, single-instance guard, tray, alert popup, NSIS hooks
+├── src/                  # React 19 + TypeScript + TanStack Router/Query + Zustand + Tailwind UI
+└── scripts/              # Service install/uninstall & WinDivert setup helpers
+```
+
+### Build from Source (Windows x64)
+
+Prerequisites: **Rust (stable MSVC)**, **Node.js 20+**, **NSIS** (for Tauri installer bundling).
+
+```powershell
+# 1. Install frontend dependencies
+npm install
+
+# 2. Run all Rust & TypeScript checks
+cargo test --workspace --offline
+cargo test --manifest-path src-tauri\Cargo.toml --offline
+npx tsc --noEmit
+npm run build
+
+# 3. Build Release service + Tauri NSIS installer
+cargo build --release --package netlock-service --offline --target-dir target-stage
+Copy-Item target-stage\release\netlock-service.exe src-tauri\resources\netlock-service.exe -Force
+npx tauri build --ignore-version-mismatches -- --target-dir target-stage
+```
+
+---
+
+## 🇸🇦 نظرة عامة بالعربية
+
+**NetLock** هو جدار حماية ذكي ومتكامل لنظام ويندوز (10/11 64-bit) مبني بلغة **Rust** و **Tauri v2 + React**؛ يتيح لك التحكم الكامل في وصول التطبيقات للإنترنت، ومراقبة الاستهلاك اللحظي والتاريخي، وتحديد سرعة التحميل والرفع لكل برنامج بدقة عالية:
+
+* **حماية ما قبل الـ VPN:** يعمل مباشرة عبر **Windows Filtering Platform (WFP)** قبل تغليف النفق، ما يمنع أي تطبيق محظور من تسريب الاتصال حتى عند تشغيل VPN أو Cloudflare WARP.
+* **فهم ذكي للأبناء والمشغلات المشتركة:** يعرض كل برنامج مع أدواته التابعة له ويرث لها الصلاحية تلقائياً، ويفصل تطبيقات المتجر (مثل Unigram) وخدمات النظام والشركات بوضوح دون تداخل.
+* **أوضاع حماية مرنة لكل شبكة:** يمكنك ربط كل شبكة Wi-Fi (حسب اسم الشبكة `SSID`) بوضعها الخاص وحصة بيانات يومية أو شهرية مع تنبيه **(قطع / إكمال)**.
+* **حظر تحديثات ويندوز بأمان:** إيقاف قابل للاستعادة الفورية مع زر **استعادة الوضع الافتراضي**.
+
+---
+
+## 📄 License
+
+Dual-licensed under **MIT** or **Apache-2.0**.
