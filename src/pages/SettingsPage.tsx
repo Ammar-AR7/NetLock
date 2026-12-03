@@ -1,17 +1,22 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { getVersion } from '@tauri-apps/api/app';
 import {
   BellRing,
   Check,
   CheckCircle2,
+  Download,
+  Keyboard,
   Lock,
   Palette,
   Play,
+  RefreshCw,
   RotateCcw,
   Settings as SettingsIcon,
   ShieldCheck,
   Terminal,
   Trash2,
   Wrench,
+  X,
 } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { Badge } from '@/components/ui/Badge';
@@ -25,6 +30,11 @@ import { PageIntroBanner } from '@/components/ui/PageIntroBanner';
 import { Switch } from '@/components/ui/Switch';
 import { useTranslation } from '@/core/i18n/useTranslation';
 import {
+  applyGlobalShortcuts,
+  checkForAppUpdate,
+  downloadAndInstallUpdate,
+  getGlobalShortcutsStatus,
+  isTauriRuntime,
   previewAlertPopup,
   runServiceAction,
   setAutostartEnabled,
@@ -35,13 +45,15 @@ import {
   useSnapshotQuery,
 } from '@/core/query/useNetLockData';
 import { useUIStore } from '@/core/store/useUIStore';
+import { useUpdaterStore } from '@/core/store/useUpdaterStore';
 import {
   THEME_PRESETS,
   getPaletteContrastReport,
   type SupportedFontFamily,
   type SupportedTheme,
 } from '@/core/theme/palette';
-import type { CoreGuardrail, ServiceAction } from '@/types/ipc';
+import { formatBytes } from '@/core/utils/format';
+import type { CoreGuardrail, GlobalShortcutsStatus, ServiceAction, ShortcutBindState } from '@/types/ipc';
 
 const BASELINE_GUARDRAILS: CoreGuardrail[] = [
   {
@@ -118,6 +130,33 @@ const BASELINE_GUARDRAILS: CoreGuardrail[] = [
   },
 ];
 
+function formatCapturedShortcut(e: React.KeyboardEvent): string | null {
+  if (['Control', 'Alt', 'Shift', 'Meta'].includes(e.key)) {
+    return null;
+  }
+  const mods: string[] = [];
+  if (e.ctrlKey) mods.push('Ctrl');
+  if (e.altKey) mods.push('Alt');
+  if (e.shiftKey) mods.push('Shift');
+
+  let mainKey = '';
+  if (/^[a-z0-9]$/i.test(e.key)) {
+    mainKey = e.key.toUpperCase();
+  } else if (/^F([1-9]|1[0-2])$/i.test(e.key)) {
+    mainKey = e.key.toUpperCase();
+  } else if (e.key === ' ') {
+    mainKey = 'Space';
+  } else if (['Insert', 'Delete', 'Home', 'End', 'PageUp', 'PageDown', 'Pause'].includes(e.key)) {
+    mainKey = e.key;
+  } else if (e.key.startsWith('Arrow')) {
+    mainKey = e.key.slice(5);
+  }
+  if (!mainKey) return null;
+  const isFn = /^F([1-9]|1[0-2])$/.test(mainKey);
+  if (mods.length === 0 && !isFn) return null;
+  return [...mods, mainKey].join('+');
+}
+
 export const SettingsPage: React.FC = () => {
   const { t, language } = useTranslation();
   const ui = useUIStore(
@@ -129,6 +168,9 @@ export const SettingsPage: React.FC = () => {
       primaryColor: s.primaryColor,
       customColors: s.customColors,
       swatches: s.swatches,
+      autoCheckUpdates: s.autoCheckUpdates,
+      autoInstallUpdates: s.autoInstallUpdates,
+      shortcuts: s.shortcuts,
       setTheme: s.setTheme,
       setLanguage: s.setLanguage,
       setFontSize: s.setFontSize,
@@ -138,18 +180,28 @@ export const SettingsPage: React.FC = () => {
       commitCustomAccentHex: s.commitCustomAccentHex,
       setElementColor: s.setElementColor,
       resetColorsToDefault: s.resetColorsToDefault,
+      setAutoCheckUpdates: s.setAutoCheckUpdates,
+      setAutoInstallUpdates: s.setAutoInstallUpdates,
+      setShortcutsConfig: s.setShortcutsConfig,
+      resetShortcutsToDefault: s.resetShortcutsToDefault,
     }))
   );
+  const updater = useUpdaterStore();
   const hostStatus = useHostStatusQuery();
   const connected = hostStatus.data?.connection.connected ?? false;
   const snapshotQuery = useSnapshotQuery(connected);
   const { updateSettings } = useNetLockMutations();
 
+  const [appVersion, setAppVersion] = useState('1.0.4');
   const [hexInput, setHexInput] = useState(ui.customColors.primaryAccent);
   const [colorSaved, setColorSaved] = useState(false);
   const [svcFeedback, setSvcFeedback] = useState<string | null>(null);
   const [svcBusy, setSvcBusy] = useState(false);
   const [fullUninstallOpen, setFullUninstallOpen] = useState(false);
+  const [recordingField, setRecordingField] = useState<
+    null | 'toggle_window' | 'toggle_unblock_all' | 'toggle_update_block'
+  >(null);
+  const [shortcutStatus, setShortcutStatus] = useState<GlobalShortcutsStatus | null>(null);
   const appearanceSyncTimerRef = useRef<number | null>(null);
   const colorSavedTimerRef = useRef<number | null>(null);
   const latestSettingsRef = useRef(snapshotQuery.data?.settings);
@@ -158,6 +210,16 @@ export const SettingsPage: React.FC = () => {
   const contrastReport = getPaletteContrastReport(ui.customColors);
   const guardrails = snapshotQuery.data?.guardrails ?? BASELINE_GUARDRAILS;
   const engineStatus = snapshotQuery.data?.engine_status;
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    void getVersion()
+      .then((v) => setAppVersion(v))
+      .catch(() => {});
+    void getGlobalShortcutsStatus()
+      .then((st) => setShortcutStatus(st))
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     setHexInput(ui.customColors.primaryAccent);
@@ -239,6 +301,48 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
+  const handleCheckUpdates = async () => {
+    updater.setChecking(true);
+    updater.setLastError(null);
+    try {
+      const res = await checkForAppUpdate();
+      updater.setLatestRelease(res);
+    } catch (err) {
+      updater.setLastError(err instanceof Error ? err.message : String(err));
+    } finally {
+      updater.setChecking(false);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    const rel = updater.latestRelease;
+    if (!rel?.download_url || updater.installing) return;
+    updater.setInstalling(true);
+    updater.setLastError(null);
+    try {
+      await downloadAndInstallUpdate({
+        downloadUrl: rel.download_url,
+        version: rel.latest_version,
+        expectedSha256: rel.expected_sha256,
+        assetSizeBytes: rel.asset_size_bytes,
+      });
+    } catch (err) {
+      updater.setInstalling(false);
+      updater.setLastError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const applyShortcutsChange = async (nextPatch: Partial<typeof ui.shortcuts>) => {
+    const merged = { ...ui.shortcuts, ...nextPatch };
+    ui.setShortcutsConfig(nextPatch);
+    try {
+      const st = await applyGlobalShortcuts(merged);
+      setShortcutStatus(st);
+    } catch {
+      // Ignored in browser preview
+    }
+  };
+
   const fonts: SupportedFontFamily[] = [
     'Cairo',
     'Tajawal',
@@ -260,7 +364,7 @@ export const SettingsPage: React.FC = () => {
       <Card className="p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3">
         <NetLockLogo variant="horizontal" size={42} />
         <div className="flex items-center gap-2">
-          <Badge variant="primary">v1.0.3</Badge>
+          <Badge variant="primary">v{appVersion}</Badge>
           <Badge variant={connected ? 'success' : 'warning'}>
             {connected ? t.serviceConnectedBadge : t.serviceOfflineBadge}
           </Badge>
@@ -571,6 +675,265 @@ export const SettingsPage: React.FC = () => {
             <span>{t.testQuotaPopupBtn}</span>
           </Button>
         </div>
+      </Card>
+
+      {/* Global Keyboard Shortcuts */}
+      <Card data-tour="settings-shortcuts" className="p-4 sm:p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-[var(--primary-soft)] text-[var(--primary-color)] flex items-center justify-center shrink-0">
+              <Keyboard className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <h3 className="text-sm font-bold">{t.shortcutsTitle}</h3>
+              <p className="text-[11px] text-[var(--muted-text)] mt-0.5">{t.shortcutsSubtitle}</p>
+            </div>
+          </div>
+          <Button
+            size="xs"
+            variant="outline"
+            onClick={() => {
+              ui.resetShortcutsToDefault();
+              void applyGlobalShortcuts({
+                enabled: true,
+                toggle_window: 'Ctrl+Alt+N',
+                toggle_unblock_all: 'Ctrl+Alt+U',
+                toggle_update_block: 'Ctrl+Alt+W',
+              })
+                .then(setShortcutStatus)
+                .catch(() => {});
+            }}
+          >
+            <RotateCcw className="w-3 h-3" />
+            <span>{t.shortcutResetBtn}</span>
+          </Button>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--surface-border)] p-3 text-xs">
+          <span className="font-semibold">{t.shortcutsEnabledLabel}</span>
+          <Switch
+            checked={ui.shortcuts.enabled}
+            onChange={(next) => void applyShortcutsChange({ enabled: next })}
+          />
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-xs">
+          {(
+            [
+              ['toggle_window', t.shortcutOpenWindowLabel, shortcutStatus?.toggle_window],
+              [
+                'toggle_unblock_all',
+                t.shortcutToggleUnblockAllLabel,
+                shortcutStatus?.toggle_unblock_all,
+              ],
+              [
+                'toggle_update_block',
+                t.shortcutToggleUpdateBlockLabel,
+                shortcutStatus?.toggle_update_block,
+              ],
+            ] as Array<
+              [
+                'toggle_window' | 'toggle_unblock_all' | 'toggle_update_block',
+                string,
+                ShortcutBindState | undefined,
+              ]
+            >
+          ).map(([field, label, bind]) => {
+            const val = ui.shortcuts[field];
+            const isRecording = recordingField === field;
+            return (
+              <div
+                key={field}
+                className="rounded-xl border border-[var(--surface-border)] p-3 space-y-2 flex flex-col justify-between min-w-0"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <span className="font-semibold leading-snug">{label}</span>
+                  {val && (
+                    <Badge
+                      variant={
+                        !ui.shortcuts.enabled
+                          ? 'neutral'
+                          : bind?.error
+                            ? 'danger'
+                            : bind?.active
+                              ? 'success'
+                              : 'neutral'
+                      }
+                      className="shrink-0 text-[10px]"
+                    >
+                      {bind?.error
+                        ? t.shortcutConflictLabel
+                        : bind?.active
+                          ? t.shortcutActiveLabel
+                          : t.statusOff}
+                    </Badge>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={!ui.shortcuts.enabled}
+                    onClick={() => setRecordingField(isRecording ? null : field)}
+                    onBlur={() => setRecordingField((curr) => (curr === field ? null : curr))}
+                    onKeyDown={(e) => {
+                      if (!isRecording) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (e.key === 'Escape') {
+                        setRecordingField(null);
+                        return;
+                      }
+                      const formatted = formatCapturedShortcut(e);
+                      if (formatted) {
+                        setRecordingField(null);
+                        void applyShortcutsChange({ [field]: formatted });
+                      }
+                    }}
+                    className={`flex-1 h-9 rounded-xl border px-2.5 font-mono text-xs font-bold transition-all text-center ${
+                      isRecording
+                        ? 'border-[var(--primary-color)] bg-[var(--primary-soft)] text-[var(--primary-color)] ring-2 ring-[var(--primary-color)]/30'
+                        : 'border-[var(--surface-border)] bg-slate-500/5 text-[var(--foreground)] hover:border-[var(--primary-color)]/50'
+                    } disabled:opacity-50`}
+                  >
+                    {isRecording ? t.shortcutPressKeysHint : val || '—'}
+                  </button>
+                  {val && (
+                    <button
+                      type="button"
+                      title={t.shortcutClearLabel}
+                      onClick={() => void applyShortcutsChange({ [field]: '' })}
+                      className="w-8 h-9 rounded-xl border border-[var(--surface-border)] flex items-center justify-center text-[var(--muted-text)] hover:text-rose-500 transition-colors shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                {bind?.error && (
+                  <p dir="ltr" className="text-[10px] font-mono text-rose-500 break-all">
+                    {bind.error}
+                  </p>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </Card>
+
+      {/* Direct GitHub Auto-Updater */}
+      <Card data-tour="settings-updater" className="p-4 sm:p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-[var(--primary-soft)] text-[var(--primary-color)] flex items-center justify-center shrink-0">
+              <Download className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <h3 className="text-sm font-bold">{t.updaterTitle}</h3>
+              <p className="text-[11px] text-[var(--muted-text)] mt-0.5">{t.updaterSubtitle}</p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {updater.latestRelease && (
+              <Badge variant={updater.latestRelease.update_available ? 'warning' : 'success'}>
+                {updater.latestRelease.update_available
+                  ? `${t.updateAvailableBadge}: v${updater.latestRelease.latest_version}`
+                  : `${t.upToDateBadge} (v${appVersion})`}
+              </Badge>
+            )}
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={updater.checking || updater.installing}
+              onClick={() => void handleCheckUpdates()}
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${updater.checking ? 'animate-spin' : ''}`} />
+              <span>{updater.checking ? t.checkingUpdatesBtn : t.checkUpdatesBtn}</span>
+            </Button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--surface-border)] p-3">
+            <span className="font-semibold">{t.autoCheckUpdatesLabel}</span>
+            <Switch
+              checked={ui.autoCheckUpdates}
+              onChange={(next) => ui.setAutoCheckUpdates(next)}
+            />
+          </div>
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--surface-border)] p-3">
+            <span className="font-semibold">{t.autoInstallUpdatesLabel}</span>
+            <Switch
+              checked={ui.autoInstallUpdates}
+              onChange={(next) => ui.setAutoInstallUpdates(next)}
+            />
+          </div>
+        </div>
+
+        {updater.latestRelease?.update_available && (
+          <div className="rounded-xl border border-[var(--primary-color)]/35 bg-[var(--primary-soft)]/35 p-3.5 space-y-2.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className="font-black text-[var(--foreground)]">
+                  {updater.latestRelease.release_title || `v${updater.latestRelease.latest_version}`}
+                </p>
+                {updater.latestRelease.asset_size_bytes && (
+                  <p dir="ltr" className="text-[11px] font-mono text-[var(--muted-text)] mt-0.5">
+                    {updater.latestRelease.asset_name} •{' '}
+                    {formatBytes(updater.latestRelease.asset_size_bytes)}
+                  </p>
+                )}
+              </div>
+              {updater.latestRelease.download_url && (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={updater.installing}
+                  onClick={() => void handleInstallUpdate()}
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>{t.installUpdateNowBtn}</span>
+                </Button>
+              )}
+            </div>
+
+            {updater.latestRelease.release_notes && (
+              <div className="rounded-lg border border-[var(--surface-border)] bg-[var(--surface-card)]/70 p-2.5 text-[11px] text-[var(--muted-text)] whitespace-pre-wrap max-h-36 overflow-y-auto">
+                {updater.latestRelease.release_notes}
+              </div>
+            )}
+
+            {updater.progress && updater.installing && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] font-semibold">
+                  <span>
+                    {updater.progress.stage === 'verifying'
+                      ? t.verifyingUpdateLabel
+                      : updater.progress.stage === 'launching'
+                        ? t.launchingUpdateLabel
+                        : t.downloadingUpdateLabel}
+                  </span>
+                  <span dir="ltr" className="font-mono">
+                    {updater.progress.percent}%
+                  </span>
+                </div>
+                <div className="h-2 rounded-full bg-slate-500/20 overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-[var(--primary-color)] transition-all duration-150"
+                    style={{ width: `${updater.progress.percent}%` }}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {updater.lastError && (
+          <p dir="ltr" className="text-xs font-mono text-rose-500 break-all">
+            {updater.lastError}
+          </p>
+        )}
       </Card>
 
       {/* Engine & Windows Service Diagnostics */}

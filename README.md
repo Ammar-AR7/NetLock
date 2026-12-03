@@ -5,7 +5,7 @@
   <p>جدار حماية ذكي لويندوز، وحارس استهلاك الشبكة وإدارة التبعيات بالوقت الحقيقي</p>
 
   <p>
-    <a href="https://github.com/Ammar-AR7/NetLock/releases/tag/v1.0.3"><img src="https://img.shields.io/badge/Release-v1.0.3-10B981?style=for-the-badge" alt="Release v1.0.3" /></a>
+    <a href="https://github.com/Ammar-AR7/NetLock/releases/tag/v1.0.4"><img src="https://img.shields.io/badge/Release-v1.0.4-10B981?style=for-the-badge" alt="Release v1.0.4" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0EA5E9?style=for-the-badge" alt="Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/Engine-Rust%20%2B%20WFP%20%2B%20ETW%20%2B%20WinDivert-F97316?style=for-the-badge" alt="Rust WFP ETW WinDivert" />
     <img src="https://img.shields.io/badge/UI-Tauri%20v2%20%2B%20React%20%2B%20TypeScript-6366F1?style=for-the-badge" alt="Tauri v2 React" />
@@ -13,7 +13,7 @@
   </p>
 
   <p>
-    <a href="#-download--quick-start">Download v1.0.3</a> •
+    <a href="#-download--quick-start">Download v1.0.4</a> •
     <a href="#-key-features">Features</a> •
     <a href="#-how-to-use">How to Use</a> •
     <a href="#-architecture">Architecture</a> •
@@ -56,13 +56,13 @@ Most desktop firewalls either overwhelm you with raw socket tables, break when a
 - **Reversible Windows Update Blocker & Panic Reset**
   - Atomically snapshots and suspends Windows Update services (`wuauserv`, `UsoSvc`, `BITS`, `DoSvc`, `WaaSMedicSvc`) and blocks updater binaries via WFP — with one-click **Restore Default** recovery.
 - **Bilingual RTL/LTR Desktop Experience**
-  - Full **Arabic (RTL)** and **English (LTR)** UI, Light/Dark/Custom themes, smart auto-expanding child search, single-instance guard (`Local\NetLockDesktopSingleInstanceMutex`), and silent System Tray operation.
+  - Full **Arabic (RTL)** and **English (LTR)** UI, Light/Dark/Custom themes, smart auto-expanding child search, single-instance guard (`Local\NetLockDesktopSingleInstanceMutex`), silent System Tray operation, customizable global Windows hotkeys (`Ctrl+Alt+N` / `Ctrl+Alt+U` / `Ctrl+Alt+W`), interactive multi-screen Spotlight Guided Tour, seamless in-place NSIS upgrades, and built-in GitHub auto-updater with SHA-256 verification.
 
 ---
 
 ## 📥 Download & Quick Start
 
-1. Download **`NetLock_1.0.3_x64-setup.exe`** from the [**v1.0.3 Release Page**](https://github.com/Ammar-AR7/NetLock/releases/tag/v1.0.3).
+1. Download **`NetLock_Setup.exe`** (`NetLock_1.0.4_x64-setup.exe`) from the [**v1.0.4 Release Page**](https://github.com/Ammar-AR7/NetLock/releases/tag/v1.0.4).
 2. Run the installer (UAC Administrator prompt required once to register and start `NetLockService` + `WinDivert` driver cleanly).
 3. Launch **NetLock** from the Start Menu or System Tray.
 

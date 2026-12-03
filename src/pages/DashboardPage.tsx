@@ -342,7 +342,7 @@ export const DashboardPage: React.FC = () => {
       <TimeRangeFilterBar value={timeRange} onChange={setTimeRange} />
 
       {/* KPI Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+      <div data-tour="dashboard-kpis" className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
         <Card className="p-4 flex items-center justify-between gap-3">
           <div className="min-w-0">
             <p className="text-xs font-semibold text-[var(--muted-text)] truncate">
@@ -379,7 +379,7 @@ export const DashboardPage: React.FC = () => {
       </div>
 
       {/* Filter & Actions Toolbar */}
-      <Card className="p-3 sm:p-4 space-y-3">
+      <Card data-tour="dashboard-filters" className="p-3 sm:p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2.5">
           <div className="relative flex-1 min-w-[220px] max-w-md">
             <Search className="w-4 h-4 text-[var(--muted-text)] absolute top-1/2 -translate-y-1/2 start-3 pointer-events-none" />
@@ -496,26 +496,28 @@ export const DashboardPage: React.FC = () => {
       </Card>
 
       {/* Expandable App Family Tree Table */}
-      <AppTreeTable
-        families={filteredFamilies}
-        periodUsageByApp={periodUsageByApp}
-        periodActive={!resolvedWindow.isLive}
-        searchQuery={search}
-        expandedFamilies={effectiveExpandedFamilies}
-        busy={mutBusy || !connected}
-        onToggleExpand={(id) =>
-          setExpandedFamilies((prev) => ({ ...prev, [id]: !prev[id] }))
-        }
-        onSetFamilyRule={(family_id, action) =>
-          setFamilyRule.mutate({ family_id, action })
-        }
-        onSetExecutableRule={(exe_id, action) =>
-          setExecutableRule.mutate({ exe_id, action })
-        }
-        onSetSpeedLimit={(target, limit) => setAppSpeedLimit.mutate({ target, limit })}
-        onInspectFamily={setInspectingFamily}
-        onJumpToStandalone={(runtimeName) => setSearch(runtimeName)}
-      />
+      <div data-tour="dashboard-tree" className="min-w-0">
+        <AppTreeTable
+          families={filteredFamilies}
+          periodUsageByApp={periodUsageByApp}
+          periodActive={!resolvedWindow.isLive}
+          searchQuery={search}
+          expandedFamilies={effectiveExpandedFamilies}
+          busy={mutBusy || !connected}
+          onToggleExpand={(id) =>
+            setExpandedFamilies((prev) => ({ ...prev, [id]: !prev[id] }))
+          }
+          onSetFamilyRule={(family_id, action) =>
+            setFamilyRule.mutate({ family_id, action })
+          }
+          onSetExecutableRule={(exe_id, action) =>
+            setExecutableRule.mutate({ exe_id, action })
+          }
+          onSetSpeedLimit={(target, limit) => setAppSpeedLimit.mutate({ target, limit })}
+          onInspectFamily={setInspectingFamily}
+          onJumpToStandalone={(runtimeName) => setSearch(runtimeName)}
+        />
+      </div>
 
       <AppUsageInspectorModal
         family={inspectingFamily}

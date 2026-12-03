@@ -295,7 +295,7 @@ export const AnalyticsPage: React.FC = () => {
       <TimeRangeFilterBar value={timeRange} onChange={setTimeRange} showLivePreset={true} />
 
       {/* Charts Row */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      <div data-tour="analytics-charts" className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <Card className="p-4 sm:p-5 space-y-3 min-w-0">
           <div className="flex items-center justify-between gap-2">
             <h3 className="text-sm font-bold truncate">{t.liveThroughputChart}</h3>
@@ -374,7 +374,7 @@ export const AnalyticsPage: React.FC = () => {
 
       {/* Top Consumers & Network Interfaces */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
-        <Card className="p-4 sm:p-5 space-y-3 min-w-0">
+        <Card data-tour="analytics-top" className="p-4 sm:p-5 space-y-3 min-w-0">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <BarChart3 className="w-4 h-4 text-[var(--primary-color)] shrink-0" />
@@ -578,7 +578,7 @@ export const AnalyticsPage: React.FC = () => {
       </div>
 
       {/* Live Activity Feed */}
-      <Card className="p-4 sm:p-5 space-y-3 min-w-0">
+      <Card data-tour="analytics-feed" className="p-4 sm:p-5 space-y-3 min-w-0">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-bold">{t.activityFeedTitle}</h3>
           <Button

@@ -3,8 +3,10 @@
 mod alerts;
 mod ipc_client;
 mod service_manager;
+mod shortcuts;
 mod single_instance;
 mod tray;
+mod updater;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -17,7 +19,9 @@ use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use alerts::{PendingAlertsSnapshot, PendingAlertsState};
 use ipc_client::{ConnectionSnapshot, PipeConnectionState};
 use service_manager::{HostServiceDiagnostics, ServiceAction};
+use shortcuts::{GlobalShortcutsConfig, GlobalShortcutsStatus};
 use tray::{TrayRuntimeState, IS_QUITTING};
+use updater::UpdateCheckResult;
 
 #[derive(Debug, Serialize)]
 pub struct HostStatusResponse {
@@ -306,6 +310,57 @@ fn show_main_dashboard(app: AppHandle) {
     }
 }
 
+#[tauri::command]
+async fn check_for_app_update() -> Result<UpdateCheckResult, String> {
+    tauri::async_runtime::spawn_blocking(updater::check_latest_release_sync)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn download_and_install_update(
+    app: AppHandle,
+    download_url: String,
+    version: String,
+    expected_sha256: Option<String>,
+    asset_size_bytes: Option<u64>,
+) -> Result<String, String> {
+    let app_worker = app.clone();
+    let dest = tauri::async_runtime::spawn_blocking(move || {
+        updater::download_and_launch_update_sync(
+            &app_worker,
+            &download_url,
+            &version,
+            expected_sha256.as_deref(),
+            asset_size_bytes.unwrap_or(0),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    // Installer was launched elevated via ShellExecuteW("/P /UPDATE /R"); exit cleanly so files unlock cleanly.
+    IS_QUITTING.store(true, Ordering::SeqCst);
+    shortcuts::shutdown();
+    let app_quit = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _ = app_quit.remove_tray_by_id("main_tray");
+        app_quit.exit(0);
+    });
+
+    Ok(dest.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn apply_global_shortcuts(config: GlobalShortcutsConfig) -> Result<GlobalShortcutsStatus, String> {
+    shortcuts::apply(config)
+}
+
+#[tauri::command]
+fn get_global_shortcuts_status() -> GlobalShortcutsStatus {
+    shortcuts::current_status()
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let is_minimized = args.iter().any(|arg| arg == "--minimized");
@@ -345,6 +400,10 @@ fn main() {
             preview_alert_popup,
             show_main_dashboard,
             finish_splash,
+            check_for_app_update,
+            download_and_install_update,
+            apply_global_shortcuts,
+            get_global_shortcuts_status,
         ])
         .setup(move |app| {
             LAUNCHED_MINIMIZED.store(is_minimized, Ordering::SeqCst);
@@ -373,6 +432,11 @@ fn main() {
 
             tray::setup_tray(app, tray_setup.clone())?;
             tray_setup.update_from_settings(app.handle(), &AppSettings::default());
+            shortcuts::spawn_worker(
+                app.handle().clone(),
+                tray_setup.clone(),
+                GlobalShortcutsConfig::default(),
+            );
 
             ipc_client::spawn_event_subscriber(
                 app.handle().clone(),
@@ -399,6 +463,8 @@ fn main() {
         if let tauri::RunEvent::ExitRequested { api, .. } = event {
             if !IS_QUITTING.load(Ordering::SeqCst) {
                 api.prevent_exit();
+            } else {
+                shortcuts::shutdown();
             }
         }
     });

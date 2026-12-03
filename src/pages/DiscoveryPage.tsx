@@ -95,7 +95,7 @@ export const DiscoveryPage: React.FC = () => {
         </div>
       )}
       {/* Header & Deep Scan Trigger */}
-      <Card className="p-4 sm:p-5 space-y-3">
+      <Card data-tour="discovery-header" className="p-4 sm:p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-start gap-3 min-w-0 flex-1">
             <div className="w-10 h-10 rounded-xl bg-[var(--primary-soft)] text-[var(--primary-color)] flex items-center justify-center shrink-0">
@@ -236,7 +236,7 @@ export const DiscoveryPage: React.FC = () => {
         </div>
 
         {/* Sticky Dependency Preview Card */}
-        <div className="lg:col-span-5 lg:sticky lg:top-20 min-w-0">
+        <div data-tour="discovery-preview" className="lg:col-span-5 lg:sticky lg:top-20 min-w-0">
           <Card className="p-4 sm:p-5 space-y-3">
             <div className="flex items-center gap-2">
               <FolderTree className="w-4 h-4 text-[var(--primary-color)] shrink-0" />

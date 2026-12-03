@@ -1,24 +1,46 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Link, useRouterState } from '@tanstack/react-router';
+import { useQueryClient } from '@tanstack/react-query';
 import {
   Activity,
   BookOpen,
   Compass,
+  Download,
   Globe,
   HelpCircle,
+  Keyboard,
   Layers,
   Moon,
   PanelLeft,
   PanelLeftClose,
   Settings,
   Shield,
+  Sparkles,
   Sun,
+  X,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/Badge';
+import { Button } from '@/components/ui/Button';
 import { NetLockLogo } from '@/components/brand/NetLockLogo';
+import { SpotlightTourOverlay } from '@/components/guide/SpotlightTourOverlay';
 import { useTranslation } from '@/core/i18n/useTranslation';
-import { useHostStatusQuery, useLiveTelemetrySync, useSnapshotQuery } from '@/core/query/useNetLockData';
+import {
+  applyGlobalShortcuts,
+  checkForAppUpdate,
+  downloadAndInstallUpdate,
+  isTauriRuntime,
+  listenShortcutTriggered,
+  listenUpdateProgress,
+} from '@/core/ipc/client';
+import {
+  QUERY_KEYS,
+  useHostStatusQuery,
+  useLiveTelemetrySync,
+  useSnapshotQuery,
+} from '@/core/query/useNetLockData';
+import { useTourStore } from '@/core/store/useTourStore';
 import { useUIStore } from '@/core/store/useUIStore';
+import { useUpdaterStore } from '@/core/store/useUpdaterStore';
 import { isDarkTheme } from '@/core/theme/palette';
 import { GlobalControlBar } from './GlobalControlBar';
 import { ServiceStatusBanner } from './ServiceStatusBanner';
@@ -30,20 +52,163 @@ interface AppShellProps {
 export const AppShell: React.FC<AppShellProps> = ({ children }) => {
   const { t, language, isRtl } = useTranslation();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const queryClient = useQueryClient();
+  const startTour = useTourStore((s) => s.startTour);
+
   const {
     theme,
     customColors,
     sidebarCollapsed,
+    autoCheckUpdates,
+    autoInstallUpdates,
+    shortcuts,
     toggleSidebarCollapsed,
     toggleTheme,
     toggleLanguage,
   } = useUIStore();
+
+  const {
+    installing,
+    latestRelease,
+    progress,
+    dismissedVersion,
+    setChecking,
+    setInstalling,
+    setLatestRelease,
+    setProgress,
+    setLastError,
+    dismissVersionBanner,
+  } = useUpdaterStore();
+
+  const [shortcutToast, setShortcutToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const startupCheckDoneRef = useRef(false);
 
   const dark = isDarkTheme(theme, customColors.canvasBg);
   const hostStatusQuery = useHostStatusQuery();
   const connected = hostStatusQuery.data?.connection.connected ?? false;
   const snapshotQuery = useSnapshotQuery(connected);
   useLiveTelemetrySync();
+
+  // Apply persisted global hotkeys cleanly on startup & whenever edited in Settings
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    void applyGlobalShortcuts(shortcuts).catch(() => {});
+  }, [shortcuts]);
+
+  // Listen to global hotkey actions + updater download progress
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlistenShortcut: (() => void) | null = null;
+    let unlistenProgress: (() => void) | null = null;
+
+    void listenShortcutTriggered((ev) => {
+      void queryClient.invalidateQueries({ queryKey: QUERY_KEYS.snapshot });
+      void queryClient.invalidateQueries({ queryKey: QUERY_KEYS.hostStatus });
+
+      const isAr = useUIStore.getState().language === 'ar';
+      let msg = '';
+      if (ev.action === 'toggle_unblock_all') {
+        msg =
+          ev.value === 'paused'
+            ? isAr
+              ? 'الاختصار: تم إيقاف الحظر (فتح الاتصال للكل)'
+              : 'Hotkey: Blocking Paused (All apps unblocked)'
+            : isAr
+              ? 'الاختصار: تم إعادة تفعيل الحظر الفوري'
+              : 'Hotkey: Whitelist Guard Re-enabled';
+      } else if (ev.action === 'toggle_update_block') {
+        msg =
+          ev.value === 'enabled'
+            ? isAr
+              ? 'الاختصار: تم تفعيل حظر تحديثات ويندوز'
+              : 'Hotkey: Windows Update Block Enabled'
+            : isAr
+              ? 'الاختصار: تم إيقاف حظر تحديثات ويندوز'
+              : 'Hotkey: Windows Update Block Disabled';
+      }
+      if (msg) {
+        setShortcutToast(msg);
+        if (toastTimerRef.current !== null) {
+          window.clearTimeout(toastTimerRef.current);
+        }
+        toastTimerRef.current = window.setTimeout(() => {
+          setShortcutToast(null);
+          toastTimerRef.current = null;
+        }, 3200);
+      }
+    }).then((fn) => {
+      unlistenShortcut = fn;
+    });
+
+    void listenUpdateProgress((prog) => {
+      setProgress(prog);
+      if (prog.stage === 'error') {
+        setInstalling(false);
+        if (prog.message) setLastError(prog.message);
+      }
+    }).then((fn) => {
+      unlistenProgress = fn;
+    });
+
+    return () => {
+      unlistenShortcut?.();
+      unlistenProgress?.();
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, [queryClient, setInstalling, setLastError, setProgress]);
+
+  // Silent background check for new GitHub releases shortly after boot
+  useEffect(() => {
+    if (!isTauriRuntime() || !autoCheckUpdates || startupCheckDoneRef.current) return;
+    startupCheckDoneRef.current = true;
+    const timer = window.setTimeout(async () => {
+      try {
+        setChecking(true);
+        const res = await checkForAppUpdate();
+        setLatestRelease(res);
+        setLastError(null);
+        if (
+          res.update_available &&
+          autoInstallUpdates &&
+          res.download_url &&
+          !useUpdaterStore.getState().installing
+        ) {
+          setInstalling(true);
+          await downloadAndInstallUpdate({
+            downloadUrl: res.download_url,
+            version: res.latest_version,
+            expectedSha256: res.expected_sha256,
+            assetSizeBytes: res.asset_size_bytes,
+          });
+        }
+      } catch {
+        // Silent background failure when offline; manual check displays errors cleanly
+      } finally {
+        setChecking(false);
+      }
+    }, 6000);
+    return () => window.clearTimeout(timer);
+  }, [autoCheckUpdates, autoInstallUpdates, setChecking, setInstalling, setLastError, setLatestRelease]);
+
+  const handleInstallBannerUpdate = async () => {
+    if (!latestRelease?.download_url || installing) return;
+    setInstalling(true);
+    setLastError(null);
+    try {
+      await downloadAndInstallUpdate({
+        downloadUrl: latestRelease.download_url,
+        version: latestRelease.latest_version,
+        expectedSha256: latestRelease.expected_sha256,
+        assetSizeBytes: latestRelease.asset_size_bytes,
+      });
+    } catch (err) {
+      setInstalling(false);
+      setLastError(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   const navItems = [
     { to: '/', label: t.navDashboard, icon: Shield },
@@ -56,6 +221,10 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
 
   const activeNav = navItems.find((n) => n.to === pathname) ?? navItems[0];
   const ActiveIcon = activeNav.icon;
+
+  const showUpdateBanner =
+    Boolean(latestRelease?.update_available) &&
+    dismissedVersion !== latestRelease?.latest_version;
 
   return (
     <div
@@ -101,7 +270,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
           </div>
         </div>
 
-        {/* End: Connection Badge + Quick AR/EN + Theme Toggle + Settings */}
+        {/* End: Connection Badge + Quick AR/EN + Theme + Guided Tour + Guide + Settings */}
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           <Badge variant={connected ? 'success' : 'warning'} className="hidden xs:inline-flex">
             <span
@@ -111,6 +280,16 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
             />
             <span>{connected ? t.serviceConnectedBadge : t.serviceOfflineBadge}</span>
           </Badge>
+
+          <button
+            type="button"
+            onClick={() => startTour(0)}
+            title={t.quickTourTooltip}
+            className="inline-flex items-center gap-1 h-8 px-2.5 rounded-xl border border-[var(--primary-color)]/35 bg-[var(--primary-soft)] text-xs font-bold text-[var(--primary-color)] hover:opacity-90 transition-opacity"
+          >
+            <Sparkles className="w-3.5 h-3.5 shrink-0" />
+            <span className="hidden lg:inline">{t.startInteractiveTourBtn}</span>
+          </button>
 
           <button
             type="button"
@@ -162,102 +341,147 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
             backgroundColor: customColors.cardBg,
           }}
         >
-        <div className="flex flex-col gap-2 w-full">
-          <div
-            className={`flex items-center ${
-              sidebarCollapsed ? 'justify-center' : 'justify-between'
-            } px-1 py-1`}
-          >
-            {!sidebarCollapsed && (
-              <span className="text-[10px] font-bold uppercase tracking-wider text-[var(--muted-text)]">
-                NETLOCK CORE
-              </span>
-            )}
-            <button
-              type="button"
-              onClick={toggleSidebarCollapsed}
-              className="p-1.5 rounded-lg text-[var(--muted-text)] hover:text-[var(--foreground)] hover:bg-slate-500/10 transition-colors"
+          <div className="flex flex-col gap-2 w-full">
+            <div
+              className={`flex items-center ${
+                sidebarCollapsed ? 'justify-center' : 'justify-between'
+              } px-1 py-1`}
             >
-              {sidebarCollapsed ? (
-                <PanelLeft className="w-4 h-4" />
-              ) : (
-                <PanelLeftClose className="w-4 h-4" />
+              {!sidebarCollapsed && (
+                <span className="text-[10px] font-bold uppercase tracking-wider text-[var(--muted-text)]">
+                  NETLOCK CORE
+                </span>
               )}
-            </button>
+              <button
+                type="button"
+                onClick={toggleSidebarCollapsed}
+                className="p-1.5 rounded-lg text-[var(--muted-text)] hover:text-[var(--foreground)] hover:bg-slate-500/10 transition-colors"
+              >
+                {sidebarCollapsed ? (
+                  <PanelLeft className="w-4 h-4" />
+                ) : (
+                  <PanelLeftClose className="w-4 h-4" />
+                )}
+              </button>
+            </div>
+
+            <nav className="flex flex-col gap-1 w-full">
+              {navItems.map((item) => {
+                const Icon = item.icon;
+                const isActive = pathname === item.to;
+                return (
+                  <Link
+                    key={item.to}
+                    to={item.to}
+                    title={sidebarCollapsed ? item.label : undefined}
+                    className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-xs font-semibold transition-all border ${
+                      sidebarCollapsed ? 'justify-center w-10 h-10 p-0 mx-auto' : ''
+                    } ${
+                      isActive
+                        ? 'shadow-sm'
+                        : 'border-transparent text-[var(--muted-text)] hover:text-[var(--foreground)] hover:bg-slate-500/10'
+                    }`}
+                    style={
+                      isActive
+                        ? {
+                            backgroundColor: `${customColors.primaryAccent}1A`,
+                            borderColor: `${customColors.primaryAccent}40`,
+                            color: customColors.primaryAccent,
+                          }
+                        : undefined
+                    }
+                  >
+                    <Icon className="w-4 h-4 shrink-0" />
+                    {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
+                  </Link>
+                );
+              })}
+            </nav>
           </div>
 
-          <nav className="flex flex-col gap-1 w-full">
-            {navItems.map((item) => {
-              const Icon = item.icon;
-              const isActive = pathname === item.to;
-              return (
-                <Link
-                  key={item.to}
-                  to={item.to}
-                  title={sidebarCollapsed ? item.label : undefined}
-                  className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-xs font-semibold transition-all border ${
-                    sidebarCollapsed ? 'justify-center w-10 h-10 p-0 mx-auto' : ''
-                  } ${
-                    isActive
-                      ? 'shadow-sm'
-                      : 'border-transparent text-[var(--muted-text)] hover:text-[var(--foreground)] hover:bg-slate-500/10'
-                  }`}
-                  style={
-                    isActive
-                      ? {
-                          backgroundColor: `${customColors.primaryAccent}1A`,
-                          borderColor: `${customColors.primaryAccent}40`,
-                          color: customColors.primaryAccent,
-                        }
-                      : undefined
-                  }
-                >
-                  <Icon className="w-4 h-4 shrink-0" />
-                  {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
-                </Link>
-              );
-            })}
-          </nav>
-        </div>
-
-        {/* Bottom Engine Mini Summary */}
-        <div className="pt-3 border-t border-[var(--surface-border)] w-full">
-          {!sidebarCollapsed ? (
-            <div className="rounded-xl bg-slate-500/5 border border-[var(--surface-border)] p-2.5 space-y-1.5 text-[11px]">
-              <div className="flex items-center justify-between">
-                <span className="text-[var(--muted-text)]">WFP Filters</span>
-                <span dir="ltr" className="font-mono font-bold">
-                  {snapshotQuery.data?.engine_status.wfp_filter_count ?? 0}
-                </span>
+          {/* Bottom Engine Mini Summary */}
+          <div className="pt-3 border-t border-[var(--surface-border)] w-full">
+            {!sidebarCollapsed ? (
+              <div className="rounded-xl bg-slate-500/5 border border-[var(--surface-border)] p-2.5 space-y-1.5 text-[11px]">
+                <div className="flex items-center justify-between">
+                  <span className="text-[var(--muted-text)]">WFP Filters</span>
+                  <span dir="ltr" className="font-mono font-bold">
+                    {snapshotQuery.data?.engine_status.wfp_filter_count ?? 0}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-[var(--muted-text)]">WinDivert</span>
+                  <span className="font-semibold">
+                    {snapshotQuery.data?.engine_status.windivert_status.state === 'active'
+                      ? 'Active'
+                      : snapshotQuery.data?.engine_status.windivert_status.state ===
+                          'standby_no_rules'
+                        ? 'Standby'
+                        : 'Fallback'}
+                  </span>
+                </div>
               </div>
-              <div className="flex items-center justify-between">
-                <span className="text-[var(--muted-text)]">WinDivert</span>
-                <span className="font-semibold">
-                  {snapshotQuery.data?.engine_status.windivert_status.state === 'active'
-                    ? 'Active'
-                    : snapshotQuery.data?.engine_status.windivert_status.state === 'standby_no_rules'
-                      ? 'Standby'
-                      : 'Fallback'}
-                </span>
-              </div>
-            </div>
-          ) : (
-            <div
-              className={`w-2.5 h-2.5 rounded-full mx-auto ${
-                connected ? 'bg-emerald-500' : 'bg-amber-500'
-              }`}
-              title={connected ? t.serviceConnectedBadge : t.serviceOfflineBadge}
-            />
-          )}
-        </div>
+            ) : (
+              <div
+                className={`w-2.5 h-2.5 rounded-full mx-auto ${
+                  connected ? 'bg-emerald-500' : 'bg-amber-500'
+                }`}
+                title={connected ? t.serviceConnectedBadge : t.serviceOfflineBadge}
+              />
+            )}
+          </div>
         </aside>
 
-        {/* Inner Scrollable Main Content (keeps scrollbar inside content area, away from header/sidebar) */}
+        {/* Inner Scrollable Main Content */}
         <div
           className="flex-1 min-w-0 min-h-0 overflow-y-auto overflow-x-hidden pb-20 md:pb-6"
           style={{ scrollbarGutter: 'stable' }}
         >
           <main className="w-full max-w-7xl mx-auto px-3 sm:px-5 lg:px-7 py-4 sm:py-5 flex flex-col gap-4 min-w-0">
+            {showUpdateBanner && latestRelease && (
+              <div className="rounded-2xl border border-[var(--primary-color)]/45 bg-[var(--primary-soft)] px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                  <Download className="w-4 h-4 text-[var(--primary-color)] shrink-0" />
+                  <div className="min-w-0">
+                    <span className="font-black text-[var(--foreground)]">
+                      {t.updateAvailableBadge}: v{latestRelease.latest_version}
+                    </span>
+                    {progress && installing && (
+                      <span className="ms-2 font-mono text-[11px] text-[var(--primary-color)]">
+                        {progress.stage === 'verifying'
+                          ? t.verifyingUpdateLabel
+                          : progress.stage === 'launching'
+                            ? t.launchingUpdateLabel
+                            : `${t.downloadingUpdateLabel} ${progress.percent}%`}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {latestRelease.download_url && (
+                    <Button
+                      size="xs"
+                      variant="primary"
+                      disabled={installing}
+                      onClick={() => void handleInstallBannerUpdate()}
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>{t.installUpdateNowBtn}</span>
+                    </Button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={installing}
+                    onClick={() => dismissVersionBanner(latestRelease.latest_version)}
+                    className="p-1 rounded-lg text-[var(--muted-text)] hover:text-[var(--foreground)]"
+                    aria-label={t.closeLabel}
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+            )}
+
             <ServiceStatusBanner
               hostStatus={hostStatusQuery.data}
               engineStatus={snapshotQuery.data?.engine_status}
@@ -296,6 +520,17 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
           );
         })}
       </nav>
+
+      {/* Shortcut Action Notification Toast */}
+      {shortcutToast && (
+        <div className="fixed bottom-4 end-4 z-[90] flex items-center gap-2 rounded-xl border border-[var(--primary-color)]/45 bg-[var(--surface-card)] px-3.5 py-2.5 text-xs font-bold text-[var(--foreground)] shadow-xl">
+          <Keyboard className="w-4 h-4 text-[var(--primary-color)] shrink-0" />
+          <span>{shortcutToast}</span>
+        </div>
+      )}
+
+      {/* Interactive Multi-Screen Spotlight Guided Tour Overlay */}
+      <SpotlightTourOverlay />
     </div>
   );
 };

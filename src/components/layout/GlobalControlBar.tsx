@@ -93,7 +93,7 @@ export const GlobalControlBar: React.FC<GlobalControlBarProps> = ({ snapshot, co
       <div className="rounded-2xl border border-[var(--surface-border)] bg-[var(--surface-card)] p-3 sm:p-4 shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-3">
           {/* Segmented Mode Control */}
-          <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <div data-tour="global-modes" className="flex flex-wrap items-center gap-2 min-w-0">
             <span className="text-[11px] font-bold uppercase tracking-wide text-[var(--muted-text)] px-1">
               {t.modeLabel}
             </span>
@@ -123,7 +123,7 @@ export const GlobalControlBar: React.FC<GlobalControlBarProps> = ({ snapshot, co
           </div>
 
           {/* Pill Toggles + Panic Reset */}
-          <div className="flex flex-wrap items-center gap-2 sm:gap-2.5 min-w-0">
+          <div data-tour="global-toggles" className="flex flex-wrap items-center gap-2 sm:gap-2.5 min-w-0">
             <div className="inline-flex items-center gap-2 rounded-xl border border-[var(--surface-border)] bg-slate-500/5 px-3 py-1.5">
               <RefreshCw
                 className={`w-3.5 h-3.5 shrink-0 ${

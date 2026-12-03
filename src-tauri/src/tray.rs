@@ -105,6 +105,11 @@ impl TrayRuntimeState {
         };
         guard.as_ref().map(|h| h.values.clone()).unwrap_or_default()
     }
+
+    pub fn current_mode_and_update_block(&self) -> (FirewallMode, bool) {
+        let v = self.current_values();
+        (v.firewall_mode, v.update_block_enabled)
+    }
 }
 
 fn apply_tray_labels(h: &TrayHandles) {

@@ -341,7 +341,7 @@ export const ProfilesPage: React.FC = () => {
         description={t.pageIntroProfilesDesc}
         icon={Layers}
       />
-      <Card className="p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3">
+      <Card data-tour="profiles-header" className="p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-start gap-3 min-w-0 flex-1">
           <div className="w-10 h-10 rounded-xl bg-[var(--primary-soft)] text-[var(--primary-color)] flex items-center justify-center shrink-0">
             <Layers className="w-5 h-5" />
@@ -358,7 +358,7 @@ export const ProfilesPage: React.FC = () => {
       </Card>
 
       {/* Default Unknown Network Policy Card */}
-      <Card className="p-4 sm:p-5 border-[var(--primary-color)]/40 bg-[var(--primary-soft)]/30 space-y-3">
+      <Card data-tour="profiles-default" className="p-4 sm:p-5 border-[var(--primary-color)]/40 bg-[var(--primary-soft)]/30 space-y-3">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="flex items-start gap-3 min-w-0 flex-1">
             <div className="w-9 h-9 rounded-xl bg-[var(--primary-color)] text-[var(--color-primary-foreground)] flex items-center justify-center shrink-0">

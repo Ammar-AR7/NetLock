@@ -456,6 +456,53 @@ export interface PendingAlertsSnapshot {
   quota_alerts: QuotaAlertPayload[];
 }
 
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_title: string;
+  release_notes: string;
+  published_at: string | null;
+  html_url: string;
+  asset_name: string | null;
+  download_url: string | null;
+  asset_size_bytes: number | null;
+  expected_sha256: string | null;
+}
+
+export interface UpdateProgressPayload {
+  stage: 'checking' | 'downloading' | 'verifying' | 'launching' | 'idle' | 'error';
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+  message: string | null;
+}
+
+export interface GlobalShortcutsConfig {
+  enabled: boolean;
+  toggle_window: string;
+  toggle_unblock_all: string;
+  toggle_update_block: string;
+}
+
+export interface ShortcutBindState {
+  shortcut: string;
+  active: boolean;
+  error: string | null;
+}
+
+export interface GlobalShortcutsStatus {
+  enabled: boolean;
+  toggle_window: ShortcutBindState;
+  toggle_unblock_all: ShortcutBindState;
+  toggle_update_block: ShortcutBindState;
+}
+
+export interface ShortcutActionEvent {
+  action: 'toggle_unblock_all' | 'toggle_update_block';
+  value: string;
+}
+
 export function resolveEffectiveAction(family: AppFamily, exe: AppExecutable): RuleAction {
   let cursor: AppExecutable | undefined = exe;
   let depth = 0;

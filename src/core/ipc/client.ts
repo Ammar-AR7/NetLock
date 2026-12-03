@@ -4,6 +4,8 @@ import type {
   AskToConnectDecision,
   ConnectionSnapshot,
   FirewallMode,
+  GlobalShortcutsConfig,
+  GlobalShortcutsStatus,
   HostStatusResponse,
   IpcEvent,
   IpcRequest,
@@ -11,7 +13,10 @@ import type {
   PendingAlertsSnapshot,
   QuotaDecision,
   ServiceAction,
+  ShortcutActionEvent,
   SystemSnapshot,
+  UpdateCheckResult,
+  UpdateProgressPayload,
 } from '@/types/ipc';
 
 export function isTauriRuntime(): boolean {
@@ -161,4 +166,68 @@ export async function listenSnapshotSync(
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => {};
   return listen<SystemSnapshot>('netlock://snapshot-synced', (e) => handler(e.payload));
+}
+
+export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
+  if (!isTauriRuntime()) {
+    throw new Error('Auto-updater is only available inside the NetLock desktop app.');
+  }
+  return invoke<UpdateCheckResult>('check_for_app_update');
+}
+
+export async function downloadAndInstallUpdate(payload: {
+  downloadUrl: string;
+  version: string;
+  expectedSha256: string | null;
+  assetSizeBytes: number | null;
+}): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error('Auto-updater is only available inside the NetLock desktop app.');
+  }
+  return invoke<string>('download_and_install_update', {
+    downloadUrl: payload.downloadUrl,
+    version: payload.version,
+    expectedSha256: payload.expectedSha256,
+    assetSizeBytes: payload.assetSizeBytes,
+  });
+}
+
+export async function listenUpdateProgress(
+  handler: (progress: UpdateProgressPayload) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<UpdateProgressPayload>('netlock://update-progress', (e) => handler(e.payload));
+}
+
+export async function applyGlobalShortcuts(
+  config: GlobalShortcutsConfig
+): Promise<GlobalShortcutsStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      enabled: config.enabled,
+      toggle_window: { shortcut: config.toggle_window, active: false, error: null },
+      toggle_unblock_all: { shortcut: config.toggle_unblock_all, active: false, error: null },
+      toggle_update_block: { shortcut: config.toggle_update_block, active: false, error: null },
+    };
+  }
+  return invoke<GlobalShortcutsStatus>('apply_global_shortcuts', { config });
+}
+
+export async function getGlobalShortcutsStatus(): Promise<GlobalShortcutsStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      enabled: false,
+      toggle_window: { shortcut: '', active: false, error: null },
+      toggle_unblock_all: { shortcut: '', active: false, error: null },
+      toggle_update_block: { shortcut: '', active: false, error: null },
+    };
+  }
+  return invoke<GlobalShortcutsStatus>('get_global_shortcuts_status');
+}
+
+export async function listenShortcutTriggered(
+  handler: (event: ShortcutActionEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<ShortcutActionEvent>('netlock://shortcut-triggered', (e) => handler(e.payload));
 }

@@ -26,6 +26,14 @@ export interface UIState {
   savedCustomPalette: CustomColorPalette;
   swatches: string[];
   sidebarCollapsed: boolean;
+  autoCheckUpdates: boolean;
+  autoInstallUpdates: boolean;
+  shortcuts: {
+    enabled: boolean;
+    toggle_window: string;
+    toggle_unblock_all: string;
+    toggle_update_block: string;
+  };
 
   setTheme: (theme: SupportedTheme) => void;
   toggleTheme: () => void;
@@ -41,6 +49,10 @@ export interface UIState {
   resetColorsToDefault: () => void;
   toggleSidebarCollapsed: () => void;
   setSidebarCollapsed: (collapsed: boolean) => void;
+  setAutoCheckUpdates: (enabled: boolean) => void;
+  setAutoInstallUpdates: (enabled: boolean) => void;
+  setShortcutsConfig: (patch: Partial<UIState['shortcuts']>) => void;
+  resetShortcutsToDefault: () => void;
 }
 
 function normalizeHex6(hex: string): string | null {
@@ -61,6 +73,14 @@ export const useUIStore = create<UIState>()(
       savedCustomPalette: { ...DEFAULT_DARK_PALETTE },
       swatches: [...DEFAULT_SWATCHES],
       sidebarCollapsed: false,
+      autoCheckUpdates: true,
+      autoInstallUpdates: false,
+      shortcuts: {
+        enabled: true,
+        toggle_window: 'Ctrl+Alt+N',
+        toggle_unblock_all: 'Ctrl+Alt+U',
+        toggle_update_block: 'Ctrl+Alt+W',
+      },
 
       setTheme: (theme) =>
         set((state) => {
@@ -191,6 +211,21 @@ export const useUIStore = create<UIState>()(
       toggleSidebarCollapsed: () =>
         set((state) => ({ sidebarCollapsed: !state.sidebarCollapsed })),
       setSidebarCollapsed: (sidebarCollapsed) => set({ sidebarCollapsed }),
+      setAutoCheckUpdates: (autoCheckUpdates) => set({ autoCheckUpdates }),
+      setAutoInstallUpdates: (autoInstallUpdates) => set({ autoInstallUpdates }),
+      setShortcutsConfig: (patch) =>
+        set((state) => ({
+          shortcuts: { ...state.shortcuts, ...patch },
+        })),
+      resetShortcutsToDefault: () =>
+        set({
+          shortcuts: {
+            enabled: true,
+            toggle_window: 'Ctrl+Alt+N',
+            toggle_unblock_all: 'Ctrl+Alt+U',
+            toggle_update_block: 'Ctrl+Alt+W',
+          },
+        }),
     }),
     {
       name: 'netlock-ui-preferences',
