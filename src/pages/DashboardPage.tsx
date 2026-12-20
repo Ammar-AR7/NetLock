@@ -10,7 +10,7 @@ import {
   ShieldCheck,
   ShieldOff,
 } from 'lucide-react';
-import { AppTreeTable } from '@/components/dashboard/AppTreeTable';
+import { AppTreeTable, scoreSearchMatch } from '@/components/dashboard/AppTreeTable';
 import { AppUsageInspectorModal } from '@/components/dashboard/AppUsageInspectorModal';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
@@ -115,11 +115,16 @@ export const DashboardPage: React.FC = () => {
   const [filter, setFilter] = useState<AppFilter>('all');
   const [showAllTools, setShowAllTools] = useState(false);
   const [expandedFamilies, setExpandedFamilies] = useState<Record<string, boolean>>({});
+  const [searchExpandOverrides, setSearchExpandOverrides] = useState<Record<string, boolean>>({});
   const [manualInputOpen, setManualInputOpen] = useState(false);
   const [manualPath, setManualPath] = useState('');
   const [timeRange, setTimeRange] = useState<TimeRangeSelection>(createDefaultTimeRange);
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [inspectingFamily, setInspectingFamily] = useState<AppFamily | null>(null);
+
+  useEffect(() => {
+    setSearchExpandOverrides({});
+  }, [search]);
 
   useEffect(() => {
     if (timeRange.preset === 'custom') return;
@@ -198,19 +203,21 @@ export const DashboardPage: React.FC = () => {
     return { allowed, blocked };
   }, [families]);
 
-  const { filteredFamilies, hiddenNonNetworkCount } = useMemo(() => {
+  const { filteredFamilies, hiddenNonNetworkCount, childMatchedFamilyIds } = useMemo(() => {
     const q = search.trim().toLowerCase();
     let hiddenCount = 0;
+    const childMatches = new Set<string>();
+    const scoredList: Array<{ fam: AppFamily; score: number }> = [];
 
-    const list = families.filter((fam) => {
+    for (const fam of families) {
       if (filter === 'running') {
         const isRunningFamily =
           fam.executables.some((e) => e.is_running || activeLiveAppIds.has(e.id)) ||
           (fam.scoped_runtimes?.some((rt) => rt.active_pids.length > 0) ?? false);
-        if (!isRunningFamily) return false;
+        if (!isRunningFamily) continue;
       }
-      if (filter === 'allowed' && fam.action !== 'allow') return false;
-      if (filter === 'blocked' && fam.action !== 'block') return false;
+      if (filter === 'allowed' && fam.action !== 'allow') continue;
+      if (filter === 'blocked' && fam.action !== 'block') continue;
       if (filter === 'limited') {
         const famHasLimit =
           Boolean(fam.speed_limit.download_kbps || fam.speed_limit.upload_kbps) ||
@@ -220,7 +227,7 @@ export const DashboardPage: React.FC = () => {
               Boolean(e.speed_limit.download_kbps || e.speed_limit.upload_kbps) ||
               e.speed_limit.priority !== 'normal'
           );
-        if (!famHasLimit) return false;
+        if (!famHasLimit) continue;
       }
 
       if (!q && filter === 'all') {
@@ -240,63 +247,70 @@ export const DashboardPage: React.FC = () => {
           );
         if (!isEssentialOrNetwork) {
           hiddenCount += 1;
-          if (!showAllTools) return false;
+          if (!showAllTools) continue;
         }
       }
 
-      if (!q) return true;
-      const famMatch =
-        fam.name.toLowerCase().includes(q) ||
-        (fam.publisher?.toLowerCase().includes(q) ?? false) ||
-        fam.install_root.toLowerCase().includes(q);
-      if (famMatch) return true;
-      const exeMatch = fam.executables.some(
-        (e) =>
-          e.name.toLowerCase().includes(q) ||
-          e.exe_path.toLowerCase().includes(q) ||
-          (e.publisher?.toLowerCase().includes(q) ?? false)
-      );
-      if (exeMatch) return true;
-      return (
-        fam.scoped_runtimes?.some(
-          (rt) =>
-            rt.name.toLowerCase().includes(q) || rt.exe_path.toLowerCase().includes(q)
-        ) ?? false
-      );
-    });
+      if (!q) {
+        scoredList.push({ fam, score: 0 });
+        continue;
+      }
 
-    return { filteredFamilies: list, hiddenNonNetworkCount: hiddenCount };
+      const famScore = scoreSearchMatch(q, fam.name, fam.install_root, fam.publisher);
+      let bestChildScore = 0;
+      for (const e of fam.executables) {
+        const s = scoreSearchMatch(q, e.name, e.exe_path, e.publisher);
+        if (s > bestChildScore) bestChildScore = s;
+      }
+      for (const rt of fam.scoped_runtimes ?? []) {
+        const s = scoreSearchMatch(q, rt.name, rt.exe_path);
+        if (s > bestChildScore) bestChildScore = s;
+      }
+
+      const bestScore = Math.max(famScore, bestChildScore);
+      if (bestScore > 0) {
+        if (bestChildScore > 0) {
+          childMatches.add(fam.id);
+        }
+        scoredList.push({ fam, score: bestScore });
+      }
+    }
+
+    if (q) {
+      scoredList.sort((a, b) => b.score - a.score);
+    }
+
+    return {
+      filteredFamilies: scoredList.map((item) => item.fam),
+      hiddenNonNetworkCount: hiddenCount,
+      childMatchedFamilyIds: childMatches,
+    };
   }, [families, filter, search, showAllTools, activeLiveAppIds]);
 
   const effectiveExpandedFamilies = useMemo(() => {
     const q = search.trim().toLowerCase();
     if (!q) return expandedFamilies;
-    const next: Record<string, boolean> = { ...expandedFamilies };
+    const next: Record<string, boolean> = {};
     for (const fam of filteredFamilies) {
-      const childOrRuntimeMatch =
-        fam.executables.some(
-          (e) =>
-            e.name.toLowerCase().includes(q) ||
-            e.exe_path.toLowerCase().includes(q) ||
-            (e.publisher?.toLowerCase().includes(q) ?? false)
-        ) ||
-        (fam.scoped_runtimes?.some(
-          (rt) =>
-            rt.name.toLowerCase().includes(q) || rt.exe_path.toLowerCase().includes(q)
-        ) ?? false);
-      if (childOrRuntimeMatch) {
-        next[fam.id] = true;
+      if (fam.id in searchExpandOverrides) {
+        next[fam.id] = searchExpandOverrides[fam.id];
+      } else {
+        next[fam.id] = childMatchedFamilyIds.has(fam.id);
       }
     }
     return next;
-  }, [search, expandedFamilies, filteredFamilies]);
+  }, [search, expandedFamilies, filteredFamilies, searchExpandOverrides, childMatchedFamilyIds]);
 
   const handleToggleExpandAll = (expand: boolean) => {
     const next: Record<string, boolean> = {};
     for (const fam of filteredFamilies) {
       next[fam.id] = expand;
     }
-    setExpandedFamilies(next);
+    if (search.trim()) {
+      setSearchExpandOverrides(next);
+    } else {
+      setExpandedFamilies(next);
+    }
   };
 
   const handleBrowseAddApp = async () => {
@@ -520,9 +534,16 @@ export const DashboardPage: React.FC = () => {
           searchQuery={search}
           expandedFamilies={effectiveExpandedFamilies}
           busy={mutBusy || !connected}
-          onToggleExpand={(id) =>
-            setExpandedFamilies((prev) => ({ ...prev, [id]: !prev[id] }))
-          }
+          onToggleExpand={(id) => {
+            if (search.trim()) {
+              setSearchExpandOverrides((prev) => ({
+                ...prev,
+                [id]: !(effectiveExpandedFamilies[id] ?? false),
+              }));
+            } else {
+              setExpandedFamilies((prev) => ({ ...prev, [id]: !prev[id] }));
+            }
+          }}
           onSetFamilyRule={(family_id, action) =>
             setFamilyRule.mutate({ family_id, action })
           }

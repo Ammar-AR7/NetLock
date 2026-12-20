@@ -73,6 +73,54 @@ function matchesSearchText(q: string, ...fields: Array<string | null | undefined
   return fields.some((f) => (f ? f.toLowerCase().includes(q) : false));
 }
 
+function isTokenBoundaryChar(ch: string | undefined): boolean {
+  return (
+    ch === undefined ||
+    ch === ' ' ||
+    ch === '\t' ||
+    ch === '\\' ||
+    ch === '/' ||
+    ch === '.' ||
+    ch === '-' ||
+    ch === '_' ||
+    ch === '(' ||
+    ch === '['
+  );
+}
+
+function hasTokenPrefixMatch(text: string, q: string): boolean {
+  let idx = text.indexOf(q);
+  while (idx !== -1) {
+    if (isTokenBoundaryChar(idx === 0 ? undefined : text[idx - 1])) {
+      return true;
+    }
+    idx = text.indexOf(q, idx + 1);
+  }
+  return false;
+}
+
+export function scoreSearchMatch(
+  q: string,
+  name: string,
+  exePath?: string | null,
+  publisher?: string | null
+): number {
+  if (!q) return 0;
+  const n = name.trim().toLowerCase();
+  const baseName = exePath
+    ? exePath.trim().toLowerCase().split(/[\\/]/).pop() ?? ''
+    : '';
+  const stem = baseName.endsWith('.exe') ? baseName.slice(0, -4) : baseName;
+
+  if (n === q || baseName === q || stem === q) return 100;
+  if (n.startsWith(q) || stem.startsWith(q)) return 85;
+  if (hasTokenPrefixMatch(n, q) || hasTokenPrefixMatch(baseName, q)) return 70;
+  if (n.includes(q)) return 45;
+  if (exePath && exePath.toLowerCase().includes(q)) return 25;
+  if (publisher && publisher.toLowerCase().includes(q)) return 10;
+  return 0;
+}
+
 function mergeIntoFallbackMap(
   map: Map<string, AppTrafficStats>,
   key: string,
@@ -770,26 +818,74 @@ const FamilyGroupRows: React.FC<FamilyGroupRowsProps> = React.memo(
     onJumpToStandalone,
   }) => {
     const { t, isRtl } = useTranslation();
+    const [showAllInSearch, setShowAllInSearch] = useState(false);
+
+    useEffect(() => {
+      setShowAllInSearch(false);
+    }, [normQuery]);
+
     const famRunning = useMemo(() => fam.executables.some((e) => e.is_running), [fam.executables]);
 
-    const orderedExes = useMemo(() => {
-      if (!normQuery) return fam.executables;
-      return [...fam.executables].sort((a, b) => {
-        const am = matchesSearchText(normQuery, a.name, a.exe_path, a.publisher) ? 1 : 0;
-        const bm = matchesSearchText(normQuery, b.name, b.exe_path, b.publisher) ? 1 : 0;
-        return bm - am;
-      });
-    }, [fam.executables, normQuery]);
+    const { visibleExes, visibleRuntimes, matchedExeCount, matchedRuntimeCount, hiddenSiblingCount } =
+      useMemo(() => {
+        const rawRuntimes = fam.scoped_runtimes ?? [];
+        if (!normQuery) {
+          return {
+            visibleExes: fam.executables,
+            visibleRuntimes: rawRuntimes,
+            matchedExeCount: 0,
+            matchedRuntimeCount: 0,
+            hiddenSiblingCount: 0,
+          };
+        }
 
-    const orderedRuntimes = useMemo(() => {
-      const rawRuntimes = fam.scoped_runtimes ?? [];
-      if (!normQuery) return rawRuntimes;
-      return [...rawRuntimes].sort((a, b) => {
-        const am = matchesSearchText(normQuery, a.name, a.exe_path) ? 1 : 0;
-        const bm = matchesSearchText(normQuery, b.name, b.exe_path) ? 1 : 0;
-        return bm - am;
-      });
-    }, [fam.scoped_runtimes, normQuery]);
+        const scoredExes = fam.executables.map((exe) => ({
+          exe,
+          score: scoreSearchMatch(normQuery, exe.name, exe.exe_path, exe.publisher),
+        }));
+        const matchedExes = scoredExes
+          .filter((item) => item.score > 0)
+          .sort((a, b) => b.score - a.score)
+          .map((item) => item.exe);
+
+        const scoredRuntimes = rawRuntimes.map((rt) => ({
+          rt,
+          score: scoreSearchMatch(normQuery, rt.name, rt.exe_path),
+        }));
+        const matchedRuntimes = scoredRuntimes
+          .filter((item) => item.score > 0)
+          .sort((a, b) => b.score - a.score)
+          .map((item) => item.rt);
+
+        const hasChildMatch = matchedExes.length > 0 || matchedRuntimes.length > 0;
+        if (!hasChildMatch || showAllInSearch) {
+          const allExesSorted = [...scoredExes]
+            .sort((a, b) => b.score - a.score)
+            .map((item) => item.exe);
+          const allRuntimesSorted = [...scoredRuntimes]
+            .sort((a, b) => b.score - a.score)
+            .map((item) => item.rt);
+          return {
+            visibleExes: allExesSorted,
+            visibleRuntimes: allRuntimesSorted,
+            matchedExeCount: matchedExes.length,
+            matchedRuntimeCount: matchedRuntimes.length,
+            hiddenSiblingCount: 0,
+          };
+        }
+
+        return {
+          visibleExes: matchedExes,
+          visibleRuntimes: matchedRuntimes,
+          matchedExeCount: matchedExes.length,
+          matchedRuntimeCount: matchedRuntimes.length,
+          hiddenSiblingCount:
+            fam.executables.length - matchedExes.length + (rawRuntimes.length - matchedRuntimes.length),
+        };
+      }, [fam.executables, fam.scoped_runtimes, normQuery, showAllInSearch]);
+
+    const totalSearchMatches = matchedExeCount + matchedRuntimeCount;
+    const totalFamilyMembers = fam.executables.length + (fam.scoped_runtimes?.length ?? 0);
 
     const CollapseChevron = isExpanded ? ChevronDown : isRtl ? ChevronLeft : ChevronRight;
     const toggleAriaLabel = `${isExpanded ? t.collapseRowLabel : t.expandRowLabel}: ${fam.name}`;
@@ -829,7 +925,11 @@ const FamilyGroupRows: React.FC<FamilyGroupRowsProps> = React.memo(
                   )}
                   <Badge variant="neutral" className="text-[10px]">
                     <FolderTree className="w-3 h-3" />
-                    {fam.executables.length} {t.membersCount}
+                    {normQuery && totalSearchMatches > 0
+                      ? isRtl
+                        ? `${totalSearchMatches} مطابق من ${totalFamilyMembers}`
+                        : `${totalSearchMatches} / ${totalFamilyMembers} matching`
+                      : `${fam.executables.length} ${t.membersCount}`}
                   </Badge>
                   {famRunning && (
                     <Badge variant="success" className="text-[10px]">
@@ -915,7 +1015,7 @@ const FamilyGroupRows: React.FC<FamilyGroupRowsProps> = React.memo(
         </tr>
 
         {isExpanded &&
-          orderedExes.map((exe) => {
+          visibleExes.map((exe) => {
             const isMatchedExe = matchesSearchText(
               normQuery,
               exe.name,
@@ -943,7 +1043,7 @@ const FamilyGroupRows: React.FC<FamilyGroupRowsProps> = React.memo(
           })}
 
         {isExpanded &&
-          orderedRuntimes.map((rt) => (
+          visibleRuntimes.map((rt) => (
             <ScopedRuntimeRow
               key={`rt-${fam.id}-${rt.runtime_exe_id}`}
               rt={rt}
@@ -957,6 +1057,28 @@ const FamilyGroupRows: React.FC<FamilyGroupRowsProps> = React.memo(
               onJumpToStandalone={onJumpToStandalone}
             />
           ))}
+
+        {isExpanded && normQuery && totalSearchMatches > 0 && (hiddenSiblingCount > 0 || showAllInSearch) && (
+          <tr className="bg-slate-500/[0.02]">
+            <td colSpan={5} className="py-1.5 px-4">
+              <div className="ps-9">
+                <button
+                  type="button"
+                  onClick={() => setShowAllInSearch((prev) => !prev)}
+                  className="text-[11px] font-semibold text-[var(--primary-color)] hover:underline"
+                >
+                  {showAllInSearch
+                    ? isRtl
+                      ? `إظهار العناصر المطابقة فقط (${totalSearchMatches})`
+                      : `Show matching items only (${totalSearchMatches})`
+                    : isRtl
+                      ? `عرض باقي العناصر غير المطابقة (${hiddenSiblingCount})`
+                      : `Show other non-matching items (${hiddenSiblingCount})`}
+                </button>
+              </div>
+            </td>
+          </tr>
+        )}
       </>
     );
   }
