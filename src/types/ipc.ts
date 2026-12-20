@@ -211,7 +211,8 @@ export type ActivityEventKind =
   | 'quota_continue'
   | 'mode_changed'
   | 'panic_reset'
-  | 'service_state_changed';
+  | 'service_state_changed'
+  | 'new_app_installed';
 
 export interface ActivityLogEntry {
   id: number;
@@ -264,6 +265,27 @@ export interface AppSettings {
   warp_dns_guard_enabled: boolean;
   windows_update_block_enabled: boolean;
   firewall_mode: FirewallMode;
+  taskbar_widget_enabled: boolean;
+  taskbar_widget_metric: 'today' | 'session' | 'month';
+  taskbar_widget_show_total: boolean;
+  taskbar_widget_offset_x: number;
+  taskbar_widget_offset_y: number;
+  notify_on_new_app_install: boolean;
+}
+
+export interface TaskbarWidgetConfig {
+  enabled: boolean;
+  metric: 'today' | 'session' | 'month';
+  show_total: boolean;
+  offset_x: number;
+  offset_y: number;
+  locale: string;
+  theme: string;
+}
+
+export interface AppIconEntry {
+  id: string;
+  icon_base64: string;
 }
 
 export type AskToConnectDecision = 'allow_with_family' | 'allow_once_session' | 'block';
@@ -293,17 +315,21 @@ export interface TrafficSnapshot {
   total_download_bps: number;
   active_networks: ActiveNetworkInfo[];
   apps: AppTrafficStats[];
+  total_session_download_bytes: number;
+  total_session_upload_bytes: number;
+  total_today_download_bytes: number;
+  total_today_upload_bytes: number;
+  total_month_download_bytes: number;
+  total_month_upload_bytes: number;
 }
 
 export interface FirewallStatePayload {
   firewall_mode: FirewallMode;
-  warp_dns_guard_enabled: bool_like;
-  windows_update_block_enabled: bool_like;
+  warp_dns_guard_enabled: boolean;
+  windows_update_block_enabled: boolean;
   wfp_filter_count: number;
   update_block_report: WindowsUpdateBlockReport | null;
 }
-
-type bool_like = boolean;
 
 export interface PanicResetReport {
   firewall_mode: FirewallMode;
@@ -328,6 +354,10 @@ export interface AskToConnectPrompt {
   network_profile_id: string;
   network_name: string;
   family_member_count: number;
+  install_dir?: string | null;
+  reason?: string;
+  is_new_install?: boolean;
+  network_capable?: boolean;
 }
 
 export interface QuotaAlertPayload {
@@ -344,6 +374,8 @@ export interface QuotaAlertPayload {
 export type IpcRequest =
   | { method: 'ping' }
   | { method: 'get_snapshot' }
+  | { method: 'get_snapshot_lite' }
+  | { method: 'get_app_icons'; params: { app_ids: string[] } }
   | { method: 'subscribe_events' }
   | { method: 'set_firewall_mode'; params: { mode: FirewallMode } }
   | { method: 'set_update_block'; params: { enabled: boolean } }
@@ -382,6 +414,7 @@ export type IpcRequest =
     }
   | { method: 'clear_activity_logs' }
   | { method: 'respond_ask_to_connect'; params: { prompt_id: string; decision: AskToConnectDecision } }
+  | { method: 'dismiss_ask_to_connect'; params: { prompt_id: string } }
   | { method: 'respond_quota_alert'; params: { alert_id: string; profile_id: string; decision: QuotaDecision } }
   | { method: 'get_settings' }
   | { method: 'update_settings'; params: { settings: AppSettings } }
@@ -393,6 +426,7 @@ export type IpcResponse =
   | { type: 'subscribed' }
   | { type: 'ok' }
   | { type: 'snapshot'; data: SystemSnapshot }
+  | { type: 'app_icons'; data: AppIconEntry[] }
   | { type: 'firewall_state'; data: FirewallStatePayload }
   | { type: 'update_block_result'; data: WindowsUpdateBlockReport }
   | { type: 'panic_reset_result'; data: PanicResetReport }

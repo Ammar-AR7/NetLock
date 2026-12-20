@@ -16,7 +16,6 @@ pub const SQLITE_OPEN_READWRITE: c_int = 0x0000_0002;
 pub const SQLITE_OPEN_CREATE: c_int = 0x0000_0004;
 pub const SQLITE_OPEN_FULLMUTEX: c_int = 0x0001_0000;
 
-pub const SQLITE_INTEGER: c_int = 1;
 pub const SQLITE_NULL: c_int = 5;
 
 #[link(name = "winsqlite3")]
@@ -38,6 +37,7 @@ extern "system" {
     ) -> c_int;
     fn sqlite3_free(ptr: *mut c_void);
     fn sqlite3_errmsg(db: *mut sqlite3) -> *const c_char;
+    fn sqlite3_changes(db: *mut sqlite3) -> c_int;
     fn sqlite3_last_insert_rowid(db: *mut sqlite3) -> i64;
     fn sqlite3_prepare_v2(
         db: *mut sqlite3,
@@ -243,6 +243,10 @@ impl SqliteDb {
         stmt.step_done()
     }
 
+    pub fn changes(&self) -> usize {
+        unsafe { sqlite3_changes(self.raw).max(0) as usize }
+    }
+
     pub fn last_insert_rowid(&self) -> i64 {
         unsafe { sqlite3_last_insert_rowid(self.raw) }
     }
@@ -396,7 +400,6 @@ impl Statement<'_> {
         if col_type == SQLITE_NULL {
             return Ok(None);
         }
-        let _ = SQLITE_INTEGER;
         Ok(Some(unsafe { sqlite3_column_int64(self.raw, idx) }))
     }
 

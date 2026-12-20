@@ -1,12 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { getVersion } from '@tauri-apps/api/app';
 import {
   BellRing,
   Check,
   CheckCircle2,
   Download,
+  Gauge,
   Keyboard,
   Lock,
+  PackagePlus,
   Palette,
   Play,
   RefreshCw,
@@ -30,14 +31,15 @@ import { PageIntroBanner } from '@/components/ui/PageIntroBanner';
 import { Switch } from '@/components/ui/Switch';
 import { useTranslation } from '@/core/i18n/useTranslation';
 import {
-  applyGlobalShortcuts,
   checkForAppUpdate,
   downloadAndInstallUpdate,
+  fetchAppVersion,
   getGlobalShortcutsStatus,
   isTauriRuntime,
   previewAlertPopup,
   runServiceAction,
   setAutostartEnabled,
+  syncTaskbarWidgetSettings,
 } from '@/core/ipc/client';
 import {
   useHostStatusQuery,
@@ -53,7 +55,15 @@ import {
   type SupportedTheme,
 } from '@/core/theme/palette';
 import { formatBytes } from '@/core/utils/format';
-import type { CoreGuardrail, GlobalShortcutsStatus, ServiceAction, ShortcutBindState } from '@/types/ipc';
+import type {
+  AppSettings,
+  CoreGuardrail,
+  GlobalShortcutsStatus,
+  ServiceAction,
+  ShortcutBindState,
+} from '@/types/ipc';
+
+type WidgetMetric = 'today' | 'session' | 'month';
 
 const BASELINE_GUARDRAILS: CoreGuardrail[] = [
   {
@@ -61,7 +71,8 @@ const BASELINE_GUARDRAILS: CoreGuardrail[] = [
     name: 'Loopback (127.0.0.1 / ::1)',
     name_ar: 'الاتصال المحلي (Loopback)',
     category: 'loopback',
-    description: 'Always permits localhost IPC and local loopback sockets so Tauri and local tools never break.',
+    description:
+      'Always permits localhost IPC and local loopback sockets so desktop apps and Tauri never break.',
     description_ar: 'يسمح دائماً باتصالات الشبكة المحلية لضمان عمل التطبيقات والواجهة دون انقطاع.',
     immutable: true,
     executables: [],
@@ -73,7 +84,7 @@ const BASELINE_GUARDRAILS: CoreGuardrail[] = [
     name: 'Windows DHCP Client',
     name_ar: 'عميل DHCP لنظام ويندوز',
     category: 'dhcp',
-    description: 'Permits DHCP lease renewal on UDP 67/68 and 546/547.',
+    description: 'Permits DHCP lease renewal on UDP ports 67/68 and 546/547 via svchost.exe.',
     description_ar: 'يسمح بتجديد عنوان IP تلقائياً عبر منافذ DHCP الأساسية.',
     immutable: true,
     executables: ['C:\\Windows\\System32\\svchost.exe'],
@@ -85,7 +96,7 @@ const BASELINE_GUARDRAILS: CoreGuardrail[] = [
     name: 'Windows DNS Client (Dnscache)',
     name_ar: 'عميل DNS الأساسي',
     category: 'dns_client',
-    description: 'Permits system DNS resolution (UDP/TCP 53).',
+    description: 'Permits system DNS resolution (UDP/TCP 53) via Windows DNS Client service.',
     description_ar: 'يسمح بحل أسماء النطاقات عبر خدمة DNS الأساسية في النظام.',
     immutable: true,
     executables: ['C:\\Windows\\System32\\svchost.exe'],
@@ -97,7 +108,8 @@ const BASELINE_GUARDRAILS: CoreGuardrail[] = [
     name: 'Remote Desktop Safety (RDP)',
     name_ar: 'حماية سطح المكتب البعيد (RDP)',
     category: 'rdp',
-    description: 'Protects port 3389 remote desktop administration from accidental firewall lockout.',
+    description:
+      'Protects port 3389 remote administration sessions from accidental firewall lockout.',
     description_ar: 'يحمي جلسات سطح المكتب البعيد على المنفذ 3389 من الانقطاع المفاجئ.',
     immutable: true,
     executables: ['C:\\Windows\\System32\\svchost.exe'],
@@ -109,10 +121,15 @@ const BASELINE_GUARDRAILS: CoreGuardrail[] = [
     name: 'Cloudflare WARP Tunnel',
     name_ar: 'نفق Cloudflare WARP',
     category: 'cloudflare_warp',
-    description: 'Permits warp-svc.exe while WFP blocks non-whitelisted apps pre-tunnel.',
-    description_ar: 'يسمح بخدمة Cloudflare WARP مع بقاء حظر التطبيقات غير المصرح بها فعالاً قبل التغليف.',
+    description:
+      'Permits warp-svc.exe & Cloudflare WARP tunnel transport (UDP 2408/500/1701/4500/443) while WFP still blocks non-whitelisted apps pre-tunnel.',
+    description_ar:
+      'يسمح بخدمة Cloudflare WARP مع بقاء حظر التطبيقات غير المصرح بها فعالاً قبل التغليف.',
     immutable: false,
-    executables: ['C:\\Program Files\\Cloudflare\\Cloudflare WARP\\warp-svc.exe'],
+    executables: [
+      'C:\\Program Files\\Cloudflare\\Cloudflare WARP\\warp-svc.exe',
+      'C:\\Program Files\\Cloudflare\\Cloudflare WARP\\Cloudflare WARP.exe',
+    ],
     ports: [2408, 500, 1701, 4500, 443],
     active: true,
   },
@@ -121,36 +138,75 @@ const BASELINE_GUARDRAILS: CoreGuardrail[] = [
     name: 'Encrypted DNS (DoH / DoT / DNSCrypt)',
     name_ar: 'نظام DNS المشفر (DoH / DoT / DNSCrypt)',
     category: 'encrypted_dns',
-    description: 'Permits DoH (443), DoT (853), and DNSCrypt (443/5443) resolvers.',
+    description:
+      'Permits DNS-over-HTTPS (443), DNS-over-TLS (853), and DNSCrypt (443/5443) resolvers for system DNS privacy.',
     description_ar: 'يسمح ببروتوكولات DNS المشفرة لحماية استعلامات الأسماء من الانقطاع.',
     immutable: false,
-    executables: ['C:\\Windows\\System32\\svchost.exe'],
-    ports: [853, 5443],
+    executables: [
+      'C:\\Windows\\System32\\svchost.exe',
+      'C:\\Program Files\\Cloudflare\\Cloudflare WARP\\warp-svc.exe',
+    ],
+    ports: [443, 853, 5443],
+    active: true,
+  },
+  {
+    id: 'guard_netlock_self',
+    name: 'NetLock Service & UI',
+    name_ar: 'خدمة وواجهة NetLock',
+    category: 'net_lock_internal',
+    description: 'Always permits NetLock background service and IPC channels.',
+    description_ar: 'يضمن استمرار عمل خدمة NetLock والاتصال الداخلي.',
+    immutable: true,
+    executables: [],
+    ports: [],
     active: true,
   },
 ];
 
 function formatCapturedShortcut(e: React.KeyboardEvent): string | null {
-  if (['Control', 'Alt', 'Shift', 'Meta'].includes(e.key)) {
+  const modifierCodes = new Set([
+    'ControlLeft',
+    'ControlRight',
+    'AltLeft',
+    'AltRight',
+    'ShiftLeft',
+    'ShiftRight',
+    'MetaLeft',
+    'MetaRight',
+  ]);
+  if (modifierCodes.has(e.code) || ['Control', 'Alt', 'Shift', 'Meta'].includes(e.key)) {
     return null;
   }
+
   const mods: string[] = [];
   if (e.ctrlKey) mods.push('Ctrl');
   if (e.altKey) mods.push('Alt');
   if (e.shiftKey) mods.push('Shift');
+  if (e.metaKey) mods.push('Win');
 
   let mainKey = '';
-  if (/^[a-z0-9]$/i.test(e.key)) {
-    mainKey = e.key.toUpperCase();
-  } else if (/^F([1-9]|1[0-2])$/i.test(e.key)) {
-    mainKey = e.key.toUpperCase();
-  } else if (e.key === ' ') {
+  if (/^Key[A-Z]$/.test(e.code)) {
+    mainKey = e.code.slice(3);
+  } else if (/^Digit[0-9]$/.test(e.code)) {
+    mainKey = e.code.slice(5);
+  } else if (/^Numpad[0-9]$/.test(e.code)) {
+    mainKey = e.code.slice(6);
+  } else if (/^F([1-9]|1[0-2])$/.test(e.code)) {
+    mainKey = e.code;
+  } else if (e.code === 'Space') {
     mainKey = 'Space';
-  } else if (['Insert', 'Delete', 'Home', 'End', 'PageUp', 'PageDown', 'Pause'].includes(e.key)) {
-    mainKey = e.key;
-  } else if (e.key.startsWith('Arrow')) {
-    mainKey = e.key.slice(5);
+  } else if (e.code === 'Enter' || e.code === 'NumpadEnter') {
+    mainKey = 'Enter';
+  } else if (e.code === 'Tab') {
+    mainKey = 'Tab';
+  } else if (['Insert', 'Delete', 'Home', 'End', 'PageUp', 'PageDown', 'Pause'].includes(e.code)) {
+    mainKey = e.code;
+  } else if (e.code.startsWith('Arrow')) {
+    mainKey = e.code.slice(5);
+  } else if (/^[a-z0-9]$/i.test(e.key)) {
+    mainKey = e.key.toUpperCase();
   }
+
   if (!mainKey) return null;
   const isFn = /^F([1-9]|1[0-2])$/.test(mainKey);
   if (mods.length === 0 && !isFn) return null;
@@ -192,7 +248,7 @@ export const SettingsPage: React.FC = () => {
   const snapshotQuery = useSnapshotQuery(connected);
   const { updateSettings } = useNetLockMutations();
 
-  const [appVersion, setAppVersion] = useState('1.0.4');
+  const [appVersion, setAppVersion] = useState('2.0.0');
   const [hexInput, setHexInput] = useState(ui.customColors.primaryAccent);
   const [colorSaved, setColorSaved] = useState(false);
   const [svcFeedback, setSvcFeedback] = useState<string | null>(null);
@@ -202,6 +258,21 @@ export const SettingsPage: React.FC = () => {
     null | 'toggle_window' | 'toggle_unblock_all' | 'toggle_update_block'
   >(null);
   const [shortcutStatus, setShortcutStatus] = useState<GlobalShortcutsStatus | null>(null);
+  const [widgetLocal, setWidgetLocal] = useState<{
+    taskbar_widget_enabled: boolean;
+    taskbar_widget_metric: WidgetMetric;
+    taskbar_widget_show_total: boolean;
+    taskbar_widget_offset_x: number;
+    taskbar_widget_offset_y: number;
+    notify_on_new_app_install: boolean;
+  }>({
+    taskbar_widget_enabled: true,
+    taskbar_widget_metric: 'today',
+    taskbar_widget_show_total: true,
+    taskbar_widget_offset_x: 0,
+    taskbar_widget_offset_y: 0,
+    notify_on_new_app_install: true,
+  });
   const appearanceSyncTimerRef = useRef<number | null>(null);
   const colorSavedTimerRef = useRef<number | null>(null);
   const latestSettingsRef = useRef(snapshotQuery.data?.settings);
@@ -212,14 +283,49 @@ export const SettingsPage: React.FC = () => {
   const engineStatus = snapshotQuery.data?.engine_status;
 
   useEffect(() => {
-    if (!isTauriRuntime()) return;
-    void getVersion()
-      .then((v) => setAppVersion(v))
+    const s = snapshotQuery.data?.settings;
+    if (!s) return;
+    const rawMetric = s.taskbar_widget_metric;
+    const safeMetric: WidgetMetric =
+      rawMetric === 'session' || rawMetric === 'month' ? rawMetric : 'today';
+    setWidgetLocal({
+      taskbar_widget_enabled: s.taskbar_widget_enabled ?? true,
+      taskbar_widget_metric: safeMetric,
+      taskbar_widget_show_total: s.taskbar_widget_show_total ?? true,
+      taskbar_widget_offset_x: s.taskbar_widget_offset_x ?? 0,
+      taskbar_widget_offset_y: s.taskbar_widget_offset_y ?? 0,
+      notify_on_new_app_install: s.notify_on_new_app_install ?? true,
+    });
+  }, [snapshotQuery.data?.settings]);
+
+  useEffect(() => {
+    let active = true;
+    void fetchAppVersion()
+      .then((v) => {
+        if (active && v) setAppVersion(v);
+      })
       .catch(() => {});
-    void getGlobalShortcutsStatus()
-      .then((st) => setShortcutStatus(st))
-      .catch(() => {});
+    return () => {
+      active = false;
+    };
   }, []);
+
+  // Poll status slightly after Zustand shortcut updates so AppShell applies them once without racing.
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    const timer = window.setTimeout(() => {
+      void getGlobalShortcutsStatus()
+        .then((st) => {
+          if (active) setShortcutStatus(st);
+        })
+        .catch(() => {});
+    }, 220);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [ui.shortcuts]);
 
   useEffect(() => {
     setHexInput(ui.customColors.primaryAccent);
@@ -332,15 +438,45 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
-  const applyShortcutsChange = async (nextPatch: Partial<typeof ui.shortcuts>) => {
-    const merged = { ...ui.shortcuts, ...nextPatch };
-    ui.setShortcutsConfig(nextPatch);
-    try {
-      const st = await applyGlobalShortcuts(merged);
-      setShortcutStatus(st);
-    } catch {
-      // Ignored in browser preview
+  const handleUpdateWidgetAndAlerts = (
+    patch: Partial<{
+      taskbar_widget_enabled: boolean;
+      taskbar_widget_metric: WidgetMetric;
+      taskbar_widget_show_total: boolean;
+      taskbar_widget_offset_x: number;
+      taskbar_widget_offset_y: number;
+      notify_on_new_app_install: boolean;
+    }>
+  ) => {
+    const next = { ...widgetLocal, ...patch };
+    setWidgetLocal(next);
+    const freshUi = useUIStore.getState();
+    void syncTaskbarWidgetSettings({
+      enabled: next.taskbar_widget_enabled,
+      metric: next.taskbar_widget_metric,
+      show_total: next.taskbar_widget_show_total,
+      offset_x: next.taskbar_widget_offset_x,
+      offset_y: next.taskbar_widget_offset_y,
+      locale: freshUi.language,
+      theme: freshUi.theme,
+    }).catch(() => {});
+    const currentSettings = latestSettingsRef.current;
+    if (connected && currentSettings) {
+      const updated: AppSettings = {
+        ...currentSettings,
+        taskbar_widget_enabled: next.taskbar_widget_enabled,
+        taskbar_widget_metric: next.taskbar_widget_metric,
+        taskbar_widget_show_total: next.taskbar_widget_show_total,
+        taskbar_widget_offset_x: next.taskbar_widget_offset_x,
+        taskbar_widget_offset_y: next.taskbar_widget_offset_y,
+        notify_on_new_app_install: next.notify_on_new_app_install,
+      };
+      updateSettings.mutate(updated);
     }
+  };
+
+  const applyShortcutsChange = (nextPatch: Partial<typeof ui.shortcuts>) => {
+    ui.setShortcutsConfig(nextPatch);
   };
 
   const fonts: SupportedFontFamily[] = [
@@ -399,8 +535,13 @@ export const SettingsPage: React.FC = () => {
               variant="outline"
               onClick={() => {
                 ui.resetColorsToDefault();
-                setHexInput('#0EA5E9');
-                syncServiceAppearance(ui.language, ui.theme, 'sky');
+                const fresh = useUIStore.getState();
+                setHexInput(fresh.customColors.primaryAccent);
+                syncServiceAppearance(
+                  fresh.language,
+                  fresh.theme,
+                  fresh.customColors.primaryAccent
+                );
                 flashColorSaved();
               }}
             >
@@ -427,7 +568,12 @@ export const SettingsPage: React.FC = () => {
                   type="button"
                   onClick={() => {
                     ui.setTheme(mode);
-                    syncServiceAppearance(ui.language, mode, ui.customColors.primaryAccent);
+                    const fresh = useUIStore.getState();
+                    syncServiceAppearance(
+                      fresh.language,
+                      fresh.theme,
+                      fresh.customColors.primaryAccent
+                    );
                   }}
                   className={`py-1.5 rounded-lg font-bold transition-all ${
                     ui.theme === mode
@@ -455,7 +601,12 @@ export const SettingsPage: React.FC = () => {
                   type="button"
                   onClick={() => {
                     ui.setLanguage(lang);
-                    syncServiceAppearance(lang, ui.theme, ui.customColors.primaryAccent);
+                    const fresh = useUIStore.getState();
+                    syncServiceAppearance(
+                      fresh.language,
+                      fresh.theme,
+                      fresh.customColors.primaryAccent
+                    );
                   }}
                   className={`py-1.5 rounded-lg font-bold transition-all ${
                     ui.language === lang
@@ -515,8 +666,13 @@ export const SettingsPage: React.FC = () => {
                   type="button"
                   onClick={() => {
                     ui.applyColorPreset(preset.id);
-                    setHexInput(preset.accent);
-                    syncServiceAppearance(ui.language, ui.theme, preset.accent);
+                    const fresh = useUIStore.getState();
+                    setHexInput(fresh.customColors.primaryAccent);
+                    syncServiceAppearance(
+                      fresh.language,
+                      fresh.theme,
+                      fresh.customColors.primaryAccent
+                    );
                   }}
                   className={`flex items-center gap-2 rounded-xl border p-2.5 text-xs font-bold transition-all ${
                     active
@@ -552,7 +708,8 @@ export const SettingsPage: React.FC = () => {
                 onChangeComplete={(val) => {
                   setHexInput(val);
                   ui.commitCustomAccentHex(val);
-                  syncServiceAppearance(ui.language, ui.theme, val);
+                  const fresh = useUIStore.getState();
+                  syncServiceAppearance(fresh.language, fresh.theme, val);
                   flashColorSaved();
                 }}
               />
@@ -620,7 +777,12 @@ export const SettingsPage: React.FC = () => {
                     triggerSize="sm"
                     onChangeComplete={(hex) => {
                       ui.setElementColor(field, hex);
-                      syncServiceAppearance(ui.language, 'custom', ui.customColors.primaryAccent);
+                      const fresh = useUIStore.getState();
+                      syncServiceAppearance(
+                        fresh.language,
+                        fresh.theme,
+                        fresh.customColors.primaryAccent
+                      );
                       flashColorSaved();
                     }}
                   />
@@ -631,6 +793,112 @@ export const SettingsPage: React.FC = () => {
               ))}
             </div>
           </div>
+        </div>
+      </Card>
+
+      {/* Taskbar Speed Monitor Widget & New-App Alerts */}
+      <Card className="p-4 sm:p-5 space-y-3">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-[var(--primary-soft)] text-[var(--primary-color)] flex items-center justify-center shrink-0">
+              <Gauge className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <h3 className="text-sm font-bold">{t.taskbarWidgetTitle}</h3>
+              <p className="text-[11px] text-[var(--muted-text)] mt-0.5 leading-relaxed">
+                {t.taskbarWidgetDesc}
+              </p>
+            </div>
+          </div>
+
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={!widgetLocal.taskbar_widget_enabled}
+            onClick={() =>
+              handleUpdateWidgetAndAlerts({
+                taskbar_widget_offset_x: 0,
+                taskbar_widget_offset_y: 0,
+              })
+            }
+          >
+            <RotateCcw className="w-3 h-3" />
+            <span>{t.taskbarWidgetOffsetResetBtn}</span>
+          </Button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--surface-border)] p-3">
+            <span className="font-semibold">{t.taskbarWidgetEnabledLabel}</span>
+            <Switch
+              checked={widgetLocal.taskbar_widget_enabled}
+              onChange={(next) =>
+                handleUpdateWidgetAndAlerts({ taskbar_widget_enabled: next })
+              }
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--surface-border)] p-3">
+            <span className="font-semibold">{t.taskbarWidgetShowTotalLabel}</span>
+            <Switch
+              checked={widgetLocal.taskbar_widget_show_total}
+              disabled={!widgetLocal.taskbar_widget_enabled}
+              onChange={(next) =>
+                handleUpdateWidgetAndAlerts({ taskbar_widget_show_total: next })
+              }
+            />
+          </div>
+        </div>
+
+        <div className="space-y-1.5 text-xs">
+          <label className="block font-bold text-[var(--muted-text)]">
+            {t.taskbarWidgetMetricLabel}
+          </label>
+          <div className="grid grid-cols-3 gap-1.5 rounded-xl border border-[var(--surface-border)] bg-slate-500/5 p-1 max-w-md">
+            {(
+              [
+                ['today', t.taskbarWidgetMetricToday],
+                ['session', t.taskbarWidgetMetricSession],
+                ['month', t.taskbarWidgetMetricMonth],
+              ] as Array<[WidgetMetric, string]>
+            ).map(([metric, label]) => (
+              <button
+                key={metric}
+                type="button"
+                disabled={!widgetLocal.taskbar_widget_enabled || !widgetLocal.taskbar_widget_show_total}
+                onClick={() => handleUpdateWidgetAndAlerts({ taskbar_widget_metric: metric })}
+                className={`py-1.5 rounded-lg text-xs font-bold transition-all disabled:opacity-50 ${
+                  widgetLocal.taskbar_widget_metric === metric
+                    ? 'bg-[var(--primary-color)] text-[var(--color-primary-foreground)]'
+                    : 'text-[var(--muted-text)] hover:text-[var(--foreground)]'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <p className="text-[11px] text-[var(--muted-text)]">{t.taskbarWidgetHint}</p>
+        </div>
+
+        <div className="pt-2 border-t border-[var(--surface-border)] flex flex-wrap items-center justify-between gap-3 rounded-xl text-xs">
+          <div className="flex items-start gap-2.5 min-w-0 flex-1">
+            <div className="w-8 h-8 rounded-xl bg-emerald-500/15 text-emerald-500 flex items-center justify-center shrink-0">
+              <PackagePlus className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <p className="font-bold">{t.newInstallNotifyLabel}</p>
+              <p className="text-[11px] text-[var(--muted-text)] mt-0.5 leading-relaxed">
+                {t.newInstallNotifyDesc}
+              </p>
+            </div>
+          </div>
+          <Switch
+            checked={widgetLocal.notify_on_new_app_install}
+            activeColor="#10B981"
+            onChange={(next) =>
+              handleUpdateWidgetAndAlerts({ notify_on_new_app_install: next })
+            }
+          />
         </div>
       </Card>
 
@@ -694,14 +962,6 @@ export const SettingsPage: React.FC = () => {
             variant="outline"
             onClick={() => {
               ui.resetShortcutsToDefault();
-              void applyGlobalShortcuts({
-                enabled: true,
-                toggle_window: 'Ctrl+Alt+N',
-                toggle_unblock_all: 'Ctrl+Alt+U',
-                toggle_update_block: 'Ctrl+Alt+W',
-              })
-                .then(setShortcutStatus)
-                .catch(() => {});
             }}
           >
             <RotateCcw className="w-3 h-3" />
@@ -713,7 +973,7 @@ export const SettingsPage: React.FC = () => {
           <span className="font-semibold">{t.shortcutsEnabledLabel}</span>
           <Switch
             checked={ui.shortcuts.enabled}
-            onChange={(next) => void applyShortcutsChange({ enabled: next })}
+            onChange={(next) => applyShortcutsChange({ enabled: next })}
           />
         </div>
 
@@ -787,7 +1047,7 @@ export const SettingsPage: React.FC = () => {
                       const formatted = formatCapturedShortcut(e);
                       if (formatted) {
                         setRecordingField(null);
-                        void applyShortcutsChange({ [field]: formatted });
+                        applyShortcutsChange({ [field]: formatted });
                       }
                     }}
                     className={`flex-1 h-9 rounded-xl border px-2.5 font-mono text-xs font-bold transition-all text-center ${
@@ -801,8 +1061,9 @@ export const SettingsPage: React.FC = () => {
                   {val && (
                     <button
                       type="button"
+                      aria-label={t.shortcutClearLabel}
                       title={t.shortcutClearLabel}
-                      onClick={() => void applyShortcutsChange({ [field]: '' })}
+                      onClick={() => applyShortcutsChange({ [field]: '' })}
                       className="w-8 h-9 rounded-xl border border-[var(--surface-border)] flex items-center justify-center text-[var(--muted-text)] hover:text-rose-500 transition-colors shrink-0"
                     >
                       <X className="w-3.5 h-3.5" />

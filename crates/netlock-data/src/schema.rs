@@ -1,4 +1,4 @@
-use netlock_domain::DomainResult;
+use netlock_domain::{DomainResult, normalize_windows_path};
 
 use crate::sqlite::{SqlParam, SqliteDb};
 
@@ -137,8 +137,11 @@ fn has_column(db: &SqliteDb, table: &str, column: &str) -> DomainResult<bool> {
     Ok(false)
 }
 
-/// Applies idempotent schema creation + v2/v3 migrations (preserving user rules while
-/// consolidating legacy fragmented families into clean v3 buckets).
+/// Applies idempotent schema creation + v2/v3/v4 migrations.
+/// - Pre-v3 databases preserve user rules (with full `normalize_windows_path` parity) while
+///   consolidating legacy fragmented families into clean v3 buckets.
+/// - Existing v3 databases upgrade non-destructively to v4 (normalizing any legacy
+///   `preserved_rule_overrides` keys without wiping user rules).
 /// Returns `true` when migration wiped legacy buckets and requires a clean app rescan.
 pub fn migrate(db: &SqliteDb) -> DomainResult<bool> {
     db.execute_batch(SCHEMA_SQL)?;
@@ -168,12 +171,16 @@ pub fn migrate(db: &SqliteDb) -> DomainResult<bool> {
         )?;
     }
 
-    let mut v3_stmt = db.prepare("SELECT 1 FROM schema_migrations WHERE version = ?1 LIMIT 1")?;
-    v3_stmt.bind_all(&[SqlParam::from(3i64)])?;
-    let v3_exists = v3_stmt.step_row()?;
-    drop(v3_stmt);
+    let has_migration = |version: i64| -> DomainResult<bool> {
+        let mut stmt = db.prepare("SELECT 1 FROM schema_migrations WHERE version = ?1 LIMIT 1")?;
+        stmt.bind_all(&[SqlParam::from(version)])?;
+        stmt.step_row()
+    };
 
-    if v3_exists {
+    let v3_exists = has_migration(3)?;
+    let v4_exists = has_migration(4)?;
+
+    if v3_exists && v4_exists {
         for v in [1i64, 2i64] {
             db.execute(
                 "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?1, datetime('now'))",
@@ -183,52 +190,154 @@ pub fn migrate(db: &SqliteDb) -> DomainResult<bool> {
         return Ok(false);
     }
 
+    if v3_exists {
+        // Non-destructive v4 upgrade: normalize preserved override keys without touching user rules.
+        db.transaction(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT exe_path, action, download_kbps, upload_kbps, priority
+                 FROM preserved_rule_overrides",
+            )?;
+            let mut rekey_rows = Vec::new();
+            while stmt.step_row()? {
+                let raw_path = stmt.col_str(0)?;
+                let norm_path = normalize_windows_path(&raw_path);
+                if norm_path != raw_path {
+                    rekey_rows.push((
+                        raw_path,
+                        norm_path,
+                        stmt.col_str(1)?,
+                        stmt.col_opt_i64(2)?,
+                        stmt.col_opt_i64(3)?,
+                        stmt.col_str(4)?,
+                    ));
+                }
+            }
+            drop(stmt);
+
+            for (raw_path, norm_path, action, dl, ul, prio) in rekey_rows {
+                conn.execute(
+                    "DELETE FROM preserved_rule_overrides WHERE exe_path = ?1",
+                    &[SqlParam::from(&raw_path)],
+                )?;
+                conn.execute(
+                    "INSERT OR IGNORE INTO preserved_rule_overrides(exe_path, action, download_kbps, upload_kbps, priority)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    &[
+                        SqlParam::from(&norm_path),
+                        SqlParam::from(&action),
+                        match dl {
+                            Some(v) => SqlParam::from(v),
+                            None => SqlParam::Null,
+                        },
+                        match ul {
+                            Some(v) => SqlParam::from(v),
+                            None => SqlParam::Null,
+                        },
+                        SqlParam::from(&prio),
+                    ],
+                )?;
+            }
+
+            for v in [1i64, 2i64, 3i64, 4i64] {
+                conn.execute(
+                    "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?1, datetime('now'))",
+                    &[SqlParam::from(v)],
+                )?;
+            }
+            Ok(())
+        })?;
+        return Ok(false);
+    }
+
     let mut has_legacy_stmt = db.prepare("SELECT 1 FROM app_families LIMIT 1")?;
     let had_legacy_families = has_legacy_stmt.step_row()?;
     drop(has_legacy_stmt);
 
     db.transaction(|conn| {
-        conn.execute(
-            "INSERT OR REPLACE INTO preserved_rule_overrides(exe_path, action, download_kbps, upload_kbps, priority)
-             SELECT LOWER(TRIM(e.exe_path)),
-                    CASE
-                        WHEN e.action IN ('allow', 'block') THEN e.action
-                        WHEN e.grouping_reason_json LIKE '%\"root\"%' AND f.action IN ('allow', 'block') THEN f.action
-                        ELSE e.action
-                    END,
-                    COALESCE(e.download_kbps, CASE WHEN e.grouping_reason_json LIKE '%\"root\"%' THEN f.download_kbps ELSE NULL END),
-                    COALESCE(e.upload_kbps, CASE WHEN e.grouping_reason_json LIKE '%\"root\"%' THEN f.upload_kbps ELSE NULL END),
-                    CASE
-                        WHEN e.priority != 'normal' THEN e.priority
-                        WHEN e.grouping_reason_json LIKE '%\"root\"%' AND f.priority IS NOT NULL AND f.priority != 'normal' THEN f.priority
-                        ELSE e.priority
-                    END
+        let mut stmt = conn.prepare(
+            "SELECT e.exe_path, e.action, e.download_kbps, e.upload_kbps, e.priority,
+                    e.grouping_reason_json, f.action, f.download_kbps, f.upload_kbps, f.priority
              FROM app_executables e
-             LEFT JOIN app_families f ON f.id = e.family_id
-             WHERE (
-                 e.action IN ('allow', 'block')
-                 OR e.download_kbps IS NOT NULL
-                 OR e.upload_kbps IS NOT NULL
-                 OR e.priority != 'normal'
-                 OR (
-                     e.grouping_reason_json LIKE '%\"root\"%'
-                     AND (
-                         f.action = 'allow'
-                         OR f.download_kbps IS NOT NULL
-                         OR f.upload_kbps IS NOT NULL
-                         OR (f.priority IS NOT NULL AND f.priority != 'normal')
-                     )
-                 )
-             )
-             AND LOWER(e.exe_path) NOT LIKE '%build-script-%'
-             AND LOWER(e.exe_path) NOT LIKE '%\\target-stage\\%'
-             AND LOWER(e.exe_path) NOT LIKE '%\\target\\debug\\%'
-             AND LOWER(e.exe_path) NOT LIKE '%\\target\\release\\build\\%'",
-            &[],
+             LEFT JOIN app_families f ON f.id = e.family_id",
         )?;
+        let mut preserved_rows = Vec::new();
+        while stmt.step_row()? {
+            let raw_path = stmt.col_str(0)?;
+            let norm_path = normalize_windows_path(&raw_path);
+            if norm_path.contains("build-script-")
+                || norm_path.contains(r"\target-stage\")
+                || norm_path.contains(r"\target\debug\")
+                || norm_path.contains(r"\target\release\build\")
+            {
+                continue;
+            }
+            let e_action = stmt.col_str(1)?;
+            let e_dl = stmt.col_opt_i64(2)?;
+            let e_ul = stmt.col_opt_i64(3)?;
+            let e_prio = stmt.col_str(4)?;
+            let reason_json = stmt.col_str(5)?;
+            let f_action = stmt.col_opt_str(6)?;
+            let f_dl = stmt.col_opt_i64(7)?;
+            let f_ul = stmt.col_opt_i64(8)?;
+            let f_prio = stmt.col_opt_str(9)?;
+
+            let is_root = reason_json.contains("\"root\"");
+            let qualifies = matches!(e_action.as_str(), "allow" | "block")
+                || e_dl.is_some()
+                || e_ul.is_some()
+                || e_prio != "normal"
+                || (is_root
+                    && (f_action.as_deref() == Some("allow")
+                        || f_dl.is_some()
+                        || f_ul.is_some()
+                        || f_prio.as_deref().is_some_and(|p| p != "normal")));
+            if !qualifies {
+                continue;
+            }
+
+            let action = if matches!(e_action.as_str(), "allow" | "block") {
+                e_action
+            } else if is_root && matches!(f_action.as_deref(), Some("allow" | "block")) {
+                f_action.unwrap_or(e_action)
+            } else {
+                e_action
+            };
+            let dl = e_dl.or(if is_root { f_dl } else { None });
+            let ul = e_ul.or(if is_root { f_ul } else { None });
+            let prio = if e_prio != "normal" {
+                e_prio
+            } else if is_root && f_prio.as_deref().is_some_and(|p| p != "normal") {
+                f_prio.unwrap_or(e_prio)
+            } else {
+                e_prio
+            };
+            preserved_rows.push((norm_path, action, dl, ul, prio));
+        }
+        drop(stmt);
+
+        for (norm_path, action, dl, ul, prio) in preserved_rows {
+            conn.execute(
+                "INSERT OR REPLACE INTO preserved_rule_overrides(exe_path, action, download_kbps, upload_kbps, priority)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                &[
+                    SqlParam::from(&norm_path),
+                    SqlParam::from(&action),
+                    match dl {
+                        Some(v) => SqlParam::from(v),
+                        None => SqlParam::Null,
+                    },
+                    match ul {
+                        Some(v) => SqlParam::from(v),
+                        None => SqlParam::Null,
+                    },
+                    SqlParam::from(&prio),
+                ],
+            )?;
+        }
+
         conn.execute("DELETE FROM app_executables", &[])?;
         conn.execute("DELETE FROM app_families", &[])?;
-        for v in [1i64, 2i64, 3i64] {
+        for v in [1i64, 2i64, 3i64, 4i64] {
             conn.execute(
                 "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?1, datetime('now'))",
                 &[SqlParam::from(v)],

@@ -85,6 +85,12 @@ pub struct PlannedFilter {
     pub include_inbound_accept: bool,
 }
 
+fn is_forbidden_blanket_allow(norm_path: &str, blocked_wu_paths: &HashSet<String>) -> bool {
+    norm_path.ends_with(r"\svchost.exe")
+        || norm_path == "svchost.exe"
+        || blocked_wu_paths.contains(norm_path)
+}
+
 /// Pure, unit-testable WFP policy compiler.
 ///
 /// Every port-based guardrail is strictly bound to its owning system/tunnel executable
@@ -251,11 +257,13 @@ pub fn build_policy_plan(
         });
     }
 
-    // 4. Cloudflare WARP & Encrypted DNS Guard (Weight 12)
-    if warp_dns_guard_enabled {
+    // 4. Cloudflare WARP & Encrypted DNS Guard (Weight 12; skipped while quota cut is active)
+    if warp_dns_guard_enabled && !quota_cut_active {
+        let program_files = std::env::var("ProgramFiles")
+            .unwrap_or_else(|_| r"C:\Program Files".to_string());
         let warp_candidates = [
-            r"C:\Program Files\Cloudflare\Cloudflare WARP\warp-svc.exe".to_string(),
-            r"C:\Program Files\Cloudflare\Cloudflare WARP\Cloudflare WARP.exe".to_string(),
+            format!(r"{program_files}\Cloudflare\Cloudflare WARP\warp-svc.exe"),
+            format!(r"{program_files}\Cloudflare\Cloudflare WARP\Cloudflare WARP.exe"),
         ];
         for path in warp_candidates {
             let norm = normalize_windows_path(&path);
@@ -309,6 +317,7 @@ pub fn build_policy_plan(
             .iter()
             .chain(scoped_allow_exes.iter())
             .map(|p| normalize_windows_path(p))
+            .filter(|norm| !is_forbidden_blanket_allow(norm, &blocked_wu_paths))
             .collect()
     } else {
         HashSet::new()
@@ -323,7 +332,10 @@ pub fn build_policy_plan(
             }
             match family.effective_action_for(&exe.id) {
                 RuleAction::Allow => {
-                    if !quota_cut_active && seen_allow_paths.insert(norm) {
+                    if !quota_cut_active
+                        && !is_forbidden_blanket_allow(&norm, &blocked_wu_paths)
+                        && seen_allow_paths.insert(norm)
+                    {
                         plan.push(PlannedFilter {
                             name: format!("NetLock Allow: {}", exe.name),
                             weight: 8,
@@ -359,6 +371,9 @@ pub fn build_policy_plan(
     if !quota_cut_active {
         for exe_path in session_allow_exes {
             let norm = normalize_windows_path(exe_path);
+            if is_forbidden_blanket_allow(&norm, &blocked_wu_paths) {
+                continue;
+            }
             if seen_allow_paths.insert(norm) {
                 plan.push(PlannedFilter {
                     name: format!("NetLock Session Permit: {exe_path}"),
@@ -372,6 +387,9 @@ pub fn build_policy_plan(
         }
         for exe_path in scoped_allow_exes {
             let norm = normalize_windows_path(exe_path);
+            if is_forbidden_blanket_allow(&norm, &blocked_wu_paths) {
+                continue;
+            }
             if seen_allow_paths.insert(norm) {
                 plan.push(PlannedFilter {
                     name: format!("NetLock Scoped Runtime Permit: {exe_path}"),
@@ -546,8 +564,8 @@ impl WfpFirewallEngine {
         Ok(())
     }
 
-    unsafe fn purge_our_filters(engine: HANDLE, tracked_ids: &mut Vec<u64>) {
-        for id in tracked_ids.drain(..) {
+    unsafe fn purge_our_filters(engine: HANDLE, tracked_ids: &[u64]) {
+        for &id in tracked_ids {
             let _ = FwpmFilterDeleteById0(engine, id);
         }
         let mut provider_key = NETLOCK_PROVIDER_KEY;
@@ -583,6 +601,7 @@ impl WfpFirewallEngine {
         engine: HANDLE,
         planned: &PlannedFilter,
         out_ids: &mut Vec<u64>,
+        warnings: &mut Vec<String>,
     ) -> DomainResult<()> {
         let layers: &[GUID] = match (planned.ip_scope, planned.include_inbound_accept) {
             (IpFamilyScope::Both, true) => &[
@@ -667,10 +686,14 @@ impl WfpFirewallEngine {
                     let mut app_blob: *mut FWP_BYTE_BLOB = std::ptr::null_mut();
                     let rc = FwpmGetAppIdFromFileName0(PCWSTR(wide.as_ptr()), &mut app_blob);
                     if rc != ERROR_SUCCESS.0 || app_blob.is_null() {
-                        warn!(
+                        let msg = format!(
                             "FwpmGetAppIdFromFileName0 failed for '{}' (filter '{}'): 0x{rc:08X}",
                             path, planned.name
                         );
+                        warn!("{msg}");
+                        if planned.action == FilterActionKind::Block {
+                            warnings.push(msg);
+                        }
                         free_app_blobs(&mut app_blobs);
                         return Ok(());
                     }
@@ -795,10 +818,11 @@ impl FirewallEngine for WfpFirewallEngine {
                 return Err(DomainError::Engine(err));
             }
 
-            Self::purge_our_filters(engine, &mut st.active_filter_ids);
+            Self::purge_our_filters(engine, &st.active_filter_ids);
             let mut new_ids = Vec::with_capacity(plan.len() * 4);
+            let mut warnings = Vec::new();
             for item in &plan {
-                if let Err(err) = Self::add_planned_filter(engine, item, &mut new_ids) {
+                if let Err(err) = Self::add_planned_filter(engine, item, &mut new_ids, &mut warnings) {
                     let _ = FwpmTransactionAbort0(engine);
                     st.last_error = Some(err.to_string());
                     return Err(err);
@@ -814,7 +838,11 @@ impl FirewallEngine for WfpFirewallEngine {
             }
 
             st.active_filter_ids = new_ids;
-            st.last_error = None;
+            st.last_error = if warnings.is_empty() {
+                None
+            } else {
+                Some(warnings.join("; "))
+            };
             Ok(st.active_filter_ids.len())
         }
     }
@@ -826,11 +854,22 @@ impl FirewallEngine for WfpFirewallEngine {
             return Ok(());
         };
         unsafe {
-            if FwpmTransactionBegin0(engine, 0) == ERROR_SUCCESS.0 {
-                Self::purge_our_filters(engine, &mut st.active_filter_ids);
-                let _ = FwpmTransactionCommit0(engine);
+            let rc_tx = FwpmTransactionBegin0(engine, 0);
+            if rc_tx != ERROR_SUCCESS.0 {
+                let err = format!("FwpmTransactionBegin0 (remove_all) failed: 0x{rc_tx:08X}");
+                st.last_error = Some(err.clone());
+                return Err(DomainError::Engine(err));
+            }
+            Self::purge_our_filters(engine, &st.active_filter_ids);
+            let rc_commit = FwpmTransactionCommit0(engine);
+            if rc_commit != ERROR_SUCCESS.0 {
+                let _ = FwpmTransactionAbort0(engine);
+                let err = format!("FwpmTransactionCommit0 (remove_all) failed: 0x{rc_commit:08X}");
+                st.last_error = Some(err.clone());
+                return Err(DomainError::Engine(err));
             }
         }
+        st.active_filter_ids.clear();
         st.last_error = None;
         Ok(())
     }
@@ -1044,7 +1083,7 @@ mod tests {
     }
 
     #[test]
-    fn quota_cut_blocks_regular_apps_but_keeps_guardrails() {
+    fn quota_cut_blocks_regular_apps_and_skips_dead_warp_filters() {
         let fam = test_family();
         let plan = build_policy_plan(
             FirewallMode::WhitelistGuard,
@@ -1058,7 +1097,25 @@ mod tests {
         );
         assert!(plan.iter().any(|f| f.weight == 13 && f.action == FilterActionKind::Block && f.conditions.is_empty()));
         assert!(plan.iter().any(|f| f.weight == 15 && f.action == FilterActionKind::Permit && f.conditions == vec![FilterConditionSpec::Loopback]));
+        assert!(!plan.iter().any(|f| f.weight == 12));
         assert!(!plan.iter().any(|f| f.conditions == vec![FilterConditionSpec::AppExePath(r"C:\Apps\Browser\browser.exe".into())]));
+    }
+
+    #[test]
+    fn session_and_scoped_permits_never_blanket_allow_svchost_or_wu() {
+        let svchost = format!(r"{}\System32\svchost.exe", windows_root());
+        let usoclient = format!(r"{}\System32\UsoClient.exe", windows_root());
+        let plan = build_policy_plan(
+            FirewallMode::WhitelistGuard,
+            true,
+            true,
+            false,
+            &[test_family()],
+            &[svchost.clone(), usoclient.clone()],
+            &[svchost, usoclient],
+            None,
+        );
+        assert!(!plan.iter().any(|f| f.weight == 9));
     }
 
     #[test]

@@ -7,6 +7,8 @@ interface TelemetryState {
   lastTrafficTick: TrafficSnapshot | null;
   activeNetworks: ActiveNetworkInfo[];
   apps: AppTrafficStats[];
+  appsById: Record<string, AppTrafficStats>;
+  appsByPath: Record<string, AppTrafficStats>;
   totalUploadBps: number;
   totalDownloadBps: number;
   seedFromSnapshot: (snapshot: Pick<SystemSnapshot, 'active_networks' | 'traffic_stats'>) => void;
@@ -24,19 +26,88 @@ function sumRates(networks: ActiveNetworkInfo[]): { uploadBps: number; downloadB
   return { uploadBps, downloadBps };
 }
 
+function mergeStatsEntry(
+  record: Record<string, AppTrafficStats>,
+  key: string,
+  entry: AppTrafficStats
+): void {
+  const prev = record[key];
+  if (!prev) {
+    record[key] = { ...entry };
+  } else {
+    prev.upload_bps += entry.upload_bps;
+    prev.download_bps += entry.download_bps;
+    prev.upload_bytes_active_network += entry.upload_bytes_active_network;
+    prev.download_bytes_active_network += entry.download_bytes_active_network;
+    prev.upload_bytes_total += entry.upload_bytes_total;
+    prev.download_bytes_total += entry.download_bytes_total;
+    prev.active_connections += entry.active_connections;
+    const mergedBlocked = (prev.blocked_attempt_bytes ?? 0) + (entry.blocked_attempt_bytes ?? 0);
+    if (mergedBlocked > 0 || prev.blocked_attempt_bytes !== undefined || entry.blocked_attempt_bytes !== undefined) {
+      prev.blocked_attempt_bytes = mergedBlocked;
+    }
+  }
+}
+
+function indexAppStats(apps: AppTrafficStats[]): {
+  appsById: Record<string, AppTrafficStats>;
+  appsByPath: Record<string, AppTrafficStats>;
+} {
+  const appsById: Record<string, AppTrafficStats> = {};
+  const appsByPath: Record<string, AppTrafficStats> = {};
+  for (const entry of apps) {
+    mergeStatsEntry(appsById, entry.app_id, entry);
+    if (entry.exe_path) {
+      mergeStatsEntry(appsByPath, entry.exe_path.trim().toLowerCase(), entry);
+    }
+  }
+  return { appsById, appsByPath };
+}
+
+export function appTrafficStatsEqual(
+  a: AppTrafficStats | undefined,
+  b: AppTrafficStats | undefined
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.upload_bps === b.upload_bps &&
+    a.download_bps === b.download_bps &&
+    a.upload_bytes_active_network === b.upload_bytes_active_network &&
+    a.download_bytes_active_network === b.download_bytes_active_network &&
+    a.upload_bytes_total === b.upload_bytes_total &&
+    a.download_bytes_total === b.download_bytes_total &&
+    a.active_connections === b.active_connections &&
+    (a.blocked_attempt_bytes ?? 0) === (b.blocked_attempt_bytes ?? 0)
+  );
+}
+
+export function selectAppTrafficStats(
+  state: TelemetryState,
+  appId: string,
+  exePathLower?: string
+): AppTrafficStats | undefined {
+  return state.appsById[appId] ?? (exePathLower ? state.appsByPath[exePathLower] : undefined);
+}
+
 export const useTelemetryStore = create<TelemetryState>((set) => ({
   throughputHistory: [],
   lastTrafficTick: null,
   activeNetworks: [],
   apps: [],
+  appsById: {},
+  appsByPath: {},
   totalUploadBps: 0,
   totalDownloadBps: 0,
   seedFromSnapshot: (snapshot) =>
     set(() => {
       const { uploadBps, downloadBps } = sumRates(snapshot.active_networks);
+      const { appsById, appsByPath } = indexAppStats(snapshot.traffic_stats);
       return {
         activeNetworks: snapshot.active_networks,
         apps: snapshot.traffic_stats,
+        appsById,
+        appsByPath,
         totalUploadBps: uploadBps,
         totalDownloadBps: downloadBps,
       };
@@ -51,19 +122,24 @@ export const useTelemetryStore = create<TelemetryState>((set) => ({
       };
     }),
   pushTick: (tick) =>
-    set((state) => ({
-      lastTrafficTick: tick,
-      activeNetworks: tick.active_networks,
-      apps: tick.apps,
-      totalUploadBps: tick.total_upload_bps,
-      totalDownloadBps: tick.total_download_bps,
-      throughputHistory: [
-        ...state.throughputHistory.slice(-45),
-        {
-          timestamp: tick.timestamp,
-          uploadBps: tick.total_upload_bps,
-          downloadBps: tick.total_download_bps,
-        },
-      ],
-    })),
+    set((state) => {
+      const { appsById, appsByPath } = indexAppStats(tick.apps);
+      return {
+        lastTrafficTick: tick,
+        activeNetworks: tick.active_networks,
+        apps: tick.apps,
+        appsById,
+        appsByPath,
+        totalUploadBps: tick.total_upload_bps,
+        totalDownloadBps: tick.total_download_bps,
+        throughputHistory: [
+          ...state.throughputHistory.slice(-45),
+          {
+            timestamp: tick.timestamp,
+            uploadBps: tick.total_upload_bps,
+            downloadBps: tick.total_download_bps,
+          },
+        ],
+      };
+    }),
 }));

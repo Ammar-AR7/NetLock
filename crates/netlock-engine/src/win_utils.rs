@@ -85,3 +85,22 @@ pub fn is_process_elevated() -> bool {
 pub fn windows_root() -> String {
     std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string())
 }
+
+/// Allocates an 8-byte-aligned zeroed buffer holding at least `min_bytes` bytes.
+pub(crate) fn aligned_byte_buffer(min_bytes: usize) -> Vec<u64> {
+    let words = min_bytes.div_ceil(std::mem::size_of::<u64>()).max(1);
+    vec![0u64; words]
+}
+
+/// Grows an 8-byte-aligned buffer so it holds at least `min_bytes` bytes.
+pub(crate) fn aligned_buffer_resize(buf: &mut Vec<u64>, min_bytes: usize) {
+    let words = min_bytes.div_ceil(std::mem::size_of::<u64>()).max(1);
+    if buf.len() < words {
+        buf.resize(words, 0);
+    }
+}
+
+/// Returns the total byte capacity of a `Vec<u64>`-backed aligned buffer.
+pub(crate) fn aligned_buffer_capacity_bytes(buf: &[u64]) -> usize {
+    buf.len() * std::mem::size_of::<u64>()
+}

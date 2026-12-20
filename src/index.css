@@ -102,7 +102,12 @@ body {
 input,
 textarea,
 select,
-[contenteditable='true'] {
+[contenteditable='true'],
+.select-text,
+[data-selectable='true'],
+code,
+pre,
+.font-mono {
   user-select: text !important;
   -webkit-user-select: text !important;
 }

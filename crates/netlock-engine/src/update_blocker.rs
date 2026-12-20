@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::os::windows::process::CommandExt;
 
 use chrono::Utc;
@@ -7,7 +8,7 @@ use netlock_domain::{
 };
 use tracing::{info, warn};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::GetLastError;
+use windows::Win32::Foundation::{ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_NOT_ACTIVE};
 use windows::Win32::System::Services::{
     CloseServiceHandle, ControlService, ChangeServiceConfigW, ENUM_SERVICE_TYPE,
     OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfigW,
@@ -18,7 +19,10 @@ use windows::Win32::System::Services::{
     StartServiceW,
 };
 
-use crate::win_utils::{is_process_elevated, to_wide_null};
+use crate::win_utils::{
+    aligned_buffer_capacity_bytes, aligned_byte_buffer, is_process_elevated, to_wide_null,
+    windows_root,
+};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -58,13 +62,18 @@ fn wu_delete_rule_args(svc: &str) -> [String; 5] {
     ]
 }
 
+fn netsh_exe_path() -> String {
+    format!(r"{}\System32\netsh.exe", windows_root())
+}
+
 fn run_netsh_silent(args: &[String]) -> bool {
-    let mut cmd = std::process::Command::new("netsh.exe");
+    let exe = netsh_exe_path();
+    let mut cmd = std::process::Command::new(&exe);
     cmd.args(args).creation_flags(CREATE_NO_WINDOW);
     match cmd.output() {
         Ok(out) => out.status.success(),
         Err(err) => {
-            warn!("netsh.exe {:?} failed: {err}", args);
+            warn!("{} {:?} failed: {err}", exe, args);
             false
         }
     }
@@ -145,17 +154,21 @@ impl WindowsUpdateBlocker {
         if needed == 0 {
             return Err(format!("QueryServiceConfigW({service_name}) returned 0 bytes"));
         }
-        let mut buf = vec![0u8; needed as usize];
+        let mut buf = aligned_byte_buffer(needed as usize);
+        let buf_cap = aligned_buffer_capacity_bytes(&buf) as u32;
         unsafe {
             QueryServiceConfigW(
                 svc,
                 Some(buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>()),
-                needed,
+                buf_cap,
                 &mut needed,
             )
         }
         .map_err(|e| format!("QueryServiceConfigW({service_name}) failed: {e}"))?;
 
+        if buf_cap < std::mem::size_of::<QUERY_SERVICE_CONFIGW>() as u32 {
+            return Err(format!("QueryServiceConfigW({service_name}) returned truncated buffer"));
+        }
         let cfg = unsafe { &*(buf.as_ptr().cast::<QUERY_SERVICE_CONFIGW>()) };
         let start_type = cfg.dwStartType;
 
@@ -204,9 +217,7 @@ impl WindowsUpdateBlocker {
         let mut notes = Vec::new();
         let mut status = SERVICE_STATUS::default();
         if let Err(err) = unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut status) } {
-            let code = unsafe { GetLastError().0 };
-            // 1062 = ERROR_SERVICE_NOT_ACTIVE (already stopped)
-            if code != 1062 {
+            if err.code() != ERROR_SERVICE_NOT_ACTIVE.to_hresult() {
                 notes.push(format!("stop skipped/failed: {err}"));
             }
         }
@@ -290,14 +301,12 @@ impl WindowsUpdateBlocker {
 
         if snap.was_running {
             if let Err(err) = unsafe { StartServiceW(svc, None) } {
-                let code = unsafe { GetLastError().0 };
-                // 1056 = ERROR_SERVICE_ALREADY_RUNNING
-                if code != 1056 {
+                if err.code() != ERROR_SERVICE_ALREADY_RUNNING.to_hresult() {
                     return WuServiceOutcome {
                         service_name: snap.service_name.clone(),
-                        succeeded: true,
+                        succeeded: false,
                         details: format!(
-                            "start_type {} restored; StartServiceW returned {err}",
+                            "start_type {} restored; StartServiceW failed: {err}",
                             snap.original_start_type
                         ),
                     };
@@ -343,17 +352,35 @@ impl UpdateBlocker for WindowsUpdateBlocker {
         };
         let _scm_guard = ScHandleGuard(scm);
 
-        let mut snapshots = Vec::new();
+        // Preserve existing blocked_by_netlock=true snapshots if enable_update_block is called twice!
+        let existing_blocked: Vec<WuServiceSnapshot> = snapshot_repo
+            .load_wu_snapshots()?
+            .into_iter()
+            .filter(|s| s.blocked_by_netlock)
+            .collect();
+        let existing_names: HashSet<String> = existing_blocked
+            .iter()
+            .map(|s| s.service_name.to_ascii_lowercase())
+            .collect();
+
+        let mut snapshots_to_save = existing_blocked;
+        let mut added_new_snapshot = false;
         for &svc in WINDOWS_UPDATE_SERVICES {
+            if existing_names.contains(&svc.to_ascii_lowercase()) {
+                continue;
+            }
             match Self::query_service_snapshot(scm, svc) {
-                Ok(snap) => snapshots.push(snap),
+                Ok(snap) => {
+                    snapshots_to_save.push(snap);
+                    added_new_snapshot = true;
+                }
                 Err(err) => warn!("Snapshot skip for {svc}: {err}"),
             }
         }
 
-        // Persist atomic snapshot BEFORE mutating any Windows Update service!
-        if !snapshots.is_empty() {
-            snapshot_repo.save_wu_snapshots(&snapshots)?;
+        // Persist atomic snapshot BEFORE mutating any newly snapshotted Windows Update service!
+        if added_new_snapshot {
+            snapshot_repo.save_wu_snapshots(&snapshots_to_save)?;
         }
 
         let outcomes: Vec<WuServiceOutcome> = WINDOWS_UPDATE_SERVICES
@@ -382,6 +409,9 @@ impl UpdateBlocker for WindowsUpdateBlocker {
             .filter(|s| s.blocked_by_netlock)
             .collect();
 
+        // Always clean up potentially orphaned netsh WU rules even when no active snapshots exist.
+        remove_wu_firewall_rules();
+
         if active_snaps.is_empty() {
             return Ok(WindowsUpdateBlockReport {
                 enabled: false,
@@ -390,8 +420,6 @@ impl UpdateBlocker for WindowsUpdateBlocker {
                 restored_from_snapshot: false,
             });
         }
-
-        remove_wu_firewall_rules();
 
         let scm = match unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
         {
@@ -415,23 +443,31 @@ impl UpdateBlocker for WindowsUpdateBlocker {
         let _scm_guard = ScHandleGuard(scm);
 
         let mut outcomes = Vec::with_capacity(active_snaps.len());
-        let mut any_restored = false;
         for snap in active_snaps {
-            let outcome = Self::restore_single_service(scm, snap);
-            if outcome.succeeded {
-                any_restored = true;
-            }
-            outcomes.push(outcome);
+            outcomes.push(Self::restore_single_service(scm, snap));
         }
 
-        snapshot_repo.mark_wu_snapshots_restored()?;
-        info!("Windows Update services atomically restored from SQLite snapshot");
+        let all_restored = outcomes.iter().all(|o| o.succeeded);
+        if all_restored {
+            snapshot_repo.mark_wu_snapshots_restored()?;
+            info!("Windows Update services atomically restored from SQLite snapshot");
+        } else {
+            let failed: Vec<&str> = outcomes
+                .iter()
+                .filter(|o| !o.succeeded)
+                .map(|o| o.service_name.as_str())
+                .collect();
+            warn!(
+                "Windows Update restore incomplete ({}); keeping snapshots for retry",
+                failed.join(", ")
+            );
+        }
 
         Ok(WindowsUpdateBlockReport {
             enabled: false,
             wfp_rules_active: false,
             service_outcomes: outcomes,
-            restored_from_snapshot: any_restored,
+            restored_from_snapshot: all_restored,
         })
     }
 }

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Link } from '@tanstack/react-router';
 import { useIsMutating, useQueryClient } from '@tanstack/react-query';
 import { AlertCircle, BookOpen, Play, RefreshCw, ShieldAlert, Terminal } from 'lucide-react';
@@ -25,18 +25,29 @@ export const ServiceStatusBanner: React.FC<ServiceStatusBannerProps> = ({
   const isSwitchingMode = useIsMutating({ mutationKey: ['netlock', 'set_firewall_mode'] }) > 0;
   const [actionError, setActionError] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<ServiceAction | null>(null);
+  const timersRef = useRef<number[]>([]);
+
+  useEffect(() => {
+    return () => {
+      for (const timer of timersRef.current) {
+        window.clearTimeout(timer);
+      }
+      timersRef.current = [];
+    };
+  }, []);
 
   const handleAction = async (action: ServiceAction) => {
     setBusyAction(action);
     setActionError(null);
     try {
       await runServiceAction(action);
-      window.setTimeout(() => {
+      const t1 = window.setTimeout(() => {
         void queryClient.invalidateQueries({ queryKey: QUERY_KEYS.hostStatus });
       }, 1200);
-      window.setTimeout(() => {
+      const t2 = window.setTimeout(() => {
         void queryClient.invalidateQueries({ queryKey: QUERY_KEYS.hostStatus });
       }, 2800);
+      timersRef.current.push(t1, t2);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {

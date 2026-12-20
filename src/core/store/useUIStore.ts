@@ -10,6 +10,7 @@ import {
   DEFAULT_SWATCHES,
   THEME_PRESETS,
   createTintedPalette,
+  deriveHoverAccent,
   ensureSmartPaletteContrast,
   getAccessibleTextOnBg,
   isDarkTheme,
@@ -149,7 +150,7 @@ export const useUIStore = create<UIState>()(
           return {
             primaryColor: clean,
             customColors: nextPalette,
-            savedCustomPalette: nextPalette,
+            ...(state.theme === 'custom' ? { savedCustomPalette: nextPalette } : {}),
           };
         }),
 
@@ -169,7 +170,7 @@ export const useUIStore = create<UIState>()(
           return {
             primaryColor: clean,
             customColors: nextPalette,
-            savedCustomPalette: nextPalette,
+            ...(state.theme === 'custom' ? { savedCustomPalette: nextPalette } : {}),
             swatches: nextSwatches,
           };
         }),
@@ -249,9 +250,10 @@ export function syncThemeDom(state: Pick<UIState, 'theme' | 'language' | 'fontSi
   root.style.fontSize = `${state.fontSize}px`;
 
   const accent = calibrated.primaryAccent || '#0EA5E9';
+  const hoverAccent = deriveHoverAccent(accent, dark);
   const accentFg = getAccessibleTextOnBg(accent);
   root.style.setProperty('--primary-color', accent);
-  root.style.setProperty('--primary-hover', accent);
+  root.style.setProperty('--primary-hover', hoverAccent);
   root.style.setProperty('--primary-soft', `${accent}24`);
   root.style.setProperty('--color-primary', accent);
   root.style.setProperty('--color-primary-foreground', accentFg);

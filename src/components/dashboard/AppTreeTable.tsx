@@ -1,4 +1,5 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   AlertTriangle,
   ArrowDown,
@@ -19,7 +20,8 @@ import {
 import { Badge } from '@/components/ui/Badge';
 import { Switch } from '@/components/ui/Switch';
 import { useTranslation } from '@/core/i18n/useTranslation';
-import { useTelemetryStore } from '@/core/store/useTelemetryStore';
+import { useLazyAppIcon } from '@/core/query/useNetLockData';
+import { selectAppTrafficStats, useTelemetryStore } from '@/core/store/useTelemetryStore';
 import { formatBytes, formatIconSrc, formatSpeedBps } from '@/core/utils/format';
 import {
   type AppExecutable,
@@ -28,12 +30,16 @@ import {
   type AppPeriodUsage,
   type AppTrafficStats,
   type RuleAction,
+  type ScopedRuntimeUsage,
   type SpeedLimitRule,
   type SpeedLimitTarget,
   type TrafficPriority,
   resolveEffectiveAction,
 } from '@/types/ipc';
 import { SpeedLimitEditorModal } from './SpeedLimitPopover';
+
+const INITIAL_VISIBLE_FAMILIES = 40;
+const VISIBLE_BATCH_SIZE = 40;
 
 interface AppTreeTableProps {
   families: AppFamily[];
@@ -51,16 +57,911 @@ interface AppTreeTableProps {
   busy?: boolean;
 }
 
-function matchesSearchText(q: string, ...fields: Array<string | null | undefined>): boolean {
-  if (!q) return false;
-  return fields.some((f) => (f ? f.toLowerCase().includes(q) : false));
-}
-
 interface LimitEditState {
   target: SpeedLimitTarget;
   title: string;
   limit: SpeedLimitRule;
 }
+
+interface FallbackStatsIndex {
+  byId: Map<string, AppTrafficStats>;
+  byPath: Map<string, AppTrafficStats>;
+}
+
+function matchesSearchText(q: string, ...fields: Array<string | null | undefined>): boolean {
+  if (!q) return false;
+  return fields.some((f) => (f ? f.toLowerCase().includes(q) : false));
+}
+
+function mergeIntoFallbackMap(
+  map: Map<string, AppTrafficStats>,
+  key: string,
+  s: AppTrafficStats
+): void {
+  const prev = map.get(key);
+  if (!prev) {
+    map.set(key, { ...s });
+  } else {
+    prev.upload_bps += s.upload_bps;
+    prev.download_bps += s.download_bps;
+    prev.upload_bytes_active_network += s.upload_bytes_active_network;
+    prev.download_bytes_active_network += s.download_bytes_active_network;
+    prev.upload_bytes_total += s.upload_bytes_total;
+    prev.download_bytes_total += s.download_bytes_total;
+    prev.active_connections += s.active_connections;
+    const mergedBlocked = (prev.blocked_attempt_bytes ?? 0) + (s.blocked_attempt_bytes ?? 0);
+    if (mergedBlocked > 0 || prev.blocked_attempt_bytes !== undefined || s.blocked_attempt_bytes !== undefined) {
+      prev.blocked_attempt_bytes = mergedBlocked;
+    }
+  }
+}
+
+function formatCapBadge(rule: SpeedLimitRule, unlimitedLabel: string): string {
+  const dl = rule.download_kbps ? `↓${rule.download_kbps}` : '';
+  const ul = rule.upload_kbps ? `↑${rule.upload_kbps}` : '';
+  if (!dl && !ul) return unlimitedLabel;
+  return `${[dl, ul].filter(Boolean).join(' ')} KB/s`;
+}
+
+// Shared single IntersectionObserver across all visible icon slots to keep overhead O(1).
+const iconVisibilityCallbacks = new WeakMap<Element, () => void>();
+let sharedIconObserver: IntersectionObserver | null = null;
+
+function getSharedIconObserver(): IntersectionObserver | null {
+  if (typeof window === 'undefined' || typeof IntersectionObserver === 'undefined') {
+    return null;
+  }
+  if (!sharedIconObserver) {
+    sharedIconObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            const cb = iconVisibilityCallbacks.get(entry.target);
+            if (cb) {
+              cb();
+              sharedIconObserver?.unobserve(entry.target);
+              iconVisibilityCallbacks.delete(entry.target);
+            }
+          }
+        }
+      },
+      { rootMargin: '200px 0px' }
+    );
+  }
+  return sharedIconObserver;
+}
+
+const LazyFamilyIcon: React.FC<{
+  appId: string;
+  initialIcon: string | null;
+  name: string;
+}> = React.memo(({ appId, initialIcon, name }) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [inView, setInView] = useState(
+    () => typeof IntersectionObserver === 'undefined' || Boolean(initialIcon?.trim())
+  );
+
+  useEffect(() => {
+    if (inView || initialIcon?.trim()) return;
+    const el = containerRef.current;
+    const observer = getSharedIconObserver();
+    if (!el || !observer) {
+      setInView(true);
+      return;
+    }
+    iconVisibilityCallbacks.set(el, () => setInView(true));
+    observer.observe(el);
+    return () => {
+      observer.unobserve(el);
+      iconVisibilityCallbacks.delete(el);
+    };
+  }, [inView, initialIcon]);
+
+  const iconB64 = useLazyAppIcon(appId, initialIcon, inView);
+  const src = formatIconSrc(iconB64);
+
+  return (
+    <div ref={containerRef} className="shrink-0">
+      {src ? (
+        <img
+          src={src}
+          alt={name}
+          loading="lazy"
+          decoding="async"
+          className="w-8 h-8 rounded-lg object-contain bg-slate-500/10 p-0.5 shrink-0"
+        />
+      ) : (
+        <div className="w-8 h-8 rounded-lg bg-[var(--primary-soft)] text-[var(--primary-color)] flex items-center justify-center text-xs font-black shrink-0">
+          {name.trim().charAt(0).toUpperCase() || 'A'}
+        </div>
+      )}
+    </div>
+  );
+});
+LazyFamilyIcon.displayName = 'LazyFamilyIcon';
+
+const PriorityBadge: React.FC<{
+  priority: TrafficPriority;
+  hasSpeedCap: boolean;
+}> = React.memo(({ priority, hasSpeedCap }) => {
+  const { t } = useTranslation();
+  if (priority === 'high') {
+    return (
+      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-amber-500/40 bg-amber-500/15 text-amber-500 text-[10px] font-bold">
+        <ArrowUp className="w-2.5 h-2.5 shrink-0" />
+        <span>{t.priorityHighLabel}</span>
+      </span>
+    );
+  }
+  if (priority === 'low') {
+    return (
+      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-slate-500/35 bg-slate-500/10 text-[var(--muted-text)] text-[10px] font-bold">
+        <ArrowDown className="w-2.5 h-2.5 shrink-0" />
+        <span>{t.priorityLowLabel}</span>
+      </span>
+    );
+  }
+  if (!hasSpeedCap) return null;
+  return (
+    <span className="inline-flex items-center px-2 py-0.5 rounded-full border border-[var(--surface-border)] text-[var(--muted-text)] text-[10px] font-semibold">
+      {t.priorityNormalLabel}
+    </span>
+  );
+});
+PriorityBadge.displayName = 'PriorityBadge';
+
+const FamilyLiveSpeedCell: React.FC<{
+  executables: AppExecutable[];
+  fallback: FallbackStatsIndex;
+}> = React.memo(({ executables, fallback }) => {
+  const rates = useTelemetryStore(
+    useShallow((s) => {
+      const useLive = s.apps.length > 0;
+      let upBps = 0;
+      let downBps = 0;
+      for (const exe of executables) {
+        const pathKey = exe.exe_path.trim().toLowerCase();
+        const st = useLive
+          ? selectAppTrafficStats(s, exe.id, pathKey)
+          : (fallback.byId.get(exe.id) ?? fallback.byPath.get(pathKey));
+        if (st) {
+          upBps += st.upload_bps;
+          downBps += st.download_bps;
+        }
+      }
+      return { upBps, downBps };
+    })
+  );
+
+  return (
+    <div dir="ltr" className="flex flex-col gap-0.5 font-mono text-[11px]">
+      <span className="inline-flex items-center gap-1 text-emerald-500 font-semibold">
+        <ArrowDown className="w-3 h-3" />
+        {formatSpeedBps(rates.downBps)}
+      </span>
+      <span className="inline-flex items-center gap-1 text-orange-500 font-semibold">
+        <ArrowUp className="w-3 h-3" />
+        {formatSpeedBps(rates.upBps)}
+      </span>
+    </div>
+  );
+});
+FamilyLiveSpeedCell.displayName = 'FamilyLiveSpeedCell';
+
+const FamilyDataCell: React.FC<{
+  executables: AppExecutable[];
+  fallback: FallbackStatsIndex;
+  periodActive: boolean;
+  periodUsageByApp?: Map<string, AppPeriodUsage>;
+}> = React.memo(({ executables, fallback, periodActive, periodUsageByApp }) => {
+  const { t } = useTranslation();
+  const totals = useTelemetryStore(
+    useShallow((s) => {
+      if (periodActive) {
+        return { netBytes: 0, totalBytes: 0, blockedAttemptBytes: 0 };
+      }
+      const useLive = s.apps.length > 0;
+      let netBytes = 0;
+      let totalBytes = 0;
+      let blockedAttemptBytes = 0;
+      for (const exe of executables) {
+        const pathKey = exe.exe_path.trim().toLowerCase();
+        const st = useLive
+          ? selectAppTrafficStats(s, exe.id, pathKey)
+          : (fallback.byId.get(exe.id) ?? fallback.byPath.get(pathKey));
+        if (st) {
+          netBytes += st.upload_bytes_active_network + st.download_bytes_active_network;
+          totalBytes += st.upload_bytes_total + st.download_bytes_total;
+          blockedAttemptBytes += st.blocked_attempt_bytes ?? 0;
+        }
+      }
+      return { netBytes, totalBytes, blockedAttemptBytes };
+    })
+  );
+
+  if (periodActive) {
+    let famPeriodDl = 0;
+    let famPeriodUl = 0;
+    if (periodUsageByApp) {
+      for (const exe of executables) {
+        const p = periodUsageByApp.get(exe.id);
+        if (p) {
+          famPeriodDl += p.download_bytes;
+          famPeriodUl += p.upload_bytes;
+        }
+      }
+    }
+    return (
+      <div dir="ltr" className="flex flex-col gap-0.5 font-mono text-[11px]">
+        <span className="text-emerald-500 font-bold">↓ {formatBytes(famPeriodDl)}</span>
+        <span className="text-orange-500 font-bold">↑ {formatBytes(famPeriodUl)}</span>
+        <span className="text-[10px] text-[var(--muted-text)]">
+          Σ {formatBytes(famPeriodDl + famPeriodUl)}
+        </span>
+      </div>
+    );
+  }
+
+  return (
+    <div dir="ltr" className="flex flex-col gap-0.5 font-mono text-[11px]">
+      <span className="font-bold text-[var(--foreground)]">{formatBytes(totals.netBytes)}</span>
+      <span className="text-[var(--muted-text)]">Σ {formatBytes(totals.totalBytes)}</span>
+      {totals.blockedAttemptBytes > 0 && (
+        <span className="text-[10px] text-rose-500/80">
+          {t.blockedAttemptsLabel}: {formatBytes(totals.blockedAttemptBytes)}
+        </span>
+      )}
+    </div>
+  );
+});
+FamilyDataCell.displayName = 'FamilyDataCell';
+
+const SingleLiveSpeedCell: React.FC<{
+  appId: string;
+  exePathLower: string;
+  fallback: FallbackStatsIndex;
+}> = React.memo(({ appId, exePathLower, fallback }) => {
+  const rates = useTelemetryStore(
+    useShallow((s) => {
+      const st =
+        s.apps.length > 0
+          ? selectAppTrafficStats(s, appId, exePathLower)
+          : (fallback.byId.get(appId) ?? fallback.byPath.get(exePathLower));
+      return {
+        downBps: st?.download_bps ?? 0,
+        upBps: st?.upload_bps ?? 0,
+      };
+    })
+  );
+
+  return (
+    <div dir="ltr" className="flex flex-col gap-0.5 font-mono text-[11px]">
+      <span className="text-emerald-500 font-semibold">↓ {formatSpeedBps(rates.downBps)}</span>
+      <span className="text-orange-500 font-semibold">↑ {formatSpeedBps(rates.upBps)}</span>
+    </div>
+  );
+});
+SingleLiveSpeedCell.displayName = 'SingleLiveSpeedCell';
+
+const SingleDataCell: React.FC<{
+  appId: string;
+  exePathLower: string;
+  fallback: FallbackStatsIndex;
+  periodActive: boolean;
+  periodUsage?: AppPeriodUsage;
+}> = React.memo(({ appId, exePathLower, fallback, periodActive, periodUsage }) => {
+  const { t } = useTranslation();
+  const totals = useTelemetryStore(
+    useShallow((s) => {
+      if (periodActive) {
+        return { netBytes: 0, totalBytes: 0, blockedAttemptBytes: 0 };
+      }
+      const st =
+        s.apps.length > 0
+          ? selectAppTrafficStats(s, appId, exePathLower)
+          : (fallback.byId.get(appId) ?? fallback.byPath.get(exePathLower));
+      return {
+        netBytes: (st?.upload_bytes_active_network ?? 0) + (st?.download_bytes_active_network ?? 0),
+        totalBytes: (st?.upload_bytes_total ?? 0) + (st?.download_bytes_total ?? 0),
+        blockedAttemptBytes: st?.blocked_attempt_bytes ?? 0,
+      };
+    })
+  );
+
+  if (periodActive) {
+    const dl = periodUsage?.download_bytes ?? 0;
+    const ul = periodUsage?.upload_bytes ?? 0;
+    return (
+      <div dir="ltr" className="flex flex-col gap-0.5 font-mono text-[11px]">
+        <span className="text-emerald-500 font-semibold">↓ {formatBytes(dl)}</span>
+        <span className="text-orange-500 font-semibold">↑ {formatBytes(ul)}</span>
+        <span className="text-[10px] text-[var(--muted-text)]">Σ {formatBytes(dl + ul)}</span>
+      </div>
+    );
+  }
+
+  return (
+    <div dir="ltr" className="flex flex-col gap-0.5 font-mono text-[11px]">
+      <span>{formatBytes(totals.netBytes)}</span>
+      <span className="text-[var(--muted-text)]">Σ {formatBytes(totals.totalBytes)}</span>
+      {totals.blockedAttemptBytes > 0 && (
+        <span className="text-[10px] text-rose-500/80">
+          {t.blockedAttemptsLabel}: {formatBytes(totals.blockedAttemptBytes)}
+        </span>
+      )}
+    </div>
+  );
+});
+SingleDataCell.displayName = 'SingleDataCell';
+
+interface ExecutableRowProps {
+  fam: AppFamily;
+  exe: AppExecutable;
+  isMatched: boolean;
+  hasParentInFamily: boolean;
+  fallback: FallbackStatsIndex;
+  periodActive: boolean;
+  periodUsage?: AppPeriodUsage;
+  busy: boolean;
+  onSetExecutableRule: (exeId: string, action: RuleAction) => void;
+  onEditLimit: (target: SpeedLimitTarget, title: string, limit: SpeedLimitRule) => void;
+}
+
+const ExecutableRow: React.FC<ExecutableRowProps> = React.memo(
+  ({
+    fam,
+    exe,
+    isMatched,
+    hasParentInFamily,
+    fallback,
+    periodActive,
+    periodUsage,
+    busy,
+    onSetExecutableRule,
+    onEditLimit,
+  }) => {
+    const { t } = useTranslation();
+    const effective = resolveEffectiveAction(fam, exe);
+    const exePathLower = exe.exe_path.trim().toLowerCase();
+    const activeLimit =
+      exe.speed_limit.download_kbps ||
+      exe.speed_limit.upload_kbps ||
+      exe.speed_limit.priority !== 'normal'
+        ? exe.speed_limit
+        : fam.speed_limit;
+
+    const reasonLabel = (reason: AppGroupingReason): string => {
+      switch (reason.kind) {
+        case 'child_process':
+          return `${t.reasonChildProcess} (${reason.parent_pid}→${reason.child_pid})`;
+        case 'same_install_folder':
+          return t.reasonSameFolder;
+        case 'same_publisher':
+          return t.reasonSamePublisher;
+        case 'same_folder_and_publisher':
+          return t.reasonSameFolderPub;
+        default:
+          return t.reasonRoot;
+      }
+    };
+
+    return (
+      <tr
+        className={`transition-colors ${
+          isMatched
+            ? 'bg-[var(--primary-soft)]/25 ring-1 ring-inset ring-[var(--primary-color)]/50 hover:bg-[var(--primary-soft)]/35'
+            : 'bg-slate-500/[0.03] hover:bg-slate-500/[0.07]'
+        }`}
+      >
+        <td className="py-2.5 px-4">
+          <div
+            className={`flex items-start gap-2 border-s-2 border-[var(--primary-color)]/35 ms-3 min-w-0 ${
+              hasParentInFamily ? 'ps-10' : 'ps-6'
+            }`}
+          >
+            <Cpu className="w-4 h-4 text-[var(--muted-text)] mt-0.5 shrink-0" />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="font-semibold text-[var(--foreground)] truncate max-w-[190px]">
+                  {exe.name}
+                </span>
+                <Badge variant="neutral" className="text-[10px]">
+                  {reasonLabel(exe.grouping_reason)}
+                </Badge>
+                {exe.is_system_critical && (
+                  <Badge variant="info" className="text-[10px]">
+                    <ShieldCheck className="w-3 h-3" />
+                    {t.systemCritical}
+                  </Badge>
+                )}
+                {exe.partial_guardrail_note && (
+                  <Badge
+                    variant="info"
+                    className="text-[10px]"
+                    title={exe.partial_guardrail_note}
+                  >
+                    <ShieldCheck className="w-3 h-3" />
+                    {t.partialGuardrailBadge}
+                  </Badge>
+                )}
+                {exe.is_windows_update_component && (
+                  <Badge variant="warning" className="text-[10px]">
+                    <ShieldAlert className="w-3 h-3" />
+                    {t.wuComponent}
+                  </Badge>
+                )}
+              </div>
+              <p
+                dir="ltr"
+                title={exe.exe_path}
+                className="text-[11px] text-[var(--muted-text)] font-mono truncate max-w-[270px] mt-0.5 select-text"
+              >
+                {exe.exe_path}
+              </p>
+            </div>
+          </div>
+        </td>
+
+        {/* 3-State Segmented Rule: Inherit / Allow / Block */}
+        <td className="py-2.5 px-3">
+          <div className="flex flex-col gap-1 items-start">
+            <div className="inline-flex items-center rounded-xl border border-[var(--surface-border)] bg-slate-500/5 p-0.5">
+              {(
+                [
+                  ['inherit', t.inherit, 'bg-[var(--primary-color)] text-[var(--color-primary-foreground)]'],
+                  ['allow', t.allow, 'bg-emerald-600 text-white'],
+                  ['block', t.block, 'bg-rose-600 text-white'],
+                ] as const
+              ).map(([act, lbl, activeCls]) => (
+                <button
+                  key={act}
+                  type="button"
+                  aria-pressed={exe.action === act}
+                  disabled={busy}
+                  onClick={() => onSetExecutableRule(exe.id, act)}
+                  className={`px-2 py-0.5 rounded-lg text-[11px] font-bold transition-all ${
+                    exe.action === act
+                      ? activeCls
+                      : 'text-[var(--muted-text)] hover:text-[var(--foreground)]'
+                  }`}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
+            {exe.action === 'inherit' && (
+              <span
+                className={`text-[10px] font-semibold ${
+                  effective === 'allow' ? 'text-emerald-500' : 'text-rose-500'
+                }`}
+              >
+                {effective === 'allow' ? t.effectiveAllow : t.effectiveBlock}
+              </span>
+            )}
+          </div>
+        </td>
+
+        <td className="py-2.5 px-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() =>
+                onEditLimit({ scope: 'executable', id: exe.id }, exe.name, exe.speed_limit)
+              }
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[var(--surface-border)] text-[11px] font-mono text-[var(--muted-text)] hover:text-[var(--foreground)] hover:bg-slate-500/10"
+            >
+              <Gauge className="w-3 h-3" />
+              <span>{formatCapBadge(activeLimit, t.unlimited)}</span>
+            </button>
+            <PriorityBadge
+              priority={activeLimit.priority}
+              hasSpeedCap={Boolean(activeLimit.download_kbps || activeLimit.upload_kbps)}
+            />
+          </div>
+        </td>
+
+        <td className="py-2.5 px-3">
+          <SingleLiveSpeedCell
+            appId={exe.id}
+            exePathLower={exePathLower}
+            fallback={fallback}
+          />
+        </td>
+
+        <td className="py-2.5 px-4">
+          <SingleDataCell
+            appId={exe.id}
+            exePathLower={exePathLower}
+            fallback={fallback}
+            periodActive={periodActive}
+            periodUsage={periodUsage}
+          />
+        </td>
+      </tr>
+    );
+  }
+);
+ExecutableRow.displayName = 'ExecutableRow';
+
+interface ScopedRuntimeRowProps {
+  rt: ScopedRuntimeUsage;
+  isMatched: boolean;
+  fallback: FallbackStatsIndex;
+  periodActive: boolean;
+  periodUsage?: AppPeriodUsage;
+  busy: boolean;
+  showJump: boolean;
+  onSetExecutableRule: (exeId: string, action: RuleAction) => void;
+  onJumpToStandalone: (runtimeName: string) => void;
+}
+
+const ScopedRuntimeRow: React.FC<ScopedRuntimeRowProps> = React.memo(
+  ({
+    rt,
+    isMatched,
+    fallback,
+    periodActive,
+    periodUsage,
+    busy,
+    showJump,
+    onSetExecutableRule,
+    onJumpToStandalone,
+  }) => {
+    const { t } = useTranslation();
+    const rtPathLower = rt.exe_path.trim().toLowerCase();
+    const standaloneAllowed = rt.standalone_action === 'allow';
+    const pidText =
+      rt.active_pids.length > 0
+        ? `${rt.active_pids.slice(0, 3).join(', ')}${
+            rt.parent_pids.length > 0 ? ` ← ${rt.parent_pids[0]}` : ''
+          }`
+        : '';
+
+    return (
+      <tr
+        className={`transition-colors ${
+          isMatched
+            ? 'bg-[var(--primary-soft)]/25 ring-1 ring-inset ring-[var(--primary-color)]/50 hover:bg-[var(--primary-soft)]/35'
+            : 'bg-slate-500/[0.02] hover:bg-slate-500/[0.06]'
+        }`}
+      >
+        <td className="py-2.5 px-4">
+          <div className="flex items-start gap-2 border-s-2 border-amber-500/45 ms-3 ps-6 min-w-0">
+            <Terminal className="w-4 h-4 text-amber-500 mt-0.5 shrink-0" />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="font-semibold text-[var(--foreground)] truncate max-w-[180px]">
+                  {rt.name}
+                </span>
+                <Badge variant="info" className="text-[10px]">
+                  {t.scopedRuntimeBadge}
+                </Badge>
+                {rt.inherited_from_parent ? (
+                  <Badge variant="success" className="text-[10px]">
+                    {t.inheritedScopedSession}
+                  </Badge>
+                ) : (
+                  <Badge variant={standaloneAllowed ? 'success' : 'danger'} className="text-[10px]">
+                    {standaloneAllowed ? t.effectiveAllow : t.effectiveBlock}
+                  </Badge>
+                )}
+                {rt.pid_conflict_with_blocked_parent && (
+                  <Badge variant="warning" className="text-[10px]">
+                    <AlertTriangle className="w-3 h-3" />
+                    {t.runtimeConflictBadge}
+                  </Badge>
+                )}
+                {pidText && (
+                  <span dir="ltr" className="text-[10px] font-mono text-[var(--muted-text)]">
+                    PID {pidText}
+                  </span>
+                )}
+              </div>
+              <p
+                dir="ltr"
+                title={rt.exe_path}
+                className="text-[11px] text-[var(--muted-text)] font-mono truncate max-w-[270px] mt-0.5 select-text"
+              >
+                {rt.exe_path}
+              </p>
+            </div>
+          </div>
+        </td>
+
+        <td className="py-2.5 px-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <div className="inline-flex items-center rounded-xl border border-[var(--surface-border)] bg-slate-500/5 p-0.5">
+              {(
+                [
+                  ['allow', t.allow, 'bg-emerald-600 text-white'],
+                  ['block', t.block, 'bg-rose-600 text-white'],
+                ] as const
+              ).map(([act, lbl, activeCls]) => (
+                <button
+                  key={act}
+                  type="button"
+                  aria-pressed={rt.standalone_action === act}
+                  disabled={busy}
+                  onClick={() => onSetExecutableRule(rt.runtime_exe_id, act)}
+                  className={`px-2 py-0.5 rounded-lg text-[11px] font-bold transition-all ${
+                    rt.standalone_action === act
+                      ? activeCls
+                      : 'text-[var(--muted-text)] hover:text-[var(--foreground)]'
+                  }`}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
+            {showJump && (
+              <button
+                type="button"
+                onClick={() => onJumpToStandalone(rt.name)}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border border-[var(--surface-border)] text-[10px] font-semibold text-[var(--muted-text)] hover:text-[var(--primary-color)] hover:bg-slate-500/10"
+              >
+                <ExternalLink className="w-3 h-3" />
+                <span>{t.standaloneRuleLabel}</span>
+              </button>
+            )}
+          </div>
+        </td>
+
+        <td className="py-2.5 px-3">
+          <span className="text-[11px] text-[var(--muted-text)]">—</span>
+        </td>
+
+        <td className="py-2.5 px-3">
+          <SingleLiveSpeedCell
+            appId={rt.runtime_exe_id}
+            exePathLower={rtPathLower}
+            fallback={fallback}
+          />
+        </td>
+
+        <td className="py-2.5 px-4">
+          <SingleDataCell
+            appId={rt.runtime_exe_id}
+            exePathLower={rtPathLower}
+            fallback={fallback}
+            periodActive={periodActive}
+            periodUsage={periodUsage}
+          />
+        </td>
+      </tr>
+    );
+  }
+);
+ScopedRuntimeRow.displayName = 'ScopedRuntimeRow';
+
+interface FamilyGroupRowsProps {
+  fam: AppFamily;
+  isExpanded: boolean;
+  normQuery: string;
+  fallback: FallbackStatsIndex;
+  periodUsageByApp?: Map<string, AppPeriodUsage>;
+  periodActive: boolean;
+  busy: boolean;
+  showInspect: boolean;
+  showJump: boolean;
+  onToggleExpand: (familyId: string) => void;
+  onSetFamilyRule: (familyId: string, action: RuleAction) => void;
+  onSetExecutableRule: (exeId: string, action: RuleAction) => void;
+  onEditLimit: (target: SpeedLimitTarget, title: string, limit: SpeedLimitRule) => void;
+  onInspectFamily: (family: AppFamily) => void;
+  onJumpToStandalone: (runtimeName: string) => void;
+}
+
+const FamilyGroupRows: React.FC<FamilyGroupRowsProps> = React.memo(
+  ({
+    fam,
+    isExpanded,
+    normQuery,
+    fallback,
+    periodUsageByApp,
+    periodActive,
+    busy,
+    showInspect,
+    showJump,
+    onToggleExpand,
+    onSetFamilyRule,
+    onSetExecutableRule,
+    onEditLimit,
+    onInspectFamily,
+    onJumpToStandalone,
+  }) => {
+    const { t, isRtl } = useTranslation();
+    const famRunning = useMemo(() => fam.executables.some((e) => e.is_running), [fam.executables]);
+
+    const orderedExes = useMemo(() => {
+      if (!normQuery) return fam.executables;
+      return [...fam.executables].sort((a, b) => {
+        const am = matchesSearchText(normQuery, a.name, a.exe_path, a.publisher) ? 1 : 0;
+        const bm = matchesSearchText(normQuery, b.name, b.exe_path, b.publisher) ? 1 : 0;
+        return bm - am;
+      });
+    }, [fam.executables, normQuery]);
+
+    const orderedRuntimes = useMemo(() => {
+      const rawRuntimes = fam.scoped_runtimes ?? [];
+      if (!normQuery) return rawRuntimes;
+      return [...rawRuntimes].sort((a, b) => {
+        const am = matchesSearchText(normQuery, a.name, a.exe_path) ? 1 : 0;
+        const bm = matchesSearchText(normQuery, b.name, b.exe_path) ? 1 : 0;
+        return bm - am;
+      });
+    }, [fam.scoped_runtimes, normQuery]);
+
+    const CollapseChevron = isExpanded ? ChevronDown : isRtl ? ChevronLeft : ChevronRight;
+    const toggleAriaLabel = `${isExpanded ? t.collapseRowLabel : t.expandRowLabel}: ${fam.name}`;
+
+    return (
+      <>
+        <tr className="hover:bg-slate-500/5 transition-colors">
+          <td className="py-3 px-4">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <button
+                type="button"
+                onClick={() => onToggleExpand(fam.id)}
+                className="p-1 rounded-lg text-[var(--muted-text)] hover:text-[var(--foreground)] hover:bg-slate-500/10 shrink-0"
+                aria-expanded={isExpanded}
+                aria-label={toggleAriaLabel}
+              >
+                <CollapseChevron className="w-4 h-4" />
+              </button>
+
+              <LazyFamilyIcon appId={fam.id} initialIcon={fam.icon_base64} name={fam.name} />
+
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="font-bold text-sm text-[var(--foreground)] truncate max-w-[200px]">
+                    {fam.name}
+                  </span>
+                  {fam.publisher_verified ? (
+                    <span title={t.verifiedPublisher}>
+                      <BadgeCheck className="w-3.5 h-3.5 text-sky-500 shrink-0" />
+                    </span>
+                  ) : null}
+                  {fam.is_system_group && (
+                    <Badge variant="info" className="text-[10px]">
+                      <ShieldCheck className="w-3 h-3" />
+                      {t.systemGroupBadge}
+                    </Badge>
+                  )}
+                  <Badge variant="neutral" className="text-[10px]">
+                    <FolderTree className="w-3 h-3" />
+                    {fam.executables.length} {t.membersCount}
+                  </Badge>
+                  {famRunning && (
+                    <Badge variant="success" className="text-[10px]">
+                      {t.runningPids}
+                    </Badge>
+                  )}
+                </div>
+                <p
+                  dir="ltr"
+                  title={fam.install_root}
+                  className="text-[11px] text-[var(--muted-text)] truncate max-w-[230px] xl:max-w-[300px] font-mono mt-0.5 select-text"
+                >
+                  {fam.publisher ? `${fam.publisher} • ` : ''}
+                  {fam.install_root}
+                </p>
+              </div>
+            </div>
+          </td>
+
+          <td className="py-3 px-3">
+            <div className="inline-flex items-center gap-2.5">
+              <Switch
+                checked={fam.action === 'allow'}
+                disabled={busy}
+                activeColor="#10B981"
+                ariaLabel={`${fam.name} ${fam.action}`}
+                onChange={(allow) => onSetFamilyRule(fam.id, allow ? 'allow' : 'block')}
+              />
+              <Badge variant={fam.action === 'allow' ? 'success' : 'danger'}>
+                {fam.action === 'allow' ? t.allow : t.block}
+              </Badge>
+            </div>
+          </td>
+
+          <td className="py-3 px-3">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() =>
+                  onEditLimit({ scope: 'family', id: fam.id }, fam.name, fam.speed_limit)
+                }
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border text-[11px] font-mono font-semibold transition-colors ${
+                  fam.speed_limit.download_kbps ||
+                  fam.speed_limit.upload_kbps ||
+                  fam.speed_limit.priority !== 'normal'
+                    ? 'border-[var(--primary-color)]/40 bg-[var(--primary-soft)] text-[var(--primary-color)]'
+                    : 'border-[var(--surface-border)] text-[var(--muted-text)] hover:text-[var(--foreground)] hover:bg-slate-500/10'
+                }`}
+              >
+                <Gauge className="w-3.5 h-3.5 shrink-0" />
+                <span>{formatCapBadge(fam.speed_limit, t.unlimited)}</span>
+              </button>
+              <PriorityBadge
+                priority={fam.speed_limit.priority}
+                hasSpeedCap={Boolean(fam.speed_limit.download_kbps || fam.speed_limit.upload_kbps)}
+              />
+              {showInspect && (
+                <button
+                  type="button"
+                  onClick={() => onInspectFamily(fam)}
+                  title={t.inspectAppBtn}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-xl border border-[var(--surface-border)] text-[11px] font-semibold text-[var(--muted-text)] hover:text-[var(--primary-color)] hover:bg-slate-500/10 transition-colors"
+                >
+                  <BarChart2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>{t.inspectAppBtn}</span>
+                </button>
+              )}
+            </div>
+          </td>
+
+          <td className="py-3 px-3">
+            <FamilyLiveSpeedCell executables={fam.executables} fallback={fallback} />
+          </td>
+
+          <td className="py-3 px-4">
+            <FamilyDataCell
+              executables={fam.executables}
+              fallback={fallback}
+              periodActive={periodActive}
+              periodUsageByApp={periodUsageByApp}
+            />
+          </td>
+        </tr>
+
+        {isExpanded &&
+          orderedExes.map((exe) => {
+            const isMatchedExe = matchesSearchText(
+              normQuery,
+              exe.name,
+              exe.exe_path,
+              exe.publisher
+            );
+            const hasParentInFamily = Boolean(
+              exe.parent_exe_id && fam.executables.some((item) => item.id === exe.parent_exe_id)
+            );
+            return (
+              <ExecutableRow
+                key={exe.id}
+                fam={fam}
+                exe={exe}
+                isMatched={isMatchedExe}
+                hasParentInFamily={hasParentInFamily}
+                fallback={fallback}
+                periodActive={periodActive}
+                periodUsage={periodUsageByApp?.get(exe.id)}
+                busy={busy}
+                onSetExecutableRule={onSetExecutableRule}
+                onEditLimit={onEditLimit}
+              />
+            );
+          })}
+
+        {isExpanded &&
+          orderedRuntimes.map((rt) => (
+            <ScopedRuntimeRow
+              key={`rt-${fam.id}-${rt.runtime_exe_id}`}
+              rt={rt}
+              isMatched={matchesSearchText(normQuery, rt.name, rt.exe_path)}
+              fallback={fallback}
+              periodActive={periodActive}
+              periodUsage={periodUsageByApp?.get(rt.runtime_exe_id)}
+              busy={busy}
+              showJump={showJump}
+              onSetExecutableRule={onSetExecutableRule}
+              onJumpToStandalone={onJumpToStandalone}
+            />
+          ))}
+      </>
+    );
+  }
+);
+FamilyGroupRows.displayName = 'FamilyGroupRows';
 
 export const AppTreeTable: React.FC<AppTreeTableProps> = ({
   families,
@@ -77,102 +978,92 @@ export const AppTreeTable: React.FC<AppTreeTableProps> = ({
   onJumpToStandalone,
   busy = false,
 }) => {
-  const { t, isRtl } = useTranslation();
+  const { t } = useTranslation();
   const [limitEdit, setLimitEdit] = useState<LimitEditState | null>(null);
-  const telemetryApps = useTelemetryStore((s) => s.apps);
-  const effectiveStats = telemetryApps.length > 0 ? telemetryApps : (trafficStats ?? []);
+  const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_FAMILIES);
+  const sentinelRef = useRef<HTMLTableRowElement | null>(null);
   const normQuery = searchQuery.trim().toLowerCase();
 
-  const { statsByAppId, statsByPath } = useMemo(() => {
+  // Keep latest callbacks in refs so memoized row components never churn on inline parent lambdas.
+  const callbacksRef = useRef({
+    onToggleExpand,
+    onSetFamilyRule,
+    onSetExecutableRule,
+    onSetSpeedLimit,
+    onInspectFamily,
+    onJumpToStandalone,
+  });
+  callbacksRef.current = {
+    onToggleExpand,
+    onSetFamilyRule,
+    onSetExecutableRule,
+    onSetSpeedLimit,
+    onInspectFamily,
+    onJumpToStandalone,
+  };
+
+  const handleToggleExpand = useCallback((familyId: string) => {
+    callbacksRef.current.onToggleExpand(familyId);
+  }, []);
+  const handleSetFamilyRule = useCallback((familyId: string, action: RuleAction) => {
+    callbacksRef.current.onSetFamilyRule(familyId, action);
+  }, []);
+  const handleSetExecutableRule = useCallback((exeId: string, action: RuleAction) => {
+    callbacksRef.current.onSetExecutableRule(exeId, action);
+  }, []);
+  const handleEditLimit = useCallback(
+    (target: SpeedLimitTarget, title: string, limit: SpeedLimitRule) => {
+      setLimitEdit({ target, title, limit });
+    },
+    []
+  );
+  const handleInspectFamily = useCallback((family: AppFamily) => {
+    callbacksRef.current.onInspectFamily?.(family);
+  }, []);
+  const handleJumpToStandalone = useCallback((runtimeName: string) => {
+    callbacksRef.current.onJumpToStandalone?.(runtimeName);
+  }, []);
+
+  // Reset visible window when search query changes so new searches render fast from the top.
+  useEffect(() => {
+    setVisibleCount(INITIAL_VISIBLE_FAMILIES);
+  }, [normQuery]);
+
+  const fallback = useMemo<FallbackStatsIndex>(() => {
     const byId = new Map<string, AppTrafficStats>();
     const byPath = new Map<string, AppTrafficStats>();
-    const mergeInto = (map: Map<string, AppTrafficStats>, key: string, s: AppTrafficStats) => {
-      const prev = map.get(key);
-      if (!prev) {
-        map.set(key, { ...s });
-      } else {
-        prev.upload_bps += s.upload_bps;
-        prev.download_bps += s.download_bps;
-        prev.upload_bytes_active_network += s.upload_bytes_active_network;
-        prev.download_bytes_active_network += s.download_bytes_active_network;
-        prev.upload_bytes_total += s.upload_bytes_total;
-        prev.download_bytes_total += s.download_bytes_total;
-        prev.active_connections += s.active_connections;
-      }
-    };
-    for (const s of effectiveStats) {
-      mergeInto(byId, s.app_id, s);
+    for (const s of trafficStats ?? []) {
+      mergeIntoFallbackMap(byId, s.app_id, s);
       if (s.exe_path) {
-        mergeInto(byPath, s.exe_path.trim().toLowerCase(), s);
+        mergeIntoFallbackMap(byPath, s.exe_path.trim().toLowerCase(), s);
       }
     }
-    return { statsByAppId: byId, statsByPath: byPath };
-  }, [effectiveStats]);
+    return { byId, byPath };
+  }, [trafficStats]);
 
-  const reasonLabel = (reason: AppGroupingReason): string => {
-    switch (reason.kind) {
-      case 'child_process':
-        return `${t.reasonChildProcess} (${reason.parent_pid}→${reason.child_pid})`;
-      case 'same_install_folder':
-        return t.reasonSameFolder;
-      case 'same_publisher':
-        return t.reasonSamePublisher;
-      case 'same_folder_and_publisher':
-        return t.reasonSameFolderPub;
-      default:
-        return t.reasonRoot;
-    }
-  };
+  const effectiveVisibleCount = Math.min(visibleCount, families.length);
+  const hasMore = effectiveVisibleCount < families.length;
+  const visibleFamilies = useMemo(
+    () => families.slice(0, effectiveVisibleCount),
+    [families, effectiveVisibleCount]
+  );
 
-  const renderIcon = (iconB64: string | null, name: string) => {
-    const src = formatIconSrc(iconB64);
-    if (src) {
-      return (
-        <img
-          src={src}
-          alt={name}
-          className="w-8 h-8 rounded-lg object-contain bg-slate-500/10 p-0.5 shrink-0"
-        />
-      );
-    }
-    return (
-      <div className="w-8 h-8 rounded-lg bg-[var(--primary-soft)] text-[var(--primary-color)] flex items-center justify-center text-xs font-black shrink-0">
-        {name.trim().charAt(0).toUpperCase() || 'A'}
-      </div>
+  // Auto-load next batch when sentinel row approaches the scroll viewport.
+  useEffect(() => {
+    if (!hasMore || typeof IntersectionObserver === 'undefined') return;
+    const node = sentinelRef.current;
+    if (!node) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setVisibleCount((prev) => Math.min(families.length, prev + VISIBLE_BATCH_SIZE));
+        }
+      },
+      { rootMargin: '280px 0px' }
     );
-  };
-
-  const formatCapBadge = (rule: SpeedLimitRule): string => {
-    const dl = rule.download_kbps ? `↓${rule.download_kbps}` : '';
-    const ul = rule.upload_kbps ? `↑${rule.upload_kbps}` : '';
-    if (!dl && !ul) return t.unlimited;
-    return `${[dl, ul].filter(Boolean).join(' ')} KB/s`;
-  };
-
-  const renderPriorityBadge = (priority: TrafficPriority, hasSpeedCap: boolean) => {
-    if (priority === 'high') {
-      return (
-        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-amber-500/40 bg-amber-500/15 text-amber-500 text-[10px] font-bold">
-          <ArrowUp className="w-2.5 h-2.5 shrink-0" />
-          <span>{t.priorityHighLabel}</span>
-        </span>
-      );
-    }
-    if (priority === 'low') {
-      return (
-        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-slate-500/35 bg-slate-500/10 text-[var(--muted-text)] text-[10px] font-bold">
-          <ArrowDown className="w-2.5 h-2.5 shrink-0" />
-          <span>{t.priorityLowLabel}</span>
-        </span>
-      );
-    }
-    if (!hasSpeedCap) return null;
-    return (
-      <span className="inline-flex items-center px-2 py-0.5 rounded-full border border-[var(--surface-border)] text-[var(--muted-text)] text-[10px] font-semibold">
-        {t.priorityNormalLabel}
-      </span>
-    );
-  };
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [hasMore, families.length, effectiveVisibleCount]);
 
   if (families.length === 0) {
     return (
@@ -181,6 +1072,9 @@ export const AppTreeTable: React.FC<AppTreeTableProps> = ({
       </div>
     );
   }
+
+  const remaining = families.length - effectiveVisibleCount;
+  const nextBatch = Math.min(VISIBLE_BATCH_SIZE, remaining);
 
   return (
     <>
@@ -197,564 +1091,55 @@ export const AppTreeTable: React.FC<AppTreeTableProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--surface-border)] text-xs">
-              {families.map((fam) => {
-                const isExpanded = Boolean(expandedFamilies[fam.id]);
-                const famRunning = fam.executables.some((e) => e.is_running);
-
-                let famUpBps = 0;
-                let famDownBps = 0;
-                let famNetBytes = 0;
-                let famTotalBytes = 0;
-                let famBlockedAttemptBytes = 0;
-                let famPeriodDl = 0;
-                let famPeriodUl = 0;
-                for (const exe of fam.executables) {
-                  const st =
-                    statsByAppId.get(exe.id) ??
-                    statsByPath.get(exe.exe_path.trim().toLowerCase());
-                  if (st) {
-                    famUpBps += st.upload_bps;
-                    famDownBps += st.download_bps;
-                    famNetBytes += st.upload_bytes_active_network + st.download_bytes_active_network;
-                    famTotalBytes += st.upload_bytes_total + st.download_bytes_total;
-                    famBlockedAttemptBytes += st.blocked_attempt_bytes ?? 0;
-                  }
-                  if (periodActive && periodUsageByApp) {
-                    const p = periodUsageByApp.get(exe.id);
-                    if (p) {
-                      famPeriodDl += p.download_bytes;
-                      famPeriodUl += p.upload_bytes;
-                    }
-                  }
-                }
-
-                const orderedExes = normQuery
-                  ? [...fam.executables].sort((a, b) => {
-                      const am = matchesSearchText(normQuery, a.name, a.exe_path, a.publisher) ? 1 : 0;
-                      const bm = matchesSearchText(normQuery, b.name, b.exe_path, b.publisher) ? 1 : 0;
-                      return bm - am;
-                    })
-                  : fam.executables;
-
-                const rawRuntimes = fam.scoped_runtimes ?? [];
-                const orderedRuntimes = normQuery
-                  ? [...rawRuntimes].sort((a, b) => {
-                      const am = matchesSearchText(normQuery, a.name, a.exe_path) ? 1 : 0;
-                      const bm = matchesSearchText(normQuery, b.name, b.exe_path) ? 1 : 0;
-                      return bm - am;
-                    })
-                  : rawRuntimes;
-
-                const CollapseChevron = isExpanded
-                  ? ChevronDown
-                  : isRtl
-                    ? ChevronLeft
-                    : ChevronRight;
-
-                return (
-                  <React.Fragment key={fam.id}>
-                    <tr className="hover:bg-slate-500/5 transition-colors">
-                      {/* Application Family Name + Publisher + Path */}
-                      <td className="py-3 px-4">
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <button
-                            type="button"
-                            onClick={() => onToggleExpand(fam.id)}
-                            className="p-1 rounded-lg text-[var(--muted-text)] hover:text-[var(--foreground)] hover:bg-slate-500/10 shrink-0"
-                            aria-label="Toggle family"
-                          >
-                            <CollapseChevron className="w-4 h-4" />
-                          </button>
-
-                          {renderIcon(fam.icon_base64, fam.name)}
-
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="font-bold text-sm text-[var(--foreground)] truncate max-w-[200px]">
-                                {fam.name}
-                              </span>
-                              {fam.publisher_verified ? (
-                                <span title={t.verifiedPublisher}>
-                                  <BadgeCheck className="w-3.5 h-3.5 text-sky-500 shrink-0" />
-                                </span>
-                              ) : null}
-                              {fam.is_system_group && (
-                                <Badge variant="info" className="text-[10px]">
-                                  <ShieldCheck className="w-3 h-3" />
-                                  {t.systemGroupBadge}
-                                </Badge>
-                              )}
-                              <Badge variant="neutral" className="text-[10px]">
-                                <FolderTree className="w-3 h-3" />
-                                {fam.executables.length} {t.membersCount}
-                              </Badge>
-                              {famRunning && (
-                                <Badge variant="success" className="text-[10px]">
-                                  {t.runningPids}
-                                </Badge>
-                              )}
-                            </div>
-                            <p
-                              dir="ltr"
-                              title={fam.install_root}
-                              className="text-[11px] text-[var(--muted-text)] truncate max-w-[230px] xl:max-w-[300px] font-mono mt-0.5"
-                            >
-                              {fam.publisher ? `${fam.publisher} • ` : ''}
-                              {fam.install_root}
-                            </p>
-                          </div>
-                        </div>
-                      </td>
-
-                      {/* Modern Pill Allow / Block Switch */}
-                      <td className="py-3 px-3">
-                        <div className="inline-flex items-center gap-2.5">
-                          <Switch
-                            checked={fam.action === 'allow'}
-                            disabled={busy}
-                            activeColor="#10B981"
-                            ariaLabel={`${fam.name} ${fam.action}`}
-                            onChange={(allow) =>
-                              onSetFamilyRule(fam.id, allow ? 'allow' : 'block')
-                            }
-                          />
-                          <Badge variant={fam.action === 'allow' ? 'success' : 'danger'}>
-                            {fam.action === 'allow' ? t.allow : t.block}
-                          </Badge>
-                        </div>
-                      </td>
-
-                      {/* Family Speed Limiter + Priority + Inspect */}
-                      <td className="py-3 px-3">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setLimitEdit({
-                                target: { scope: 'family', id: fam.id },
-                                title: fam.name,
-                                limit: fam.speed_limit,
-                              })
-                            }
-                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border text-[11px] font-mono font-semibold transition-colors ${
-                              fam.speed_limit.download_kbps ||
-                              fam.speed_limit.upload_kbps ||
-                              fam.speed_limit.priority !== 'normal'
-                                ? 'border-[var(--primary-color)]/40 bg-[var(--primary-soft)] text-[var(--primary-color)]'
-                                : 'border-[var(--surface-border)] text-[var(--muted-text)] hover:text-[var(--foreground)] hover:bg-slate-500/10'
-                            }`}
-                          >
-                            <Gauge className="w-3.5 h-3.5 shrink-0" />
-                            <span>{formatCapBadge(fam.speed_limit)}</span>
-                          </button>
-                          {renderPriorityBadge(
-                            fam.speed_limit.priority,
-                            Boolean(fam.speed_limit.download_kbps || fam.speed_limit.upload_kbps)
-                          )}
-                          {onInspectFamily && (
-                            <button
-                              type="button"
-                              onClick={() => onInspectFamily(fam)}
-                              title={t.inspectAppBtn}
-                              className="inline-flex items-center gap-1 px-2 py-1 rounded-xl border border-[var(--surface-border)] text-[11px] font-semibold text-[var(--muted-text)] hover:text-[var(--primary-color)] hover:bg-slate-500/10 transition-colors"
-                            >
-                              <BarChart2 className="w-3.5 h-3.5 shrink-0" />
-                              <span>{t.inspectAppBtn}</span>
-                            </button>
-                          )}
-                        </div>
-                      </td>
-
-                      {/* Live UL / DL */}
-                      <td className="py-3 px-3">
-                        <div dir="ltr" className="flex flex-col gap-0.5 font-mono text-[11px]">
-                          <span className="inline-flex items-center gap-1 text-emerald-500 font-semibold">
-                            <ArrowDown className="w-3 h-3" />
-                            {formatSpeedBps(famDownBps)}
-                          </span>
-                          <span className="inline-flex items-center gap-1 text-orange-500 font-semibold">
-                            <ArrowUp className="w-3 h-3" />
-                            {formatSpeedBps(famUpBps)}
-                          </span>
-                        </div>
-                      </td>
-
-                      {/* Active Network & Period / Overall Consumed Data */}
-                      <td className="py-3 px-4">
-                        {periodActive ? (
-                          <div dir="ltr" className="flex flex-col gap-0.5 font-mono text-[11px]">
-                            <span className="text-emerald-500 font-bold">
-                              ↓ {formatBytes(famPeriodDl)}
-                            </span>
-                            <span className="text-orange-500 font-bold">
-                              ↑ {formatBytes(famPeriodUl)}
-                            </span>
-                            <span className="text-[10px] text-[var(--muted-text)]">
-                              Σ {formatBytes(famPeriodDl + famPeriodUl)}
-                            </span>
-                          </div>
-                        ) : (
-                          <div dir="ltr" className="flex flex-col gap-0.5 font-mono text-[11px]">
-                            <span className="font-bold text-[var(--foreground)]">
-                              {formatBytes(famNetBytes)}
-                            </span>
-                            <span className="text-[var(--muted-text)]">
-                              Σ {formatBytes(famTotalBytes)}
-                            </span>
-                            {famBlockedAttemptBytes > 0 && (
-                              <span className="text-[10px] text-rose-500/80">
-                                {t.blockedAttemptsLabel}: {formatBytes(famBlockedAttemptBytes)}
-                              </span>
-                            )}
-                          </div>
-                        )}
-                      </td>
-                    </tr>
-
-                    {/* Expanded Executables Tree Rows */}
-                    {isExpanded &&
-                      orderedExes.map((exe: AppExecutable) => {
-                        const st =
-                          statsByAppId.get(exe.id) ??
-                          statsByPath.get(exe.exe_path.trim().toLowerCase());
-                        const isMatchedExe = matchesSearchText(
-                          normQuery,
-                          exe.name,
-                          exe.exe_path,
-                          exe.publisher
-                        );
-                        const effective = resolveEffectiveAction(fam, exe);
-                        const hasParentInFamily = Boolean(
-                          exe.parent_exe_id &&
-                            fam.executables.some((item) => item.id === exe.parent_exe_id)
-                        );
-                        const activeLimit =
-                          exe.speed_limit.download_kbps ||
-                          exe.speed_limit.upload_kbps ||
-                          exe.speed_limit.priority !== 'normal'
-                            ? exe.speed_limit
-                            : fam.speed_limit;
-
-                        return (
-                          <tr
-                            key={exe.id}
-                            className={`transition-colors ${
-                              isMatchedExe
-                                ? 'bg-[var(--primary-soft)]/25 ring-1 ring-inset ring-[var(--primary-color)]/50 hover:bg-[var(--primary-soft)]/35'
-                                : 'bg-slate-500/[0.03] hover:bg-slate-500/[0.07]'
-                            }`}
-                          >
-                            <td className="py-2.5 px-4">
-                              <div
-                                className={`flex items-start gap-2 border-s-2 border-[var(--primary-color)]/35 ms-3 min-w-0 ${
-                                  hasParentInFamily ? 'ps-10' : 'ps-6'
-                                }`}
-                              >
-                                <Cpu className="w-4 h-4 text-[var(--muted-text)] mt-0.5 shrink-0" />
-                                <div className="min-w-0 flex-1">
-                                  <div className="flex items-center gap-1.5 flex-wrap">
-                                    <span className="font-semibold text-[var(--foreground)] truncate max-w-[190px]">
-                                      {exe.name}
-                                    </span>
-                                    <Badge variant="neutral" className="text-[10px]">
-                                      {reasonLabel(exe.grouping_reason)}
-                                    </Badge>
-                                    {exe.is_system_critical && (
-                                      <Badge variant="info" className="text-[10px]">
-                                        <ShieldCheck className="w-3 h-3" />
-                                        {t.systemCritical}
-                                      </Badge>
-                                    )}
-                                    {exe.partial_guardrail_note && (
-                                      <Badge
-                                        variant="info"
-                                        className="text-[10px]"
-                                        title={exe.partial_guardrail_note}
-                                      >
-                                        <ShieldCheck className="w-3 h-3" />
-                                        {t.partialGuardrailBadge}
-                                      </Badge>
-                                    )}
-                                    {exe.is_windows_update_component && (
-                                      <Badge variant="warning" className="text-[10px]">
-                                        <ShieldAlert className="w-3 h-3" />
-                                        {t.wuComponent}
-                                      </Badge>
-                                    )}
-                                  </div>
-                                  <p
-                                    dir="ltr"
-                                    title={exe.exe_path}
-                                    className="text-[11px] text-[var(--muted-text)] font-mono truncate max-w-[270px] mt-0.5"
-                                  >
-                                    {exe.exe_path}
-                                  </p>
-                                </div>
-                              </div>
-                            </td>
-
-                            {/* 3-State Segmented Rule: Inherit / Allow / Block */}
-                            <td className="py-2.5 px-3">
-                              <div className="flex flex-col gap-1 items-start">
-                                <div className="inline-flex items-center rounded-xl border border-[var(--surface-border)] bg-slate-500/5 p-0.5">
-                                  {(
-                                    [
-                                      ['inherit', t.inherit, 'bg-[var(--primary-color)] text-white'],
-                                      ['allow', t.allow, 'bg-emerald-600 text-white'],
-                                      ['block', t.block, 'bg-rose-600 text-white'],
-                                    ] as const
-                                  ).map(([act, lbl, activeCls]) => (
-                                    <button
-                                      key={act}
-                                      type="button"
-                                      disabled={busy}
-                                      onClick={() => onSetExecutableRule(exe.id, act)}
-                                      className={`px-2 py-0.5 rounded-lg text-[11px] font-bold transition-all ${
-                                        exe.action === act
-                                          ? activeCls
-                                          : 'text-[var(--muted-text)] hover:text-[var(--foreground)]'
-                                      }`}
-                                    >
-                                      {lbl}
-                                    </button>
-                                  ))}
-                                </div>
-                                {exe.action === 'inherit' && (
-                                  <span
-                                    className={`text-[10px] font-semibold ${
-                                      effective === 'allow' ? 'text-emerald-500' : 'text-rose-500'
-                                    }`}
-                                  >
-                                    {effective === 'allow' ? t.effectiveAllow : t.effectiveBlock}
-                                  </span>
-                                )}
-                              </div>
-                            </td>
-
-                            <td className="py-2.5 px-3">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setLimitEdit({
-                                      target: { scope: 'executable', id: exe.id },
-                                      title: exe.name,
-                                      limit: exe.speed_limit,
-                                    })
-                                  }
-                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[var(--surface-border)] text-[11px] font-mono text-[var(--muted-text)] hover:text-[var(--foreground)] hover:bg-slate-500/10"
-                                >
-                                  <Gauge className="w-3 h-3" />
-                                  <span>{formatCapBadge(activeLimit)}</span>
-                                </button>
-                                {renderPriorityBadge(
-                                  activeLimit.priority,
-                                  Boolean(activeLimit.download_kbps || activeLimit.upload_kbps)
-                                )}
-                              </div>
-                            </td>
-
-                            <td className="py-2.5 px-3">
-                              <div dir="ltr" className="flex flex-col gap-0.5 font-mono text-[11px]">
-                                <span className="text-emerald-500 font-semibold">
-                                  ↓ {formatSpeedBps(st?.download_bps ?? 0)}
-                                </span>
-                                <span className="text-orange-500 font-semibold">
-                                  ↑ {formatSpeedBps(st?.upload_bps ?? 0)}
-                                </span>
-                              </div>
-                            </td>
-
-                            <td className="py-2.5 px-4">
-                              {periodActive ? (
-                                <div dir="ltr" className="flex flex-col gap-0.5 font-mono text-[11px]">
-                                  <span className="text-emerald-500 font-semibold">
-                                    ↓ {formatBytes(periodUsageByApp?.get(exe.id)?.download_bytes ?? 0)}
-                                  </span>
-                                  <span className="text-orange-500 font-semibold">
-                                    ↑ {formatBytes(periodUsageByApp?.get(exe.id)?.upload_bytes ?? 0)}
-                                  </span>
-                                </div>
-                              ) : (
-                                <div dir="ltr" className="flex flex-col gap-0.5 font-mono text-[11px]">
-                                  <span>
-                                    {formatBytes(
-                                      (st?.upload_bytes_active_network ?? 0) +
-                                        (st?.download_bytes_active_network ?? 0)
-                                    )}
-                                  </span>
-                                  <span className="text-[var(--muted-text)]">
-                                    Σ{' '}
-                                    {formatBytes(
-                                      (st?.upload_bytes_total ?? 0) +
-                                        (st?.download_bytes_total ?? 0)
-                                    )}
-                                  </span>
-                                  {(st?.blocked_attempt_bytes ?? 0) > 0 && (
-                                    <span className="text-[10px] text-rose-500/80">
-                                      {t.blockedAttemptsLabel}:{' '}
-                                      {formatBytes(st?.blocked_attempt_bytes ?? 0)}
-                                    </span>
-                                  )}
-                                </div>
-                              )}
-                            </td>
-                          </tr>
-                        );
-                      })}
-
-                    {/* Scoped Shared Runtime Rows under Parent Family */}
-                    {isExpanded &&
-                      orderedRuntimes.map((rt) => {
-                        const rtStats =
-                          statsByAppId.get(rt.runtime_exe_id) ??
-                          statsByPath.get(rt.exe_path.trim().toLowerCase());
-                        const isMatchedRt = matchesSearchText(normQuery, rt.name, rt.exe_path);
-                        const standaloneAllowed = rt.standalone_action === 'allow';
-                        const pidText =
-                          rt.active_pids.length > 0
-                            ? `${rt.active_pids.slice(0, 3).join(', ')}${
-                                rt.parent_pids.length > 0 ? ` ← ${rt.parent_pids[0]}` : ''
-                              }`
-                            : '';
-
-                        return (
-                          <tr
-                            key={`rt-${fam.id}-${rt.runtime_exe_id}`}
-                            className={`transition-colors ${
-                              isMatchedRt
-                                ? 'bg-[var(--primary-soft)]/25 ring-1 ring-inset ring-[var(--primary-color)]/50 hover:bg-[var(--primary-soft)]/35'
-                                : 'bg-slate-500/[0.02] hover:bg-slate-500/[0.06]'
-                            }`}
-                          >
-                            <td className="py-2.5 px-4">
-                              <div className="flex items-start gap-2 border-s-2 border-amber-500/45 ms-3 ps-6 min-w-0">
-                                <Terminal className="w-4 h-4 text-amber-500 mt-0.5 shrink-0" />
-                                <div className="min-w-0 flex-1">
-                                  <div className="flex items-center gap-1.5 flex-wrap">
-                                    <span className="font-semibold text-[var(--foreground)] truncate max-w-[180px]">
-                                      {rt.name}
-                                    </span>
-                                    <Badge variant="info" className="text-[10px]">
-                                      {t.scopedRuntimeBadge}
-                                    </Badge>
-                                    {rt.inherited_from_parent ? (
-                                      <Badge variant="success" className="text-[10px]">
-                                        {t.inheritedScopedSession}
-                                      </Badge>
-                                    ) : (
-                                      <Badge
-                                        variant={standaloneAllowed ? 'success' : 'danger'}
-                                        className="text-[10px]"
-                                      >
-                                        {standaloneAllowed ? t.effectiveAllow : t.effectiveBlock}
-                                      </Badge>
-                                    )}
-                                    {rt.pid_conflict_with_blocked_parent && (
-                                      <Badge variant="warning" className="text-[10px]">
-                                        <AlertTriangle className="w-3 h-3" />
-                                        {t.runtimeConflictBadge}
-                                      </Badge>
-                                    )}
-                                    {pidText && (
-                                      <span
-                                        dir="ltr"
-                                        className="text-[10px] font-mono text-[var(--muted-text)]"
-                                      >
-                                        PID {pidText}
-                                      </span>
-                                    )}
-                                  </div>
-                                  <p
-                                    dir="ltr"
-                                    title={rt.exe_path}
-                                    className="text-[11px] text-[var(--muted-text)] font-mono truncate max-w-[270px] mt-0.5"
-                                  >
-                                    {rt.exe_path}
-                                  </p>
-                                </div>
-                              </div>
-                            </td>
-
-                            {/* Quick Standalone Rule Toggle + Jump Shortcut */}
-                            <td className="py-2.5 px-3">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <div className="inline-flex items-center rounded-xl border border-[var(--surface-border)] bg-slate-500/5 p-0.5">
-                                  {(
-                                    [
-                                      ['allow', t.allow, 'bg-emerald-600 text-white'],
-                                      ['block', t.block, 'bg-rose-600 text-white'],
-                                    ] as const
-                                  ).map(([act, lbl, activeCls]) => (
-                                    <button
-                                      key={act}
-                                      type="button"
-                                      disabled={busy}
-                                      onClick={() => onSetExecutableRule(rt.runtime_exe_id, act)}
-                                      className={`px-2 py-0.5 rounded-lg text-[11px] font-bold transition-all ${
-                                        rt.standalone_action === act
-                                          ? activeCls
-                                          : 'text-[var(--muted-text)] hover:text-[var(--foreground)]'
-                                      }`}
-                                    >
-                                      {lbl}
-                                    </button>
-                                  ))}
-                                </div>
-                                {onJumpToStandalone && (
-                                  <button
-                                    type="button"
-                                    onClick={() => onJumpToStandalone(rt.name)}
-                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border border-[var(--surface-border)] text-[10px] font-semibold text-[var(--muted-text)] hover:text-[var(--primary-color)] hover:bg-slate-500/10"
-                                  >
-                                    <ExternalLink className="w-3 h-3" />
-                                    <span>{t.standaloneRuleLabel}</span>
-                                  </button>
-                                )}
-                              </div>
-                            </td>
-
-                            <td className="py-2.5 px-3">
-                              <span className="text-[11px] text-[var(--muted-text)]">—</span>
-                            </td>
-
-                            <td className="py-2.5 px-3">
-                              <div dir="ltr" className="flex flex-col gap-0.5 font-mono text-[11px]">
-                                <span className="text-emerald-500 font-semibold">
-                                  ↓ {formatSpeedBps(rtStats?.download_bps ?? 0)}
-                                </span>
-                                <span className="text-orange-500 font-semibold">
-                                  ↑ {formatSpeedBps(rtStats?.upload_bps ?? 0)}
-                                </span>
-                              </div>
-                            </td>
-
-                            <td className="py-2.5 px-4">
-                              <div dir="ltr" className="flex flex-col gap-0.5 font-mono text-[11px]">
-                                <span>
-                                  {formatBytes(
-                                    (rtStats?.upload_bytes_active_network ?? 0) +
-                                      (rtStats?.download_bytes_active_network ?? 0)
-                                  )}
-                                </span>
-                                <span className="text-[var(--muted-text)]">
-                                  Σ{' '}
-                                  {formatBytes(
-                                    (rtStats?.upload_bytes_total ?? 0) +
-                                      (rtStats?.download_bytes_total ?? 0)
-                                  )}
-                                </span>
-                              </div>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                  </React.Fragment>
-                );
-              })}
+              {visibleFamilies.map((fam) => (
+                <FamilyGroupRows
+                  key={fam.id}
+                  fam={fam}
+                  isExpanded={Boolean(expandedFamilies[fam.id])}
+                  normQuery={normQuery}
+                  fallback={fallback}
+                  periodUsageByApp={periodUsageByApp}
+                  periodActive={periodActive}
+                  busy={busy}
+                  showInspect={Boolean(onInspectFamily)}
+                  showJump={Boolean(onJumpToStandalone)}
+                  onToggleExpand={handleToggleExpand}
+                  onSetFamilyRule={handleSetFamilyRule}
+                  onSetExecutableRule={handleSetExecutableRule}
+                  onEditLimit={handleEditLimit}
+                  onInspectFamily={handleInspectFamily}
+                  onJumpToStandalone={handleJumpToStandalone}
+                />
+              ))}
+              {hasMore && (
+                <tr ref={sentinelRef} aria-hidden="true">
+                  <td colSpan={5} className="h-1 p-0 border-0" />
+                </tr>
+              )}
             </tbody>
           </table>
         </div>
+
+        {(hasMore || families.length > INITIAL_VISIBLE_FAMILIES) && (
+          <div className="border-t border-[var(--surface-border)] bg-slate-500/[0.03] px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="text-[var(--muted-text)] font-medium">
+              {t.showingCountOfTotal
+                .replace('{shown}', String(effectiveVisibleCount))
+                .replace('{total}', String(families.length))}
+            </span>
+            {hasMore && (
+              <button
+                type="button"
+                onClick={() =>
+                  setVisibleCount((prev) => Math.min(families.length, prev + VISIBLE_BATCH_SIZE))
+                }
+                className="px-3 py-1 rounded-xl border border-[var(--surface-border)] bg-[var(--surface-card)] font-bold text-[var(--primary-color)] hover:bg-[var(--primary-soft)] transition-colors"
+              >
+                {`${t.loadMoreBtn} (+${nextBatch})`}
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {limitEdit && (
@@ -765,7 +1150,7 @@ export const AppTreeTable: React.FC<AppTreeTableProps> = ({
           busy={busy}
           onClose={() => setLimitEdit(null)}
           onSave={(rule) => {
-            onSetSpeedLimit(limitEdit.target, rule);
+            callbacksRef.current.onSetSpeedLimit(limitEdit.target, rule);
             setLimitEdit(null);
           }}
         />

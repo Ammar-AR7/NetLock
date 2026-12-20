@@ -5,6 +5,7 @@ mod ipc_client;
 mod service_manager;
 mod shortcuts;
 mod single_instance;
+mod taskbar_widget;
 mod tray;
 mod updater;
 
@@ -20,6 +21,7 @@ use alerts::{PendingAlertsSnapshot, PendingAlertsState};
 use ipc_client::{ConnectionSnapshot, PipeConnectionState};
 use service_manager::{HostServiceDiagnostics, ServiceAction};
 use shortcuts::{GlobalShortcutsConfig, GlobalShortcutsStatus};
+use taskbar_widget::TaskbarWidgetConfig;
 use tray::{TrayRuntimeState, IS_QUITTING};
 use updater::UpdateCheckResult;
 
@@ -53,9 +55,11 @@ async fn ipc_request(
             match &resp {
                 IpcResponse::Snapshot(snap) => {
                     tray_state.update_from_settings(&app, &snap.settings);
+                    taskbar_widget::update_from_settings(&snap.settings);
                 }
                 IpcResponse::Settings(settings) => {
                     tray_state.update_from_settings(&app, settings);
+                    taskbar_widget::update_from_settings(settings);
                 }
                 IpcResponse::FirewallState(fw) => {
                     tray_state.update_mode(&app, fw.firewall_mode);
@@ -80,7 +84,18 @@ async fn ipc_request(
                 ipc_client::PipeError::AccessDenied(msg) => {
                     conn_state.set_status(&app, false, "access_denied", Some(msg.clone()));
                 }
-                _ => {}
+                ipc_client::PipeError::Timeout(_) => {
+                    conn_state.set_status(&app, false, "timeout", Some(err.to_string()));
+                }
+                ipc_client::PipeError::Codec(_) | ipc_client::PipeError::UnexpectedResponse => {
+                    conn_state.set_status(&app, false, "protocol_error", Some(err.to_string()));
+                }
+                ipc_client::PipeError::Io(_) => {
+                    conn_state.set_status(&app, false, "disconnected", Some(err.to_string()));
+                }
+                ipc_client::PipeError::Remote { .. } => {
+                    conn_state.set_status(&app, true, "connected", Some(err.to_string()));
+                }
             }
             Err(err.to_string())
         }
@@ -121,6 +136,8 @@ fn trigger_service_action(app: AppHandle, action: ServiceAction) -> Result<Strin
     let result = service_manager::execute_service_action(action, res_dir.as_deref())?;
     if is_full_uninstall && result.contains("uninstall.exe") {
         IS_QUITTING.store(true, Ordering::SeqCst);
+        taskbar_widget::shutdown();
+        shortcuts::shutdown();
         let app_quit = app.clone();
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(Duration::from_millis(350)).await;
@@ -190,7 +207,7 @@ async fn resolve_ask_to_connect(
         .map_err(|e| e.to_string())?;
     }
     let snap = alerts_state.remove_ask(&prompt_id);
-    alerts::sync_alert_popup_window(&app, &snap, false)
+    alerts::sync_alert_popup_window(&app, &alerts_state, &snap, false)
 }
 
 #[tauri::command]
@@ -214,7 +231,7 @@ async fn resolve_quota_alert(
         .map_err(|e| e.to_string())?;
     }
     let snap = alerts_state.remove_quota(&alert_id);
-    alerts::sync_alert_popup_window(&app, &snap, false)
+    alerts::sync_alert_popup_window(&app, &alerts_state, &snap, false)
 }
 
 #[tauri::command]
@@ -222,8 +239,26 @@ async fn dismiss_alert_popup(
     app: AppHandle,
     alerts_state: State<'_, PendingAlertsState>,
 ) -> Result<(), String> {
+    let existing = alerts_state.snapshot();
+    let prompt_ids: Vec<String> = existing
+        .ask_prompts
+        .into_iter()
+        .map(|p| p.prompt_id)
+        .filter(|id| !id.starts_with("preview-"))
+        .collect();
+    if !prompt_ids.is_empty() {
+        tauri::async_runtime::spawn(async move {
+            for prompt_id in prompt_ids {
+                let _ = ipc_client::send_rpc(
+                    IpcRequest::DismissAskToConnect { prompt_id },
+                    5_000,
+                )
+                .await;
+            }
+        });
+    }
     let snap = alerts_state.clear_all();
-    alerts::sync_alert_popup_window(&app, &snap, false)
+    alerts::sync_alert_popup_window(&app, &alerts_state, &snap, false)
 }
 
 #[tauri::command]
@@ -268,6 +303,10 @@ async fn preview_alert_popup(
                 network_profile_id: "__default_unknown__".into(),
                 network_name: "Wi-Fi (5G)".into(),
                 family_member_count: 3,
+                install_dir: Some(r"C:\Windows\System32".into()),
+                reason: "outbound_attempt".into(),
+                is_new_install: false,
+                network_capable: true,
             },
             true,
         )?;
@@ -340,6 +379,7 @@ async fn download_and_install_update(
 
     // Installer was launched elevated via ShellExecuteW("/P /UPDATE /R"); exit cleanly so files unlock cleanly.
     IS_QUITTING.store(true, Ordering::SeqCst);
+    taskbar_widget::shutdown();
     shortcuts::shutdown();
     let app_quit = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -349,6 +389,88 @@ async fn download_and_install_update(
     });
 
     Ok(dest.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn get_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+fn normalize_explorer_path(raw: &str) -> Result<(String, bool), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('"')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err("Invalid path.".to_string());
+    }
+    let path = std::path::Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err("Path must be absolute.".to_string());
+    }
+    let meta = std::fs::metadata(path).map_err(|_| "Path does not exist.".to_string())?;
+    let is_file = meta.is_file();
+    if !is_file && !meta.is_dir() {
+        return Err("Path must refer to an existing file or folder.".to_string());
+    }
+    let canonical = std::fs::canonicalize(path).map_err(|_| "Failed to resolve path.".to_string())?;
+    let raw_str = canonical.to_string_lossy();
+    let clean = if let Some(unc) = raw_str.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(local) = raw_str.strip_prefix(r"\\?\") {
+        local.to_string()
+    } else {
+        raw_str.into_owned()
+    };
+    if clean.is_empty() || clean.contains('"') || clean.chars().any(|c| c.is_control()) {
+        return Err("Resolved path is invalid.".to_string());
+    }
+    Ok((clean, is_file))
+}
+
+#[tauri::command]
+fn open_path_in_explorer(path: String) -> Result<(), String> {
+    let (clean_path, is_file) = normalize_explorer_path(&path)?;
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+
+        let system_root = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        let explorer = system_root.join("explorer.exe");
+        if !explorer.is_file() {
+            return Err("Windows Explorer executable was not found.".to_string());
+        }
+
+        let mut cmd = std::process::Command::new(explorer);
+        if is_file {
+            cmd.raw_arg(format!("/select,\"{clean_path}\""));
+        } else {
+            cmd.arg(&clean_path);
+        }
+        cmd.spawn()
+            .map_err(|e| format!("Failed launching Explorer: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (clean_path, is_file);
+        Err("Explorer integration is only supported on Windows.".to_string())
+    }
+}
+
+#[tauri::command]
+fn sync_taskbar_widget_settings(
+    tray_state: State<'_, TrayRuntimeState>,
+    config: TaskbarWidgetConfig,
+) -> Result<(), String> {
+    let enabled = config.enabled;
+    taskbar_widget::apply_config(config);
+    tray_state.update_taskbar_widget_enabled(enabled);
+    Ok(())
 }
 
 #[tauri::command]
@@ -404,6 +526,9 @@ fn main() {
             download_and_install_update,
             apply_global_shortcuts,
             get_global_shortcuts_status,
+            get_app_version,
+            open_path_in_explorer,
+            sync_taskbar_widget_settings,
         ])
         .setup(move |app| {
             LAUNCHED_MINIMIZED.store(is_minimized, Ordering::SeqCst);
@@ -432,6 +557,14 @@ fn main() {
 
             tray::setup_tray(app, tray_setup.clone())?;
             tray_setup.update_from_settings(app.handle(), &AppSettings::default());
+            taskbar_widget::spawn_worker(
+                app.handle().clone(),
+                tray_setup.clone(),
+                TaskbarWidgetConfig {
+                    enabled: false,
+                    ..TaskbarWidgetConfig::default()
+                },
+            );
             shortcuts::spawn_worker(
                 app.handle().clone(),
                 tray_setup.clone(),
@@ -464,8 +597,42 @@ fn main() {
             if !IS_QUITTING.load(Ordering::SeqCst) {
                 api.prevent_exit();
             } else {
+                taskbar_widget::shutdown();
                 shortcuts::shutdown();
             }
+        } else if let tauri::RunEvent::Exit = event {
+            taskbar_widget::shutdown();
+            shortcuts::shutdown();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_explorer_path;
+
+    #[test]
+    fn validates_and_normalizes_explorer_paths_safely() {
+        assert!(normalize_explorer_path("").is_err());
+        assert!(normalize_explorer_path("relative\\path.exe").is_err());
+        assert!(normalize_explorer_path(r#"C:\Windows\"calc.exe"#).is_err());
+        assert!(normalize_explorer_path("C:\\Windows\nnotepad.exe").is_err());
+
+        let temp_dir = std::env::temp_dir().join(format!("netlock_explorer_test_{}", std::process::id()));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let temp_file = temp_dir.join("sample.txt");
+        std::fs::write(&temp_file, b"ok").expect("write temp file");
+
+        let (dir_str, is_file_dir) =
+            normalize_explorer_path(&temp_dir.to_string_lossy()).expect("dir valid");
+        assert!(!is_file_dir);
+        assert!(!dir_str.starts_with(r"\\?\"));
+
+        let (file_str, is_file_file) =
+            normalize_explorer_path(&temp_file.to_string_lossy()).expect("file valid");
+        assert!(is_file_file);
+        assert!(!file_str.starts_with(r"\\?\"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
 }

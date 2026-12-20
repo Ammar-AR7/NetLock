@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -7,7 +7,7 @@ use netlock_domain::{
     ActivityEventKind, ActivityLogEntry, AppExecutable, AppFamily, AppGroupingReason,
     AppPeriodUsage, AppSettings, AppTrafficStats, DEFAULT_UNKNOWN_NETWORK_PROFILE_ID,
     DiscoverySource, DomainError, DomainResult, FirewallMode, HistoryGranularity, NetworkProfile,
-    ProcessRole, RuleAction, RuleRepository, SettingsRepository, SpeedLimitRule,
+    ProcessRole, QuotaPeriod, RuleAction, RuleRepository, SettingsRepository, SpeedLimitRule,
     TrafficHistoryBucket, TrafficPriority, TrafficRepository, UpdateSnapshotRepository,
     UsageSummaryPayload, WuServiceSnapshot, normalize_windows_path,
 };
@@ -138,52 +138,59 @@ impl SqliteStore {
     }
 
     /// Adds transmitted bytes to a network profile's daily & monthly counters, rolling over keys automatically.
+    /// When `bytes_delta == 0`, still evaluates day/month rollover and resets expired quota cuts/snoozes.
     pub fn record_network_bytes(
         &self,
         profile_id: &str,
         bytes_delta: u64,
         now: DateTime<Utc>,
     ) -> DomainResult<Option<NetworkProfile>> {
-        if bytes_delta == 0 {
-            return self.get_network_profile(profile_id);
-        }
         let day_key = now.format("%Y-%m-%d").to_string();
         let month_key = now.format("%Y-%m").to_string();
 
         let db = self.db.lock();
         db.transaction(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT quota_day_key, quota_month_key, bytes_used_today, bytes_used_month
+                "SELECT quota_period, quota_day_key, quota_month_key, bytes_used_today, bytes_used_month
                  FROM network_profiles WHERE id = ?1",
             )?;
             stmt.bind_all(&[SqlParam::from(profile_id)])?;
             if !stmt.step_row()? {
                 return Ok(None);
             }
-            let prev_day = stmt.col_str(0)?;
-            let prev_month = stmt.col_str(1)?;
-            let prev_today = stmt.col_i64(2)?.max(0) as u64;
-            let prev_mon = stmt.col_i64(3)?.max(0) as u64;
+            let period: QuotaPeriod = from_enum_str(&stmt.col_str(0)?)?;
+            let prev_day = stmt.col_str(1)?;
+            let prev_month = stmt.col_str(2)?;
+            let prev_today = stmt.col_i64(3)?.max(0) as u64;
+            let prev_mon = stmt.col_i64(4)?.max(0) as u64;
             drop(stmt);
 
-            let new_today = if prev_day == day_key {
-                prev_today.saturating_add(bytes_delta)
-            } else {
-                bytes_delta
-            };
-            let new_month = if prev_month == month_key {
-                prev_mon.saturating_add(bytes_delta)
-            } else {
-                bytes_delta
-            };
-            let reset_cut = if prev_day != day_key { 0i64 } else { -1i64 };
+            let day_rolled = prev_day != day_key;
+            let month_rolled = prev_month != month_key;
 
-            if reset_cut == 0 {
+            if bytes_delta == 0 && !day_rolled && !month_rolled {
+                return Self::read_network_profile_conn(conn, profile_id);
+            }
+
+            let new_today = if day_rolled {
+                bytes_delta
+            } else {
+                prev_today.saturating_add(bytes_delta)
+            };
+            let new_month = if month_rolled {
+                bytes_delta
+            } else {
+                prev_mon.saturating_add(bytes_delta)
+            };
+            let reset_quota_state = (day_rolled && period == QuotaPeriod::Daily)
+                || (month_rolled && period == QuotaPeriod::Monthly);
+
+            if reset_quota_state {
                 conn.execute(
                     "UPDATE network_profiles
                      SET bytes_used_today = ?2, bytes_used_month = ?3,
                          quota_day_key = ?4, quota_month_key = ?5,
-                         quota_cut_active = CASE WHEN quota_period = 'daily' THEN 0 ELSE quota_cut_active END
+                         quota_cut_active = 0, quota_continued_until = NULL
                      WHERE id = ?1",
                     &[
                         SqlParam::from(profile_id),
@@ -210,6 +217,142 @@ impl SqliteStore {
             }
             Self::read_network_profile_conn(conn, profile_id)
         })
+    }
+
+    /// Reads a network profile after applying any forward day/month quota rollover relative to `now`.
+    pub fn get_network_profile_at(
+        &self,
+        profile_id: &str,
+        now: DateTime<Utc>,
+    ) -> DomainResult<Option<NetworkProfile>> {
+        let db = self.db.lock();
+        Self::apply_forward_quota_rollover_conn(&db, Some(profile_id), now)?;
+        Self::read_network_profile_conn(&db, profile_id)
+    }
+
+    /// Sums daily `traffic_history` totals for today and the current month across all apps.
+    /// Returns `(today_download_bytes, today_upload_bytes, month_download_bytes, month_upload_bytes)`.
+    pub fn load_profile_period_totals(
+        &self,
+        today_start_utc: DateTime<Utc>,
+        month_start_utc: DateTime<Utc>,
+    ) -> DomainResult<(u64, u64, u64, u64)> {
+        let db = self.db.lock();
+        let mut stmt = db.prepare(
+            "SELECT bucket_start, upload_bytes, download_bytes
+             FROM traffic_history
+             WHERE granularity = 'daily'
+               AND app_id IS NOT NULL",
+        )?;
+        let mut today_dl = 0u64;
+        let mut today_ul = 0u64;
+        let mut month_dl = 0u64;
+        let mut month_ul = 0u64;
+        while stmt.step_row()? {
+            let bucket_start_raw = stmt.col_str(0)?;
+            let ul = stmt.col_i64(1)?.max(0) as u64;
+            let dl = stmt.col_i64(2)?.max(0) as u64;
+            if ul == 0 && dl == 0 {
+                continue;
+            }
+            if let Ok(ts) = parse_dt(&bucket_start_raw) {
+                if ts >= month_start_utc {
+                    month_dl = month_dl.saturating_add(dl);
+                    month_ul = month_ul.saturating_add(ul);
+                }
+                if ts >= today_start_utc {
+                    today_dl = today_dl.saturating_add(dl);
+                    today_ul = today_ul.saturating_add(ul);
+                }
+            }
+        }
+        Ok((today_dl, today_ul, month_dl, month_ul))
+    }
+
+    fn apply_forward_quota_rollover_conn(
+        conn: &SqliteDb,
+        profile_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> DomainResult<()> {
+        let day_key = now.format("%Y-%m-%d").to_string();
+        let month_key = now.format("%Y-%m").to_string();
+        let sql = if profile_id.is_some() {
+            "SELECT id, quota_period, quota_day_key, quota_month_key, bytes_used_today, bytes_used_month
+             FROM network_profiles WHERE id = ?1"
+        } else {
+            "SELECT id, quota_period, quota_day_key, quota_month_key, bytes_used_today, bytes_used_month
+             FROM network_profiles"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        if let Some(pid) = profile_id {
+            stmt.bind_all(&[SqlParam::from(pid)])?;
+        }
+        let mut pending_updates = Vec::new();
+        while stmt.step_row()? {
+            let id = stmt.col_str(0)?;
+            let period: QuotaPeriod = from_enum_str(&stmt.col_str(1)?)?;
+            let prev_day = stmt.col_str(2)?;
+            let prev_month = stmt.col_str(3)?;
+            let prev_today = stmt.col_i64(4)?.max(0) as u64;
+            let prev_mon = stmt.col_i64(5)?.max(0) as u64;
+
+            let day_rolled = !prev_day.is_empty() && day_key.as_str() > prev_day.as_str();
+            let month_rolled = !prev_month.is_empty() && month_key.as_str() > prev_month.as_str();
+            if !day_rolled && !month_rolled {
+                continue;
+            }
+            let new_today = if day_rolled { 0 } else { prev_today };
+            let new_month = if month_rolled { 0 } else { prev_mon };
+            let new_day_key = if day_rolled { day_key.clone() } else { prev_day };
+            let new_month_key = if month_rolled { month_key.clone() } else { prev_month };
+            let reset_quota_state = (day_rolled && period == QuotaPeriod::Daily)
+                || (month_rolled && period == QuotaPeriod::Monthly);
+            pending_updates.push((
+                id,
+                new_today,
+                new_month,
+                new_day_key,
+                new_month_key,
+                reset_quota_state,
+            ));
+        }
+        drop(stmt);
+
+        for (id, new_today, new_month, new_day_key, new_month_key, reset_quota_state) in
+            pending_updates
+        {
+            if reset_quota_state {
+                conn.execute(
+                    "UPDATE network_profiles
+                     SET bytes_used_today = ?2, bytes_used_month = ?3,
+                         quota_day_key = ?4, quota_month_key = ?5,
+                         quota_cut_active = 0, quota_continued_until = NULL
+                     WHERE id = ?1",
+                    &[
+                        SqlParam::from(&id),
+                        SqlParam::from(new_today),
+                        SqlParam::from(new_month),
+                        SqlParam::from(&new_day_key),
+                        SqlParam::from(&new_month_key),
+                    ],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE network_profiles
+                     SET bytes_used_today = ?2, bytes_used_month = ?3,
+                         quota_day_key = ?4, quota_month_key = ?5
+                     WHERE id = ?1",
+                    &[
+                        SqlParam::from(&id),
+                        SqlParam::from(new_today),
+                        SqlParam::from(new_month),
+                        SqlParam::from(&new_day_key),
+                        SqlParam::from(&new_month_key),
+                    ],
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn read_network_profile_conn(conn: &SqliteDb, profile_id: &str) -> DomainResult<Option<NetworkProfile>> {
@@ -377,6 +520,46 @@ impl SqliteStore {
         Ok(())
     }
 
+    fn map_app_executable(stmt: &crate::sqlite::Statement<'_>) -> DomainResult<AppExecutable> {
+        let reason_str = stmt.col_str(14)?;
+        let grouping_reason: AppGroupingReason = serde_json::from_str(&reason_str)
+            .map_err(|e| DomainError::Repository(format!("parse grouping_reason: {e}")))?;
+        let action: RuleAction = from_enum_str(&stmt.col_str(10)?)?;
+        let priority: TrafficPriority = from_enum_str(&stmt.col_str(13)?)?;
+        let discovery_source: DiscoverySource = from_enum_str(&stmt.col_str(18)?)?;
+        let process_role: ProcessRole = from_enum_str(&stmt.col_str(19)?)?;
+        Ok(AppExecutable {
+            id: stmt.col_str(0)?,
+            family_id: stmt.col_str(1)?,
+            name: stmt.col_str(2)?,
+            exe_path: stmt.col_str(3)?,
+            install_dir: stmt.col_str(4)?,
+            publisher: stmt.col_opt_str(5)?,
+            publisher_verified: stmt.col_bool(6)?,
+            product_name: stmt.col_opt_str(7)?,
+            version: stmt.col_opt_str(8)?,
+            icon_base64: stmt.col_opt_str(9)?,
+            action,
+            speed_limit: SpeedLimitRule {
+                download_kbps: stmt.col_opt_i64(11)?.map(|v| v.max(0) as u64),
+                upload_kbps: stmt.col_opt_i64(12)?.map(|v| v.max(0) as u64),
+                priority,
+            },
+            grouping_reason,
+            parent_exe_id: stmt.col_opt_str(15)?,
+            active_pids: Vec::new(),
+            is_running: false,
+            is_system_critical: stmt.col_bool(16)?,
+            is_windows_update_component: stmt.col_bool(17)?,
+            discovery_source,
+            process_role,
+            partial_guardrail_note: stmt.col_opt_str(20)?,
+            network_capable: stmt.col_bool(21)?,
+            first_seen_at: parse_dt(&stmt.col_str(22)?)?,
+            last_seen_at: parse_dt(&stmt.col_str(23)?)?,
+        })
+    }
+
     fn load_executables_for_family(conn: &SqliteDb, family_id: &str) -> DomainResult<Vec<AppExecutable>> {
         let mut stmt = conn.prepare(
             "SELECT id, family_id, name, exe_path, install_dir, publisher,
@@ -392,43 +575,7 @@ impl SqliteStore {
         stmt.bind_all(&[SqlParam::from(family_id)])?;
         let mut exes = Vec::new();
         while stmt.step_row()? {
-            let reason_str = stmt.col_str(14)?;
-            let grouping_reason: AppGroupingReason = serde_json::from_str(&reason_str)
-                .map_err(|e| DomainError::Repository(format!("parse grouping_reason: {e}")))?;
-            let action: RuleAction = from_enum_str(&stmt.col_str(10)?)?;
-            let priority: TrafficPriority = from_enum_str(&stmt.col_str(13)?)?;
-            let discovery_source: DiscoverySource = from_enum_str(&stmt.col_str(18)?)?;
-            let process_role: ProcessRole = from_enum_str(&stmt.col_str(19)?)?;
-            exes.push(AppExecutable {
-                id: stmt.col_str(0)?,
-                family_id: stmt.col_str(1)?,
-                name: stmt.col_str(2)?,
-                exe_path: stmt.col_str(3)?,
-                install_dir: stmt.col_str(4)?,
-                publisher: stmt.col_opt_str(5)?,
-                publisher_verified: stmt.col_bool(6)?,
-                product_name: stmt.col_opt_str(7)?,
-                version: stmt.col_opt_str(8)?,
-                icon_base64: stmt.col_opt_str(9)?,
-                action,
-                speed_limit: SpeedLimitRule {
-                    download_kbps: stmt.col_opt_i64(11)?.map(|v| v.max(0) as u64),
-                    upload_kbps: stmt.col_opt_i64(12)?.map(|v| v.max(0) as u64),
-                    priority,
-                },
-                grouping_reason,
-                parent_exe_id: stmt.col_opt_str(15)?,
-                active_pids: Vec::new(),
-                is_running: false,
-                is_system_critical: stmt.col_bool(16)?,
-                is_windows_update_component: stmt.col_bool(17)?,
-                discovery_source,
-                process_role,
-                partial_guardrail_note: stmt.col_opt_str(20)?,
-                network_capable: stmt.col_bool(21)?,
-                first_seen_at: parse_dt(&stmt.col_str(22)?)?,
-                last_seen_at: parse_dt(&stmt.col_str(23)?)?,
-            });
+            exes.push(Self::map_app_executable(&stmt)?);
         }
         Ok(exes)
     }
@@ -484,8 +631,25 @@ impl RuleRepository for SqliteStore {
         }
         drop(stmt);
 
+        let mut exe_stmt = db.prepare(
+            "SELECT id, family_id, name, exe_path, install_dir, publisher,
+                    publisher_verified, product_name, version, icon_base64,
+                    action, download_kbps, upload_kbps, priority,
+                    grouping_reason_json, parent_exe_id, is_system_critical,
+                    is_windows_update_component, discovery_source, process_role,
+                    partial_guardrail_note, network_capable, first_seen_at, last_seen_at
+             FROM app_executables
+             ORDER BY family_id ASC, name COLLATE NOCASE ASC",
+        )?;
+        let mut by_family: HashMap<String, Vec<AppExecutable>> = HashMap::new();
+        while exe_stmt.step_row()? {
+            let exe = Self::map_app_executable(&exe_stmt)?;
+            by_family.entry(exe.family_id.clone()).or_default().push(exe);
+        }
+        drop(exe_stmt);
+
         for fam in &mut raw_families {
-            fam.executables = Self::load_executables_for_family(&db, &fam.id)?;
+            fam.executables = by_family.remove(&fam.id).unwrap_or_default();
         }
         Ok(raw_families)
     }
@@ -557,11 +721,60 @@ impl RuleRepository for SqliteStore {
             Ok(())
         })
     }
+
+    fn load_icons_by_ids(&self, ids: &[String]) -> DomainResult<Vec<(String, String)>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut unique_ids = Vec::with_capacity(ids.len());
+        let mut seen_req = HashSet::with_capacity(ids.len());
+        for id in ids {
+            if !id.is_empty() && seen_req.insert(id.as_str()) {
+                unique_ids.push(id.as_str());
+            }
+        }
+        if unique_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let db = self.db.lock();
+        let mut out = Vec::new();
+        let mut seen_out = HashSet::new();
+        const CHUNK_SIZE: usize = 200;
+
+        for chunk in unique_ids.chunks(CHUNK_SIZE) {
+            let placeholders = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let params: Vec<SqlParam<'_>> = chunk.iter().copied().map(SqlParam::from).collect();
+
+            for table in ["app_families", "app_executables"] {
+                let sql = format!(
+                    "SELECT id, icon_base64 FROM {table}
+                     WHERE id IN ({placeholders})
+                       AND icon_base64 IS NOT NULL
+                       AND icon_base64 != ''"
+                );
+                let mut stmt = db.prepare(&sql)?;
+                stmt.bind_all(&params)?;
+                while stmt.step_row()? {
+                    let id = stmt.col_str(0)?;
+                    let icon = stmt.col_str(1)?;
+                    if seen_out.insert(id.clone()) {
+                        out.push((id, icon));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 impl TrafficRepository for SqliteStore {
     fn list_network_profiles(&self) -> DomainResult<Vec<NetworkProfile>> {
         let db = self.db.lock();
+        Self::apply_forward_quota_rollover_conn(&db, None, Utc::now())?;
         let mut stmt = db.prepare(
             "SELECT id, name, is_default_unknown_policy, adapter_guid, ssid, adapter_kind,
                     auto_switch_mode, ask_to_connect_enabled, update_block_enabled,
@@ -580,6 +793,7 @@ impl TrafficRepository for SqliteStore {
 
     fn get_network_profile(&self, profile_id: &str) -> DomainResult<Option<NetworkProfile>> {
         let db = self.db.lock();
+        Self::apply_forward_quota_rollover_conn(&db, Some(profile_id), Utc::now())?;
         Self::read_network_profile_conn(&db, profile_id)
     }
 
@@ -627,8 +841,24 @@ impl TrafficRepository for SqliteStore {
                 quota_action = excluded.quota_action,
                 quota_cut_active = excluded.quota_cut_active,
                 quota_continued_until = excluded.quota_continued_until,
-                bytes_used_today = excluded.bytes_used_today,
-                bytes_used_month = excluded.bytes_used_month,
+                bytes_used_today = CASE
+                    WHEN network_profiles.quota_day_key > excluded.quota_day_key THEN network_profiles.bytes_used_today
+                    WHEN network_profiles.quota_day_key = excluded.quota_day_key THEN MAX(network_profiles.bytes_used_today, excluded.bytes_used_today)
+                    ELSE excluded.bytes_used_today
+                END,
+                bytes_used_month = CASE
+                    WHEN network_profiles.quota_month_key > excluded.quota_month_key THEN network_profiles.bytes_used_month
+                    WHEN network_profiles.quota_month_key = excluded.quota_month_key THEN MAX(network_profiles.bytes_used_month, excluded.bytes_used_month)
+                    ELSE excluded.bytes_used_month
+                END,
+                quota_day_key = CASE
+                    WHEN network_profiles.quota_day_key >= excluded.quota_day_key THEN network_profiles.quota_day_key
+                    ELSE excluded.quota_day_key
+                END,
+                quota_month_key = CASE
+                    WHEN network_profiles.quota_month_key >= excluded.quota_month_key THEN network_profiles.quota_month_key
+                    ELSE excluded.quota_month_key
+                END,
                 last_connected_at = COALESCE(excluded.last_connected_at, network_profiles.last_connected_at)",
             &[
                 SqlParam::from(&profile.id),
@@ -806,8 +1036,9 @@ impl TrafficRepository for SqliteStore {
 
         let mut per_app: Vec<AppPeriodUsage> = by_app.into_values().collect();
         per_app.sort_by(|a, b| {
-            (b.upload_bytes + b.download_bytes)
-                .cmp(&(a.upload_bytes + a.download_bytes))
+            b.upload_bytes
+                .saturating_add(b.download_bytes)
+                .cmp(&a.upload_bytes.saturating_add(a.download_bytes))
                 .then_with(|| a.app_id.cmp(&b.app_id))
         });
 
@@ -913,8 +1144,9 @@ impl TrafficRepository for SqliteStore {
             .filter(|s| s.upload_bytes_total > 0 || s.download_bytes_total > 0)
             .collect();
         out.sort_by(|a, b| {
-            (b.upload_bytes_total + b.download_bytes_total)
-                .cmp(&(a.upload_bytes_total + a.download_bytes_total))
+            b.upload_bytes_total
+                .saturating_add(b.download_bytes_total)
+                .cmp(&a.upload_bytes_total.saturating_add(a.download_bytes_total))
                 .then_with(|| a.app_id.cmp(&b.app_id))
         });
         Ok(out)
@@ -950,7 +1182,7 @@ impl TrafficRepository for SqliteStore {
                     "DELETE FROM traffic_history WHERE granularity = ?1 AND bucket_start = ?2",
                     &[SqlParam::from(&gran_s), SqlParam::from(raw)],
                 )?;
-                deleted += 1;
+                deleted = deleted.saturating_add(conn.changes());
             }
             Ok(deleted)
         })
@@ -1029,6 +1261,25 @@ impl TrafficRepository for SqliteStore {
     fn clear_activities(&self) -> DomainResult<()> {
         let db = self.db.lock();
         db.execute("DELETE FROM activity_logs", &[])
+    }
+
+    fn prune_activity_logs(&self, keep_latest: usize) -> DomainResult<usize> {
+        let db = self.db.lock();
+        if keep_latest == 0 {
+            db.execute("DELETE FROM activity_logs", &[])?;
+            return Ok(db.changes());
+        }
+        let keep_i = i64::try_from(keep_latest).unwrap_or(i64::MAX);
+        db.execute(
+            "DELETE FROM activity_logs
+             WHERE id NOT IN (
+                 SELECT id FROM activity_logs
+                 ORDER BY id DESC
+                 LIMIT ?1
+             )",
+            &[SqlParam::from(keep_i)],
+        )?;
+        Ok(db.changes())
     }
 }
 

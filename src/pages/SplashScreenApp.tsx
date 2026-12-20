@@ -7,7 +7,8 @@ import { isDarkTheme } from '@/core/theme/palette';
 export const SplashScreenApp: React.FC = () => {
   const uiState = useUIStore();
   const dark = isDarkTheme(uiState.theme, uiState.customColors.canvasBg);
-  const [progress, setProgress] = useState(18);
+  const [progress, setProgress] = useState(24);
+  const [fading, setFading] = useState(false);
 
   useEffect(() => {
     syncThemeDom(uiState);
@@ -18,18 +19,34 @@ export const SplashScreenApp: React.FC = () => {
   }, [uiState]);
 
   useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === 'netlock-ui-preferences' || e.key === null) {
+        void useUIStore.persist.rehydrate();
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
+
+  useEffect(() => {
     const raf = window.requestAnimationFrame(() => setProgress(100));
-    const timer = window.setTimeout(() => {
+    const fadeTimer = window.setTimeout(() => setFading(true), 320);
+    const closeTimer = window.setTimeout(() => {
       void finishSplash();
-    }, 700);
+    }, 450);
     return () => {
       window.cancelAnimationFrame(raf);
-      window.clearTimeout(timer);
+      window.clearTimeout(fadeTimer);
+      window.clearTimeout(closeTimer);
     };
   }, []);
 
   return (
-    <div className="h-screen w-screen overflow-hidden bg-transparent p-2.5 flex items-center justify-center select-none">
+    <div
+      className={`h-screen w-screen overflow-hidden bg-transparent p-2.5 flex items-center justify-center select-none transition-opacity duration-150 ${
+        fading ? 'opacity-0' : 'opacity-100'
+      }`}
+    >
       <div
         className="relative w-full h-full rounded-3xl border shadow-2xl flex flex-col items-center justify-between px-7 py-6 overflow-hidden"
         style={{
@@ -59,7 +76,7 @@ export const SplashScreenApp: React.FC = () => {
             }}
           >
             <div
-              className="h-full rounded-full transition-all duration-700 ease-out"
+              className="h-full rounded-full transition-all duration-300 ease-out"
               style={{
                 width: `${progress}%`,
                 background: 'linear-gradient(90deg, #0B9FD8 0%, #19C4A3 50%, #44DF97 100%)',

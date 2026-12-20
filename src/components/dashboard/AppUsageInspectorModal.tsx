@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { ArrowDown, ArrowUp, Clock, Cpu, HardDrive, X } from 'lucide-react';
 import { HistoricalUsageChart } from '@/components/charts/TrafficCharts';
 import { Badge } from '@/components/ui/Badge';
@@ -10,8 +11,8 @@ import {
   type TimeRangeSelection,
 } from '@/components/ui/TimeRangeFilterBar';
 import { useTranslation } from '@/core/i18n/useTranslation';
-import { useUsageSummaryQuery } from '@/core/query/useNetLockData';
-import { useTelemetryStore } from '@/core/store/useTelemetryStore';
+import { useLazyAppIcon, useUsageSummaryQuery } from '@/core/query/useNetLockData';
+import { selectAppTrafficStats, useTelemetryStore } from '@/core/store/useTelemetryStore';
 import {
   formatBytes,
   formatDateTimeShort,
@@ -19,7 +20,7 @@ import {
   formatIconSrc,
   formatSpeedBps,
 } from '@/core/utils/format';
-import type { AppFamily, AppPeriodUsage, AppTrafficStats } from '@/types/ipc';
+import type { AppExecutable, AppFamily, AppPeriodUsage } from '@/types/ipc';
 
 interface AppUsageInspectorModalProps {
   family: AppFamily | null;
@@ -28,6 +29,8 @@ interface AppUsageInspectorModalProps {
   onClose: () => void;
 }
 
+const EMPTY_EXES: AppExecutable[] = [];
+
 export const AppUsageInspectorModal: React.FC<AppUsageInspectorModalProps> = ({
   family,
   connected,
@@ -35,7 +38,6 @@ export const AppUsageInspectorModal: React.FC<AppUsageInspectorModalProps> = ({
   onClose,
 }) => {
   const { t, language, isRtl } = useTranslation();
-  const telemetryApps = useTelemetryStore((s) => s.apps);
   const [timeRange, setTimeRange] = useState<TimeRangeSelection>(
     () =>
       initialTimeRange && initialTimeRange.preset !== 'live'
@@ -43,9 +45,13 @@ export const AppUsageInspectorModal: React.FC<AppUsageInspectorModalProps> = ({
         : { ...createDefaultTimeRange(), preset: 'today' }
   );
   const [selectedExeId, setSelectedExeId] = useState<string>('all');
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  const modalIconB64 = useLazyAppIcon(family?.id, family?.icon_base64, Boolean(family));
 
   useEffect(() => {
     setSelectedExeId('all');
+    setNowMs(Date.now());
     if (initialTimeRange) {
       setTimeRange(
         initialTimeRange.preset === 'live'
@@ -55,16 +61,66 @@ export const AppUsageInspectorModal: React.FC<AppUsageInspectorModalProps> = ({
     }
   }, [family?.id, initialTimeRange]);
 
-  const resolved = useMemo(
-    () => resolveTimeRangeWindow(timeRange, language),
-    [timeRange, language]
+  // Refresh the relative window anchor periodically while the modal stays open.
+  useEffect(() => {
+    if (!family || timeRange.preset === 'custom') return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(id);
+  }, [family, timeRange.preset]);
+
+  // Close cleanly on Escape key.
+  useEffect(() => {
+    if (!family) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [family, onClose]);
+
+  const familyExes = family?.executables ?? EMPTY_EXES;
+
+  // Narrow selector strictly for this family's executables (never subscribes to the full apps array).
+  const liveEntries = useTelemetryStore(
+    useShallow((s) =>
+      familyExes.map((exe) => {
+        const st = selectAppTrafficStats(s, exe.id, exe.exe_path.trim().toLowerCase());
+        return {
+          id: exe.id,
+          dlBps: st?.download_bps ?? 0,
+          ulBps: st?.upload_bps ?? 0,
+          dlTotal: st?.download_bytes_total ?? 0,
+          ulTotal: st?.upload_bytes_total ?? 0,
+          blockedAttemptBytes: st?.blocked_attempt_bytes ?? 0,
+        };
+      })
+    )
   );
 
-  const singleFamilyExeId =
-    family && family.executables.length === 1 ? family.executables[0].id : null;
-  const queryAppId =
-    selectedExeId !== 'all' ? selectedExeId : singleFamilyExeId;
+  const liveByExeId = useMemo(() => {
+    const map = new Map<
+      string,
+      { dlBps: number; ulBps: number; dlTotal: number; ulTotal: number; blockedAttemptBytes: number }
+    >();
+    for (const row of liveEntries) {
+      map.set(row.id, row);
+    }
+    return map;
+  }, [liveEntries]);
 
+  const resolved = useMemo(
+    () => resolveTimeRangeWindow(timeRange, language, nowMs),
+    [timeRange, language, nowMs]
+  );
+
+  const singleFamilyExeId = familyExes.length === 1 ? familyExes[0].id : null;
+  const queryAppId = selectedExeId !== 'all' ? selectedExeId : singleFamilyExeId;
+
+  // Single get_usage_summary query (reuses Dashboard cache when queryAppId === null).
   const summaryQuery = useUsageSummaryQuery(
     Boolean(family) && connected,
     resolved.startIso,
@@ -72,22 +128,6 @@ export const AppUsageInspectorModal: React.FC<AppUsageInspectorModalProps> = ({
     null,
     queryAppId
   );
-
-  const liveByExeId = useMemo(() => {
-    const map = new Map<string, AppTrafficStats>();
-    for (const st of telemetryApps) {
-      const prev = map.get(st.app_id);
-      if (!prev) {
-        map.set(st.app_id, { ...st });
-      } else {
-        prev.upload_bps += st.upload_bps;
-        prev.download_bps += st.download_bps;
-        prev.upload_bytes_total += st.upload_bytes_total;
-        prev.download_bytes_total += st.download_bytes_total;
-      }
-    }
-    return map;
-  }, [telemetryApps]);
 
   const periodByExeId = useMemo(() => {
     const map = new Map<string, AppPeriodUsage>();
@@ -104,34 +144,21 @@ export const AppUsageInspectorModal: React.FC<AppUsageInspectorModalProps> = ({
       .map((exe) => {
         const period = periodByExeId.get(exe.id);
         const live = liveByExeId.get(exe.id);
-        const dlBytes =
-          period?.download_bytes ?? (resolved.isLive ? live?.download_bytes_total ?? 0 : 0);
-        const ulBytes =
-          period?.upload_bytes ?? (resolved.isLive ? live?.upload_bytes_total ?? 0 : 0);
+        const dlBytes = period?.download_bytes ?? (resolved.isLive ? (live?.dlTotal ?? 0) : 0);
+        const ulBytes = period?.upload_bytes ?? (resolved.isLive ? (live?.ulTotal ?? 0) : 0);
         return {
           exe,
           dlBytes,
           ulBytes,
-          dlBps: live?.download_bps ?? 0,
-          ulBps: live?.upload_bps ?? 0,
-          blockedAttemptBytes: live?.blocked_attempt_bytes ?? 0,
+          dlBps: live?.dlBps ?? 0,
+          ulBps: live?.ulBps ?? 0,
+          blockedAttemptBytes: live?.blockedAttemptBytes ?? 0,
           firstAt: period?.first_bucket_at ?? null,
           lastAt: period?.last_bucket_at ?? null,
         };
       })
       .sort((a, b) => b.dlBytes + b.ulBytes - (a.dlBytes + a.ulBytes));
   }, [family, selectedExeId, periodByExeId, liveByExeId, resolved.isLive]);
-
-  const topChartTargetAppId =
-    queryAppId ?? exeRows[0]?.exe.id ?? family?.executables[0]?.id ?? null;
-
-  const dedicatedChartQuery = useUsageSummaryQuery(
-    Boolean(family) && connected && Boolean(topChartTargetAppId) && queryAppId === null,
-    resolved.startIso,
-    resolved.endIso,
-    null,
-    topChartTargetAppId
-  );
 
   if (!family) return null;
 
@@ -162,19 +189,27 @@ export const AppUsageInspectorModal: React.FC<AppUsageInspectorModalProps> = ({
       ? formatDurationSpan(Math.max(60_000, maxEndMs - minStartMs), language)
       : '—';
 
-  const chartBuckets =
-    queryAppId !== null
-      ? (summaryQuery.data?.buckets ?? [])
-      : (dedicatedChartQuery.data?.buckets ?? []);
-
-  const iconSrc = formatIconSrc(family.icon_base64);
+  const chartBuckets = summaryQuery.data?.buckets ?? [];
+  const selectedExeName =
+    selectedExeId !== 'all'
+      ? (family.executables.find((e) => e.id === selectedExeId)?.name ?? null)
+      : null;
+  const iconSrc = formatIconSrc(modalIconB64);
 
   return (
     <div
       dir={isRtl ? 'rtl' : 'ltr'}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-3 sm:p-5 overflow-y-auto"
     >
-      <div className="w-full max-w-3xl rounded-2xl border border-[var(--surface-border)] bg-[var(--surface-card)] p-4 sm:p-5 shadow-2xl space-y-4 my-auto">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="inspector-modal-title"
+        className="w-full max-w-3xl rounded-2xl border border-[var(--surface-border)] bg-[var(--surface-card)] p-4 sm:p-5 shadow-2xl space-y-4 my-auto"
+      >
         {/* Header */}
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
@@ -191,24 +226,36 @@ export const AppUsageInspectorModal: React.FC<AppUsageInspectorModalProps> = ({
             )}
             <div className="min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
-                <h3 className="text-base font-black truncate">{family.name}</h3>
+                <h3 id="inspector-modal-title" className="text-base font-black truncate">
+                  {family.name}
+                </h3>
                 <Badge variant={family.action === 'allow' ? 'success' : 'danger'}>
                   {family.action === 'allow' ? t.allow : t.block}
                 </Badge>
               </div>
-              <p dir="ltr" className="text-[11px] font-mono text-[var(--muted-text)] truncate mt-0.5">
+              <p
+                dir="ltr"
+                className="text-[11px] font-mono text-[var(--muted-text)] truncate mt-0.5 select-text"
+              >
                 {family.publisher ? `${family.publisher} • ` : ''}
                 {family.install_root}
               </p>
             </div>
           </div>
-          <Button size="xs" variant="ghost" onClick={onClose} aria-label="Close inspector">
+          <Button size="xs" variant="ghost" onClick={onClose} aria-label={t.closeLabel}>
             <X className="w-4 h-4" />
           </Button>
         </div>
 
         {/* Time Range + Individual Executable Selector */}
-        <TimeRangeFilterBar value={timeRange} onChange={setTimeRange} showLivePreset={false} />
+        <TimeRangeFilterBar
+          value={timeRange}
+          onChange={(next) => {
+            setNowMs(Date.now());
+            setTimeRange(next);
+          }}
+          showLivePreset={false}
+        />
 
         {family.executables.length > 1 && (
           <div className="flex flex-wrap items-center gap-1.5 text-xs">
@@ -296,16 +343,24 @@ export const AppUsageInspectorModal: React.FC<AppUsageInspectorModalProps> = ({
           </div>
         </div>
 
-        {/* Dedicated Per-App Historical Chart */}
+        {/* Historical Chart */}
         <div className="space-y-2">
-          <div className="flex items-center justify-between text-xs">
-            <span className="font-bold">{t.selectedPeriodUsage}</span>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-bold">
+              {t.selectedPeriodUsage}
+              {selectedExeName
+                ? ` — ${selectedExeName}`
+                : queryAppId === null
+                  ? ` (${t.topConsumersAllProfiles})`
+                  : ''}
+            </span>
             {summaryQuery.data?.granularity_used && (
               <Badge variant="neutral">{summaryQuery.data.granularity_used}</Badge>
             )}
           </div>
           <HistoricalUsageChart
             buckets={chartBuckets}
+            locale={language}
             emptyLabel={t.noHistoryBuckets}
             hoverHintLabel={t.hoverBarsHint}
           />
@@ -315,43 +370,54 @@ export const AppUsageInspectorModal: React.FC<AppUsageInspectorModalProps> = ({
         <div className="space-y-2">
           <h4 className="text-xs font-bold text-[var(--muted-text)]">{t.perExeBreakdown}</h4>
           <div className="max-h-48 overflow-y-auto divide-y divide-[var(--surface-border)] rounded-xl border border-[var(--surface-border)]">
-            {exeRows.map(({ exe, dlBytes, ulBytes, dlBps, ulBps, blockedAttemptBytes, firstAt, lastAt }) => (
-              <div
-                key={exe.id}
-                className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
-              >
-                <div className="flex items-center gap-2 min-w-0 flex-1">
-                  <Cpu className="w-3.5 h-3.5 text-[var(--muted-text)] shrink-0" />
-                  <div className="min-w-0">
-                    <p className="font-semibold truncate">{exe.name}</p>
-                    <p dir="ltr" className="text-[10px] font-mono text-[var(--muted-text)] truncate">
-                      {exe.exe_path}
-                    </p>
-                  </div>
-                </div>
-                <div dir="ltr" className="flex flex-wrap items-center gap-3 font-mono text-[11px] shrink-0">
-                  <span className="text-emerald-500 font-bold">
-                    ↓ {formatBytes(dlBytes)} ({formatSpeedBps(dlBps)})
-                  </span>
-                  <span className="text-orange-500 font-bold">
-                    ↑ {formatBytes(ulBytes)} ({formatSpeedBps(ulBps)})
-                  </span>
-                  {blockedAttemptBytes > 0 && (
-                    <span className="text-[10px] text-rose-500/80">
-                      {t.blockedAttemptsLabel}: {formatBytes(blockedAttemptBytes)}
-                    </span>
-                  )}
-                  {firstAt && lastAt && (
-                    <span className="text-[10px] text-[var(--muted-text)]">
-                      {formatDurationSpan(
-                        Math.max(60_000, Date.parse(lastAt) - Date.parse(firstAt)),
-                        language
+            {exeRows.map(
+              ({ exe, dlBytes, ulBytes, dlBps, ulBps, blockedAttemptBytes, firstAt, lastAt }) => {
+                const startMs = firstAt ? Date.parse(firstAt) : Number.NaN;
+                const endMs = lastAt ? Date.parse(lastAt) : Number.NaN;
+                const hasValidSpan = Number.isFinite(startMs) && Number.isFinite(endMs);
+
+                return (
+                  <div
+                    key={exe.id}
+                    className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                      <Cpu className="w-3.5 h-3.5 text-[var(--muted-text)] shrink-0" />
+                      <div className="min-w-0">
+                        <p className="font-semibold truncate">{exe.name}</p>
+                        <p
+                          dir="ltr"
+                          className="text-[10px] font-mono text-[var(--muted-text)] truncate select-text"
+                        >
+                          {exe.exe_path}
+                        </p>
+                      </div>
+                    </div>
+                    <div
+                      dir="ltr"
+                      className="flex flex-wrap items-center gap-3 font-mono text-[11px] shrink-0"
+                    >
+                      <span className="text-emerald-500 font-bold">
+                        ↓ {formatBytes(dlBytes)} ({formatSpeedBps(dlBps)})
+                      </span>
+                      <span className="text-orange-500 font-bold">
+                        ↑ {formatBytes(ulBytes)} ({formatSpeedBps(ulBps)})
+                      </span>
+                      {blockedAttemptBytes > 0 && (
+                        <span className="text-[10px] text-rose-500/80">
+                          {t.blockedAttemptsLabel}: {formatBytes(blockedAttemptBytes)}
+                        </span>
                       )}
-                    </span>
-                  )}
-                </div>
-              </div>
-            ))}
+                      {hasValidSpan && (
+                        <span className="text-[10px] text-[var(--muted-text)]">
+                          {formatDurationSpan(Math.max(60_000, endMs - startMs), language)}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              }
+            )}
           </div>
         </div>
       </div>

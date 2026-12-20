@@ -1,5 +1,4 @@
-export const translations = {
-  ar: {
+const ar = {
     brandName: 'NetLock',
     brandTagline: 'جدار حماية ويندوز الذكي وحارس استهلاك الشبكة',
 
@@ -323,8 +322,89 @@ export const translations = {
     shortcutConflictLabel: 'تعذر التفعيل',
     startInteractiveTourBtn: 'بدء الجولة الإرشادية التفاعلية',
     quickTourTooltip: 'جولة إرشادية تفاعلية عبر كل الواجهات',
-  },
-  en: {
+
+    // Taskbar Speed Monitor & New Install Alerts
+    taskbarWidgetTitle: 'مراقب السرعة على شريط المهام',
+    taskbarWidgetDesc:
+      'يعرض سرعة التنزيل والرفع وإجمالي الاستهلاك مباشرة بجانب الساعة عبر نافذة Win32 خفيفة جداً (<1 MB RAM).',
+    taskbarWidgetEnabledLabel: 'إظهار مؤشر السرعة على شريط المهام',
+    taskbarWidgetMetricLabel: 'مقياس الإجمالي المعروض',
+    taskbarWidgetMetricToday: 'استهلاك اليوم',
+    taskbarWidgetMetricSession: 'الجلسة الحالية',
+    taskbarWidgetMetricMonth: 'هذا الشهر',
+    taskbarWidgetShowTotalLabel: 'عرض إجمالي الاستهلاك بجانب السرعات',
+    taskbarWidgetOffsetResetBtn: 'إعادة ضبط موضع المؤشر',
+    taskbarWidgetHint:
+      'اسحب المؤشر بالماوس لتحريكه، أو انقر بزر الماوس الأيمن لتغيير المقياس، أو انقر نقراً مزدوجاً لفتح التحليلات.',
+    newInstallNotifyLabel: 'تنبيه فوري عند تثبيت برنامج جديد',
+    newInstallNotifyDesc:
+      'يرصد البرامج الجديدة تلقائياً ويعرض تنبيهاً مع المسار وزر فتح المجلد للسماح أو الحظر فوراً.',
+    newInstallAlertTitle: 'تم تثبيت برنامج جديد',
+    newInstallAlertSubtitle: 'رُصد برنامج جديد على جهازك — اختر السماح أو الحظر أو افتح مجلده للتحقق',
+    openFolderBtn: 'فتح المجلد',
+    copyPathBtn: 'نسخ المسار',
+    pathCopiedLabel: 'تم النسخ',
+    noPendingAlerts: 'لا توجد تنبيهات معلّقة حالياً',
+    installDirLabel: 'مجلد التثبيت',
+    networkCapableLabel: 'يدعم الشبكة',
+    localUtilityLabel: 'أداة محلية',
+    openFolderError: 'تعذر فتح المجلد في مستكشف ويندوز',
+
+    // Activity Log Chips & Labels
+    filterNewApps: 'برامج جديدة',
+    eventNewAppInstalled: 'برنامج جديد مثبّت',
+    eventAskDecision: 'قرار اتصال',
+    eventQuotaCut: 'قطع بسبب الحصة',
+    eventQuotaContinue: 'إكمال بعد الحصة',
+    eventModeChanged: 'تغيير الوضع',
+    eventServiceState: 'حالة الخدمة',
+    clearLogsConfirmTitle: 'تأكيد مسح سجل النشاط',
+    clearLogsConfirmDesc:
+      'سيتم حذف جميع سجلات الاتصال والحظر والتنبيهات المحفوظة نهائياً. لا يمكن التراجع عن هذا الإجراء.',
+    clearLogsConfirmBtn: 'مسح السجل الآن',
+
+    // Loading & Pagination
+    loadingPageLabel: 'جارٍ تحميل الصفحة...',
+    loadMoreBtn: 'تحميل المزيد',
+    showingCountOfTotal: 'عرض {shown} من أصل {total}',
+    etwLiveBadge: 'مراقبة ETW مباشرة',
+    granularityMinute: 'دقيقة',
+
+    // Common Localized Labels
+    adapterWifi: 'Wi-Fi',
+    adapterEthernet: 'إيثرنت',
+    adapterVpn: 'VPN / WARP',
+    adapterMobile: 'نقطة اتصال جوال',
+    adapterLoopback: 'محلي',
+    adapterOther: 'أخرى',
+    deleteProfileConfirmTitle: 'تأكيد حذف ملف الشبكة',
+    deleteProfileConfirmDesc:
+      'هل تريد حذف هذا الملف الشبكي نهائياً؟ ستعود الشبكة لاستخدام السياسة الافتراضية.',
+    deleteProfileConfirmBtn: 'حذف الملف',
+    invalidQuotaGbError: 'أدخل قيمة حصة صالحة أكبر من 0 جيجابايت.',
+    invalidSpeedLimitError: 'أدخل قيماً موجبة أو اترك الحقل فارغاً لبلا حد.',
+    askToConnectBadge: 'تنبيه اتصال',
+    updateBlockBadge: 'حظر التحديثات',
+    quotaBadge: 'حصة البيانات',
+    statusOn: 'مفعّل',
+    defaultNewProfileName: 'شبكة جديدة',
+    guideServiceName: 'خدمة NetLockService',
+    guideWfpFiltersName: 'فلاتر نواة WFP',
+    guideEtwMonitorName: 'مراقب حركة ETW',
+    guideFilterUnit: 'فلتر',
+    guideBadgeFullActive: 'الحماية الكاملة نشطة',
+    guideBadgeAttention: 'يتطلب التحقق',
+    guideBadgePaused: 'الحظر موقوف مؤقتاً',
+    coreSectionLabel: 'نواة NETLOCK',
+    wfpFiltersLabel: 'فلاتر WFP',
+    windivertShortLabel: 'WinDivert',
+    toggleFamilyLabel: 'توسيع أو طي تفاصيل العائلة',
+    expandRowLabel: 'توسيع التفاصيل',
+    collapseRowLabel: 'طي التفاصيل',
+    toggleRuleLabel: 'تبديل القرار',
+  } as const;
+
+const en = {
     brandName: 'NetLock',
     brandTagline: 'Smart Windows Firewall & Bandwidth Guard',
 
@@ -523,8 +603,8 @@ export const translations = {
     blockAppBtn: 'Block App',
     quotaWindowTitle: 'Data Quota Threshold Reached!',
     quotaWindowSubtitle: 'Traffic usage on this network profile has reached your configured limit',
-    quotaCutBtn: 'قطع (Cut)',
-    quotaContinueBtn: 'إكمال (Continue)',
+    quotaCutBtn: 'Cut',
+    quotaContinueBtn: 'Continue',
     dismissAll: 'Dismiss All',
 
     editBtn: 'Edit',
@@ -637,7 +717,89 @@ export const translations = {
     shortcutConflictLabel: 'Unavailable',
     startInteractiveTourBtn: 'Start Interactive Guided Tour',
     quickTourTooltip: 'Interactive walkthrough across all screens',
-  },
-} as const;
 
-export type TranslationDict = (typeof translations)['ar'];
+    // Taskbar Speed Monitor & New Install Alerts
+    taskbarWidgetTitle: 'Taskbar Speed Monitor Widget',
+    taskbarWidgetDesc:
+      'Shows live download/upload speeds and total usage directly beside the tray clock using an ultra-light native Win32 window (<1 MB RAM).',
+    taskbarWidgetEnabledLabel: 'Show speed widget on Windows taskbar',
+    taskbarWidgetMetricLabel: 'Total usage metric',
+    taskbarWidgetMetricToday: 'Today',
+    taskbarWidgetMetricSession: 'Session',
+    taskbarWidgetMetricMonth: 'This Month',
+    taskbarWidgetShowTotalLabel: 'Show total usage beside live speeds',
+    taskbarWidgetOffsetResetBtn: 'Reset Widget Position',
+    taskbarWidgetHint:
+      'Drag to reposition, right-click to switch metric or hide, or double-click to open Analytics.',
+    newInstallNotifyLabel: 'Notify immediately when a new app is installed',
+    newInstallNotifyDesc:
+      'Detects newly installed programs and pops up an alert with full path and an Open Folder button so you can allow or block right away.',
+    newInstallAlertTitle: 'New App Installed',
+    newInstallAlertSubtitle:
+      'A newly installed program was detected — allow, block, or open its folder to inspect',
+    openFolderBtn: 'Open Folder',
+    copyPathBtn: 'Copy Path',
+    pathCopiedLabel: 'Copied',
+    noPendingAlerts: 'No pending alerts',
+    installDirLabel: 'Install Folder',
+    networkCapableLabel: 'Network capable',
+    localUtilityLabel: 'Local utility',
+    openFolderError: 'Could not open folder in Explorer',
+
+    // Activity Log Chips & Labels
+    filterNewApps: 'New Apps',
+    eventNewAppInstalled: 'New App Installed',
+    eventAskDecision: 'Ask Decision',
+    eventQuotaCut: 'Quota Cut',
+    eventQuotaContinue: 'Quota Continued',
+    eventModeChanged: 'Mode Changed',
+    eventServiceState: 'Service State',
+    clearLogsConfirmTitle: 'Confirm Clear Activity Logs',
+    clearLogsConfirmDesc:
+      'All recorded connection, block, and alert log entries will be permanently deleted. This action cannot be undone.',
+    clearLogsConfirmBtn: 'Clear Logs Now',
+
+    // Loading & Pagination
+    loadingPageLabel: 'Loading page...',
+    loadMoreBtn: 'Load More',
+    showingCountOfTotal: 'Showing {shown} of {total}',
+    etwLiveBadge: 'ETW Live',
+    granularityMinute: 'Minute',
+
+    // Common Localized Labels
+    adapterWifi: 'Wi-Fi',
+    adapterEthernet: 'Ethernet',
+    adapterVpn: 'VPN / WARP',
+    adapterMobile: 'Mobile Hotspot',
+    adapterLoopback: 'Loopback',
+    adapterOther: 'Other',
+    deleteProfileConfirmTitle: 'Confirm Delete Network Profile',
+    deleteProfileConfirmDesc:
+      'Delete this network profile permanently? Matching networks will fall back to the default unknown policy.',
+    deleteProfileConfirmBtn: 'Delete Profile',
+    invalidQuotaGbError: 'Enter a valid quota limit greater than 0 GB.',
+    invalidSpeedLimitError: 'Enter non-negative numbers or leave blank for unlimited.',
+    askToConnectBadge: 'Ask-to-Connect',
+    updateBlockBadge: 'Update Block',
+    quotaBadge: 'Quota',
+    statusOn: 'ON',
+    defaultNewProfileName: 'New Network Profile',
+    guideServiceName: 'NetLockService',
+    guideWfpFiltersName: 'WFP Kernel Filters',
+    guideEtwMonitorName: 'ETW Traffic Monitor',
+    guideFilterUnit: 'filters',
+    guideBadgeFullActive: 'Full Enforcement Active',
+    guideBadgeAttention: 'Attention Needed',
+    guideBadgePaused: 'Blocking Paused',
+    coreSectionLabel: 'NETLOCK CORE',
+    wfpFiltersLabel: 'WFP Filters',
+    windivertShortLabel: 'WinDivert',
+    toggleFamilyLabel: 'Expand or collapse family details',
+    expandRowLabel: 'Expand details',
+    collapseRowLabel: 'Collapse details',
+    toggleRuleLabel: 'Toggle rule',
+  } satisfies Record<keyof typeof ar, string>;
+
+export const translations = { ar, en } as const;
+
+export type TranslationDict = Record<keyof typeof ar, string>;

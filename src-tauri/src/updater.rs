@@ -1,9 +1,32 @@
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
 pub const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/Ammar-AR7/NetLock/releases/latest";
+const TRUSTED_RELEASE_PAGE_FALLBACK: &str =
+    "https://github.com/Ammar-AR7/NetLock/releases/latest";
+
+static CACHED_RELEASE: OnceLock<Mutex<Option<UpdateCheckResult>>> = OnceLock::new();
+
+fn cached_release_slot() -> &'static Mutex<Option<UpdateCheckResult>> {
+    CACHED_RELEASE.get_or_init(|| Mutex::new(None))
+}
+
+fn store_cached_release(result: Option<UpdateCheckResult>) {
+    match cached_release_slot().lock() {
+        Ok(mut g) => *g = result,
+        Err(p) => *p.into_inner() = result,
+    }
+}
+
+fn load_cached_release() -> Option<UpdateCheckResult> {
+    match cached_release_slot().lock() {
+        Ok(g) => g.clone(),
+        Err(p) => p.into_inner().clone(),
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateCheckResult {
@@ -70,15 +93,109 @@ pub fn is_newer_version(latest: &str, current: &str) -> bool {
     }
 }
 
-fn is_trusted_github_https_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
+fn split_https_url(url: &str) -> Option<(String, &str)> {
+    if url.contains('\\') || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let rest = url.strip_prefix("https://")?;
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host_raw = if let Some((h, port)) = authority.rsplit_once(':') {
+        if port != "443" {
+            return None;
+        }
+        h
+    } else {
+        authority
+    };
+    if host_raw.is_empty() {
+        return None;
+    }
+    let tail = &rest[authority_end..];
+    let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
+    let path = &tail[..path_end];
+    if path.split('/').any(|seg| seg == "..") {
+        return None;
+    }
+    Some((host_raw.to_ascii_lowercase(), path))
+}
+
+fn is_trusted_github_api_url(url: &str) -> bool {
+    let Some((host, path)) = split_https_url(url) else {
         return false;
     };
-    let host = rest.split('/').next().unwrap_or("").to_ascii_lowercase();
-    host == "github.com"
-        || host == "api.github.com"
-        || host.ends_with(".github.com")
-        || host.ends_with(".githubusercontent.com")
+    host == "api.github.com"
+        && path.eq_ignore_ascii_case("/repos/Ammar-AR7/NetLock/releases/latest")
+}
+
+fn is_trusted_github_https_url(url: &str) -> bool {
+    let Some((host, path)) = split_https_url(url) else {
+        return false;
+    };
+    match host.as_str() {
+        "github.com" => {
+            let lower_path = path.to_ascii_lowercase();
+            lower_path.starts_with("/ammar-ar7/netlock/")
+        }
+        "objects.githubusercontent.com"
+        | "release-assets.githubusercontent.com"
+        | "github-releases.githubusercontent.com" => true,
+        _ => false,
+    }
+}
+
+fn resolve_verified_download<'a>(
+    cached: Option<&'a UpdateCheckResult>,
+    requested_url: &str,
+    caller_sha256: Option<&str>,
+) -> Result<String, String> {
+    if !is_trusted_github_https_url(requested_url) {
+        return Err(
+            "Untrusted download host or repository path: only official NetLock GitHub HTTPS releases are permitted"
+                .into(),
+        );
+    }
+
+    let cached_release = cached.ok_or_else(|| {
+        "No verified release check cached. Run check for updates before downloading.".to_string()
+    })?;
+
+    let cached_url = cached_release
+        .download_url
+        .as_deref()
+        .ok_or_else(|| "Cached release metadata does not contain a download URL.".to_string())?;
+
+    if cached_url != requested_url {
+        return Err(
+            "Requested update URL does not match the latest verified release metadata.".into(),
+        );
+    }
+
+    let trusted_sha = cached_release
+        .expected_sha256
+        .as_deref()
+        .and_then(normalize_sha256_digest)
+        .ok_or_else(|| {
+            "Update aborted: SHA-256 checksum is missing or invalid in the release metadata."
+                .to_string()
+        })?;
+
+    if let Some(provided_raw) = caller_sha256 {
+        let provided = normalize_sha256_digest(provided_raw).ok_or_else(|| {
+            "Update aborted: provided SHA-256 checksum format is invalid.".to_string()
+        })?;
+        if provided != trusted_sha {
+            return Err(
+                "Update aborted: provided SHA-256 checksum does not match verified release metadata."
+                    .into(),
+            );
+        }
+    }
+
+    Ok(trusted_sha)
 }
 
 fn normalize_sha256_digest(raw: &str) -> Option<String> {
@@ -141,15 +258,16 @@ mod winhttp {
     use std::ffi::c_void;
     use std::fs::File;
     use std::io::Write;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use sha2::{Digest, Sha256};
     use windows::core::{w, PCWSTR};
     use windows::Win32::Networking::WinHttp::{
         WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
-        WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-        WinHttpSendRequest, WinHttpSetTimeouts, URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-        WINHTTP_FLAG_SECURE, WINHTTP_INTERNET_SCHEME, WINHTTP_QUERY_CONTENT_LENGTH,
-        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+        WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpQueryOption, WinHttpReadData,
+        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts, URL_COMPONENTS,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_INTERNET_SCHEME,
+        WINHTTP_OPTION_URL, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_QUERY_FLAG_NUMBER64, WINHTTP_QUERY_STATUS_CODE,
     };
 
     const INTERNET_SCHEME_HTTPS: WINHTTP_INTERNET_SCHEME = WINHTTP_INTERNET_SCHEME(2);
@@ -161,6 +279,18 @@ mod winhttp {
                 unsafe {
                     let _ = WinHttpCloseHandle(self.0);
                 }
+            }
+        }
+    }
+
+    struct TempFileGuard {
+        path: PathBuf,
+        disarmed: bool,
+    }
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            if !self.disarmed {
+                let _ = std::fs::remove_file(&self.path);
             }
         }
     }
@@ -177,9 +307,9 @@ mod winhttp {
 
     fn crack_https_url(url: &str) -> Result<CrackedUrl, String> {
         let wide = to_wide(url);
-        let mut host_buf = vec![0u16; 256];
-        let mut path_buf = vec![0u16; 2048];
-        let mut extra_buf = vec![0u16; 512];
+        let mut host_buf = vec![0u16; 512];
+        let mut path_buf = vec![0u16; 4096];
+        let mut extra_buf = vec![0u16; 4096];
 
         let mut uc = URL_COMPONENTS {
             dwStructSize: std::mem::size_of::<URL_COMPONENTS>() as u32,
@@ -218,9 +348,43 @@ mod winhttp {
         })
     }
 
-    fn open_request(url: &str, accept_header: &str, timeout_ms: i32) -> Result<(WinHttpHandle, WinHttpHandle, WinHttpHandle), String> {
+    fn query_effective_url(req: *mut c_void) -> Result<String, String> {
+        let mut byte_len: u32 = 0;
+        let _ = unsafe { WinHttpQueryOption(req, WINHTTP_OPTION_URL, None, &mut byte_len) };
+        let cap_bytes = (byte_len as usize).max(8192).min(65_536);
+        let u16_len = (cap_bytes + 1) / 2;
+        let mut buf = vec![0u16; u16_len];
+        let mut actual_bytes = (buf.len() * 2) as u32;
+        unsafe {
+            WinHttpQueryOption(
+                req,
+                WINHTTP_OPTION_URL,
+                Some(buf.as_mut_ptr().cast::<c_void>()),
+                &mut actual_bytes,
+            )
+            .map_err(|e| format!("Failed verifying redirect URL: {e}"))?;
+        }
+        let chars = (actual_bytes as usize) / 2;
+        let slice = &buf[..chars.min(buf.len())];
+        let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        Ok(String::from_utf16_lossy(&slice[..end]))
+    }
+
+    fn open_request(
+        url: &str,
+        accept_header: &str,
+        timeout_ms: i32,
+        validate_url: fn(&str) -> bool,
+    ) -> Result<(WinHttpHandle, WinHttpHandle, WinHttpHandle), String> {
+        if !validate_url(url) {
+            return Err("Blocked untrusted update request URL".into());
+        }
         let parsed = crack_https_url(url)?;
-        let ua = to_wide("NetLock-Desktop/1.0 (Windows; +https://github.com/Ammar-AR7/NetLock)");
+        let ua = to_wide(concat!(
+            "NetLock-Desktop/",
+            env!("CARGO_PKG_VERSION"),
+            " (Windows; +https://github.com/Ammar-AR7/NetLock)"
+        ));
         let session = unsafe {
             WinHttpOpen(
                 PCWSTR(ua.as_ptr()),
@@ -280,6 +444,12 @@ mod winhttp {
                 .map_err(|e| format!("No HTTP response received: {e}"))?;
         }
 
+        // Re-validate final URL after any WinHTTP HTTP redirects before reading the body.
+        let effective_url = query_effective_url(req_g.0)?;
+        if !validate_url(&effective_url) {
+            return Err("Blocked untrusted redirect target during update request".into());
+        }
+
         let mut status_code: u32 = 0;
         let mut status_len: u32 = std::mem::size_of::<u32>() as u32;
         unsafe {
@@ -301,8 +471,9 @@ mod winhttp {
         Ok((session_g, connect_g, req_g))
     }
 
-    pub fn get_text(url: &str) -> Result<String, String> {
-        let (_s, _c, req) = open_request(url, "application/vnd.github+json", 15_000)?;
+    pub fn get_text(url: &str, validate_url: fn(&str) -> bool) -> Result<String, String> {
+        let (_s, _c, req) =
+            open_request(url, "application/vnd.github+json", 15_000, validate_url)?;
         let mut out = Vec::with_capacity(16 * 1024);
 
         loop {
@@ -342,6 +513,7 @@ mod winhttp {
         url: &str,
         dest: &Path,
         hint_total_bytes: u64,
+        validate_url: fn(&str) -> bool,
         mut on_progress: F,
     ) -> Result<(u64, String), String>
     where
@@ -351,31 +523,39 @@ mod winhttp {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create temp update dir: {e}"))?;
         }
-        let (_s, _c, req) = open_request(url, "application/octet-stream", 45_000)?;
+        let (_s, _c, req) =
+            open_request(url, "application/octet-stream", 45_000, validate_url)?;
 
-        let mut content_len: u32 = 0;
-        let mut len_size: u32 = std::mem::size_of::<u32>() as u32;
+        let mut content_len: u64 = 0;
+        let mut len_size: u32 = std::mem::size_of::<u64>() as u32;
         let queried = unsafe {
             WinHttpQueryHeaders(
                 req.0,
-                WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER64,
                 PCWSTR::null(),
-                Some((&mut content_len as *mut u32).cast::<c_void>()),
+                Some((&mut content_len as *mut u64).cast::<c_void>()),
                 &mut len_size,
                 std::ptr::null_mut(),
             )
             .is_ok()
         };
         let total_bytes = if queried && content_len > 0 {
-            u64::from(content_len)
+            content_len
         } else {
             hint_total_bytes
         };
 
-        let mut file = File::create(dest).map_err(|e| format!("Failed creating installer file: {e}"))?;
+        let mut file =
+            File::create(dest).map_err(|e| format!("Failed creating installer file: {e}"))?;
+        let mut guard = TempFileGuard {
+            path: dest.to_path_buf(),
+            disarmed: false,
+        };
         let mut hasher = Sha256::new();
         let mut downloaded: u64 = 0;
         let mut last_reported: u64 = 0;
+        let mut mz_buf = [0u8; 2];
+        let mut mz_len = 0usize;
         let mut buf = vec![0u8; 32 * 1024];
 
         on_progress(0, total_bytes);
@@ -404,8 +584,13 @@ mod winhttp {
                 break;
             }
             let slice = &buf[..read as usize];
-            if downloaded == 0 && (slice.len() < 2 || &slice[..2] != b"MZ") {
-                return Err("Downloaded payload is not a valid Windows executable".into());
+            if mz_len < 2 {
+                let take = (2 - mz_len).min(slice.len());
+                mz_buf[mz_len..mz_len + take].copy_from_slice(&slice[..take]);
+                mz_len += take;
+                if mz_len == 2 && &mz_buf != b"MZ" {
+                    return Err("Downloaded payload is not a valid Windows executable".into());
+                }
             }
             file.write_all(slice)
                 .map_err(|e| format!("Disk write error: {e}"))?;
@@ -418,14 +603,18 @@ mod winhttp {
             }
         }
 
+        if mz_len < 2 || &mz_buf != b"MZ" {
+            return Err("Downloaded payload is not a valid Windows executable".into());
+        }
+
         file.flush().map_err(|e| format!("Disk flush error: {e}"))?;
         drop(file);
 
         if downloaded < 512 * 1024 {
-            let _ = std::fs::remove_file(dest);
             return Err("Downloaded installer looks truncated or invalid".into());
         }
 
+        guard.disarmed = true;
         on_progress(downloaded, total_bytes.max(downloaded));
         let digest_hex = hex::encode(hasher.finalize());
         Ok((downloaded, digest_hex))
@@ -462,11 +651,18 @@ mod winhttp {
 
 #[cfg(target_os = "windows")]
 pub fn check_latest_release_sync() -> Result<UpdateCheckResult, String> {
-    let body = winhttp::get_text(GITHUB_LATEST_RELEASE_URL)?;
+    let body = winhttp::get_text(GITHUB_LATEST_RELEASE_URL, is_trusted_github_api_url)?;
     let release: GitHubRelease =
         serde_json::from_str(&body).map_err(|e| format!("Failed parsing GitHub release JSON: {e}"))?;
 
+    let safe_html_url = if is_trusted_github_https_url(&release.html_url) {
+        release.html_url
+    } else {
+        TRUSTED_RELEASE_PAGE_FALLBACK.to_string()
+    };
+
     if release.draft || release.prerelease {
+        store_cached_release(None);
         return Ok(UpdateCheckResult {
             current_version: env!("CARGO_PKG_VERSION").to_string(),
             latest_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -474,7 +670,7 @@ pub fn check_latest_release_sync() -> Result<UpdateCheckResult, String> {
             release_title: release.name.unwrap_or_else(|| release.tag_name.clone()),
             release_notes: release.body.unwrap_or_default(),
             published_at: release.published_at,
-            html_url: release.html_url,
+            html_url: safe_html_url,
             asset_name: None,
             download_url: None,
             asset_size_bytes: None,
@@ -485,7 +681,8 @@ pub fn check_latest_release_sync() -> Result<UpdateCheckResult, String> {
     let current = env!("CARGO_PKG_VERSION");
     let latest_clean = release.tag_name.trim().trim_start_matches(['v', 'V']).to_string();
     let update_available = is_newer_version(&latest_clean, current);
-    let exe_asset = pick_installer_asset(&release.assets);
+    let exe_asset =
+        pick_installer_asset(&release.assets).filter(|a| is_trusted_github_https_url(&a.browser_download_url));
 
     let mut expected_sha256 = exe_asset
         .and_then(|a| a.digest.as_deref())
@@ -495,7 +692,9 @@ pub fn check_latest_release_sync() -> Result<UpdateCheckResult, String> {
         if let Some(asset) = exe_asset {
             if let Some(sum_asset) = pick_checksum_asset(&release.assets, &asset.name) {
                 if is_trusted_github_https_url(&sum_asset.browser_download_url) {
-                    if let Ok(sum_text) = winhttp::get_text(&sum_asset.browser_download_url) {
+                    if let Ok(sum_text) =
+                        winhttp::get_text(&sum_asset.browser_download_url, is_trusted_github_https_url)
+                    {
                         expected_sha256 = normalize_sha256_digest(&sum_text);
                     }
                 }
@@ -503,19 +702,27 @@ pub fn check_latest_release_sync() -> Result<UpdateCheckResult, String> {
         }
     }
 
-    Ok(UpdateCheckResult {
+    let result = UpdateCheckResult {
         current_version: current.to_string(),
         latest_version: latest_clean,
         update_available,
         release_title: release.name.unwrap_or_else(|| release.tag_name.clone()),
         release_notes: release.body.unwrap_or_default(),
         published_at: release.published_at,
-        html_url: release.html_url,
+        html_url: safe_html_url,
         asset_name: exe_asset.map(|a| a.name.clone()),
         download_url: exe_asset.map(|a| a.browser_download_url.clone()),
         asset_size_bytes: exe_asset.map(|a| a.size),
         expected_sha256,
-    })
+    };
+
+    if result.download_url.is_some() {
+        store_cached_release(Some(result.clone()));
+    } else {
+        store_cached_release(None);
+    }
+
+    Ok(result)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -531,9 +738,11 @@ pub fn download_and_launch_update_sync(
     expected_sha256: Option<&str>,
     hint_size: u64,
 ) -> Result<PathBuf, String> {
-    if !is_trusted_github_https_url(download_url) {
-        return Err("Untrusted download host: only official GitHub HTTPS release URLs are permitted".into());
-    }
+    let cached = load_cached_release();
+    let trusted_sha256 = resolve_verified_download(cached.as_ref(), download_url, expected_sha256)
+        .inspect_err(|err| {
+            emit_progress(app, "error", 0, 0, Some(err.clone()));
+        })?;
 
     let safe_ver: String = version
         .chars()
@@ -543,36 +752,48 @@ pub fn download_and_launch_update_sync(
         "NetLock_{}_Setup.exe",
         if safe_ver.is_empty() { "update" } else { &safe_ver }
     );
-    let dest = std::env::temp_dir().join("NetLock").join("updates").join(file_name);
+    let dest = std::env::temp_dir()
+        .join("NetLock")
+        .join("updates")
+        .join(file_name);
 
-    emit_progress(app, "downloading", 0, hint_size, None);
+    let effective_hint = cached
+        .as_ref()
+        .and_then(|c| c.asset_size_bytes)
+        .filter(|&s| s > 0)
+        .unwrap_or(hint_size);
 
-    let (bytes_written, actual_sha256) =
-        winhttp::download_file_sha256(download_url, &dest, hint_size, |done, total| {
+    emit_progress(app, "downloading", 0, effective_hint, None);
+
+    let (bytes_written, actual_sha256) = winhttp::download_file_sha256(
+        download_url,
+        &dest,
+        effective_hint,
+        is_trusted_github_https_url,
+        |done, total| {
             emit_progress(app, "downloading", done, total, None);
-        })
-        .inspect_err(|err| {
-            emit_progress(app, "error", 0, 0, Some(err.clone()));
-        })?;
+        },
+    )
+    .inspect_err(|err| {
+        let _ = std::fs::remove_file(&dest);
+        emit_progress(app, "error", 0, 0, Some(err.clone()));
+    })?;
 
     emit_progress(app, "verifying", bytes_written, bytes_written, None);
 
-    if let Some(expected_raw) = expected_sha256 {
-        if let Some(expected_hex) = normalize_sha256_digest(expected_raw) {
-            if actual_sha256 != expected_hex {
-                let _ = std::fs::remove_file(&dest);
-                let msg = format!(
-                    "SHA-256 verification failed (expected {}, got {})",
-                    expected_hex, actual_sha256
-                );
-                emit_progress(app, "error", 0, 0, Some(msg.clone()));
-                return Err(msg);
-            }
-        }
+    if actual_sha256 != trusted_sha256 {
+        let _ = std::fs::remove_file(&dest);
+        let msg = format!(
+            "SHA-256 verification failed (expected {}, got {})",
+            trusted_sha256, actual_sha256
+        );
+        emit_progress(app, "error", 0, 0, Some(msg.clone()));
+        return Err(msg);
     }
 
     emit_progress(app, "launching", bytes_written, bytes_written, None);
     winhttp::shell_execute_installer(&dest).inspect_err(|err| {
+        let _ = std::fs::remove_file(&dest);
         emit_progress(app, "error", 0, 0, Some(err.clone()));
     })?;
 
@@ -596,23 +817,43 @@ mod tests {
 
     #[test]
     fn parses_and_compares_semver_cleanly() {
-        assert_eq!(parse_semver("v1.0.4"), Some((1, 0, 4)));
-        assert_eq!(parse_semver("1.2.10-beta.1"), Some((1, 2, 10)));
-        assert!(is_newer_version("v1.0.4", "1.0.3"));
-        assert!(is_newer_version("1.1.0", "1.0.9"));
-        assert!(!is_newer_version("1.0.3", "1.0.3"));
-        assert!(!is_newer_version("1.0.2", "1.0.3"));
+        assert_eq!(parse_semver("v2.0.0"), Some((2, 0, 0)));
+        assert_eq!(parse_semver("2.1.10-beta.1"), Some((2, 1, 10)));
+        assert!(is_newer_version("v2.0.0", "1.0.4"));
+        assert!(is_newer_version("2.1.0", "2.0.9"));
+        assert!(!is_newer_version("2.0.0", "2.0.0"));
+        assert!(!is_newer_version("1.9.9", "2.0.0"));
     }
 
     #[test]
-    fn validates_trusted_github_urls_and_sha256() {
+    fn validates_strict_github_allowlist_and_sha256() {
+        assert!(is_trusted_github_api_url(GITHUB_LATEST_RELEASE_URL));
+        assert!(!is_trusted_github_api_url(
+            "https://api.github.com/repos/other/repo/releases/latest"
+        ));
+
         assert!(is_trusted_github_https_url(
-            "https://github.com/Ammar-AR7/NetLock/releases/download/v1.0.4/NetLock_Setup.exe"
+            "https://github.com/Ammar-AR7/NetLock/releases/download/v2.0.0/NetLock_Setup.exe"
         ));
         assert!(is_trusted_github_https_url(
             "https://objects.githubusercontent.com/github-production-release-asset/123"
         ));
-        assert!(!is_trusted_github_https_url("http://github.com/Ammar-AR7/NetLock"));
+        assert!(is_trusted_github_https_url(
+            "https://release-assets.githubusercontent.com/github-production-release-asset/456"
+        ));
+        assert!(is_trusted_github_https_url(
+            "https://github-releases.githubusercontent.com/789/NetLock_Setup.exe"
+        ));
+
+        assert!(!is_trusted_github_https_url("http://github.com/Ammar-AR7/NetLock/releases/download/v2.0.0/a.exe"));
+        assert!(!is_trusted_github_https_url("https://github.com/evil/repo/releases/download/v2.0.0/a.exe"));
+        assert!(!is_trusted_github_https_url("https://github.com@evil.com/Ammar-AR7/NetLock/a.exe"));
+        assert!(!is_trusted_github_https_url("https://github.com\\evil.com/Ammar-AR7/NetLock/a.exe"));
+        assert!(!is_trusted_github_https_url("https://github.com?evil=1"));
+        assert!(!is_trusted_github_https_url("https://github.com#evil"));
+        assert!(!is_trusted_github_https_url("https://github.com:8443/Ammar-AR7/NetLock/a.exe"));
+        assert!(!is_trusted_github_https_url("https://github.com/Ammar-AR7/NetLock/../other/a.exe"));
+        assert!(!is_trusted_github_https_url("https://evil.githubusercontent.com/a.exe"));
         assert!(!is_trusted_github_https_url("https://evil-example.com/NetLock.exe"));
 
         let hash = "sha256:3D832EAC6ADC0277789BF74DC7B79FF373659D67AFD07456625D728FD05EBCB5";
@@ -621,5 +862,61 @@ mod tests {
             Some("3d832eac6adc0277789bf74dc7b79ff373659d67afd07456625d728fd05ebcb5")
         );
         assert_eq!(normalize_sha256_digest("short"), None);
+    }
+
+    #[test]
+    fn fails_closed_when_cached_release_or_sha256_missing_or_mismatched() {
+        let valid_url =
+            "https://github.com/Ammar-AR7/NetLock/releases/download/v2.0.0/NetLock_Setup.exe";
+        let valid_sha = "3d832eac6adc0277789bf74dc7b79ff373659d67afd07456625d728fd05ebcb5";
+
+        // No cached release
+        assert!(resolve_verified_download(None, valid_url, Some(valid_sha)).is_err());
+
+        // Cached release missing SHA-256 -> fail closed
+        let no_sha = UpdateCheckResult {
+            current_version: "1.0.4".into(),
+            latest_version: "2.0.0".into(),
+            update_available: true,
+            release_title: "v2.0.0".into(),
+            release_notes: String::new(),
+            published_at: None,
+            html_url: TRUSTED_RELEASE_PAGE_FALLBACK.into(),
+            asset_name: Some("NetLock_Setup.exe".into()),
+            download_url: Some(valid_url.into()),
+            asset_size_bytes: Some(1_000_000),
+            expected_sha256: None,
+        };
+        assert!(resolve_verified_download(Some(&no_sha), valid_url, Some(valid_sha)).is_err());
+
+        // Valid cached release matches URL and hash
+        let with_sha = UpdateCheckResult {
+            expected_sha256: Some(valid_sha.into()),
+            ..no_sha
+        };
+        assert_eq!(
+            resolve_verified_download(Some(&with_sha), valid_url, None).ok().as_deref(),
+            Some(valid_sha)
+        );
+        assert_eq!(
+            resolve_verified_download(Some(&with_sha), valid_url, Some(valid_sha))
+                .ok()
+                .as_deref(),
+            Some(valid_sha)
+        );
+
+        // Mismatched hash or URL rejected
+        assert!(resolve_verified_download(
+            Some(&with_sha),
+            valid_url,
+            Some("0000000000000000000000000000000000000000000000000000000000000000")
+        )
+        .is_err());
+        assert!(resolve_verified_download(
+            Some(&with_sha),
+            "https://github.com/Ammar-AR7/NetLock/releases/download/v2.0.0/other.exe",
+            Some(valid_sha)
+        )
+        .is_err());
     }
 }

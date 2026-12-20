@@ -5,7 +5,7 @@
   <p>جدار حماية ذكي لويندوز، وحارس استهلاك الشبكة وإدارة التبعيات بالوقت الحقيقي</p>
 
   <p>
-    <a href="https://github.com/Ammar-AR7/NetLock/releases/tag/v1.0.4"><img src="https://img.shields.io/badge/Release-v1.0.4-10B981?style=for-the-badge" alt="Release v1.0.4" /></a>
+    <a href="https://github.com/Ammar-AR7/NetLock/releases/tag/v2.0.0"><img src="https://img.shields.io/badge/Release-v2.0.0-10B981?style=for-the-badge" alt="Release v2.0.0" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0EA5E9?style=for-the-badge" alt="Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/Engine-Rust%20%2B%20WFP%20%2B%20ETW%20%2B%20WinDivert-F97316?style=for-the-badge" alt="Rust WFP ETW WinDivert" />
     <img src="https://img.shields.io/badge/UI-Tauri%20v2%20%2B%20React%20%2B%20TypeScript-6366F1?style=for-the-badge" alt="Tauri v2 React" />
@@ -13,7 +13,7 @@
   </p>
 
   <p>
-    <a href="#-download--quick-start">Download v1.0.4</a> •
+    <a href="#-download--quick-start">Download v2.0.0</a> •
     <a href="#-key-features">Features</a> •
     <a href="#-how-to-use">How to Use</a> •
     <a href="#-architecture">Architecture</a> •
@@ -34,6 +34,17 @@
 Most desktop firewalls either overwhelm you with raw socket tables, break when a system-wide VPN (`Cloudflare WARP`, WireGuard, OpenVPN) is enabled, or lose track of child tools (`language_server.exe`, `node.exe`, updaters, WebView hosts) spawned by modern apps.
 
 **NetLock** combines a lightweight **Rust Windows Service** operating directly on the **Windows Filtering Platform (WFP)** with a crisp **Tauri v2 + React** desktop console — giving you instant visibility, pre-VPN enforcement, smart parent-child inheritance, and per-app bandwidth shaping with near-zero idle footprint.
+
+---
+
+## ✨ What's New in v2.0.0
+
+- **Lazy Loading & Lighter Engine**
+  - Route-level code splitting, lightweight `get_snapshot_lite` startup, micro-batched on-demand icon loading, progressive row rendering (`IntersectionObserver`), and isolated per-row telemetry selectors keep startup instant and eliminate 1-second full-UI re-renders.
+- **Native Win32 Taskbar Traffic Monitor Widget**
+  - Ultra-light pure Win32 taskbar overlay (**&lt;1 MB RAM, 0 WebView2 overhead**) docked next to the system tray clock, showing live `↑ / ↓` speeds and optional **Today / Session / Month** totals. Supports drag repositioning, right-click metric menu, and double-click to open Analytics — auto-adapts to Windows light/dark taskbar themes and auto-hides in fullscreen.
+- **Instant New-App-Installed Notifications with Open Folder**
+  - Fast, low-CPU background detection checks Registry Uninstall, Start Menu shortcuts, and WindowsApps after boot and pops up an instant **New App Installed** alert with the full executable path, **Copy Path**, and **Open Folder** buttons (also available on regular Ask-to-Connect alerts) so you can inspect and allow/block immediately.
 
 ---
 
@@ -62,7 +73,7 @@ Most desktop firewalls either overwhelm you with raw socket tables, break when a
 
 ## 📥 Download & Quick Start
 
-1. Download **`NetLock_Setup.exe`** (`NetLock_1.0.4_x64-setup.exe`) from the [**v1.0.4 Release Page**](https://github.com/Ammar-AR7/NetLock/releases/tag/v1.0.4).
+1. Download **`NetLock_Setup.exe`** (`NetLock_2.0.0_x64-setup.exe`) from the [**v2.0.0 Release Page**](https://github.com/Ammar-AR7/NetLock/releases/tag/v2.0.0).
 2. Run the installer (UAC Administrator prompt required once to register and start `NetLockService` + `WinDivert` driver cleanly).
 3. Launch **NetLock** from the Start Menu or System Tray.
 
@@ -128,6 +139,10 @@ npx tauri build --ignore-version-mismatches -- --target-dir target-stage
 
 **NetLock** هو جدار حماية ذكي ومتكامل لنظام ويندوز (10/11 64-bit) مبني بلغة **Rust** و **Tauri v2 + React**؛ يتيح لك التحكم الكامل في وصول التطبيقات للإنترنت، ومراقبة الاستهلاك اللحظي والتاريخي، وتحديد سرعة التحميل والرفع لكل برنامج بدقة عالية:
 
+* **جديد الإصدار v2.0.0:**
+  * **تحميل كسول ومحرك أخف بكثير:** تقسيم صفحات الواجهة برمجياً (`React.lazy`)، وجلب خفيف عند التشغيل (`get_snapshot_lite`)، وتحميل الأيقونات عند الظهور فقط، مع عزل تحديثات السرعة لمنع إعادة رسم الواجهة كل ثانية.
+  * **مراقب السرعة الأصلي على شريط المهام (Win32):** مؤشر خفيف جداً (**أقل من 1 MB RAM**) بجانب الساعة يعرض سرعة الرفع والتنزيل مع إجمالي **اليوم / الجلسة / الشهر**، ويدعم السحب وتغيير المقياس بالزر الأيمن والنقر المزدوج لفتح التحليلات.
+  * **تنبيه فوري عند تثبيت برنامج جديد مع زر فتح المجلد:** يرصد البرامج المثبتة حديثاً ويعرض مسارها الكامل مع أزرار **فتح المجلد** و**نسخ المسار** (متاح أيضاً في تنبيهات `Ask-to-Connect`) للتحقق والسماح أو الحظر فوراً.
 * **حماية ما قبل الـ VPN:** يعمل مباشرة عبر **Windows Filtering Platform (WFP)** قبل تغليف النفق، ما يمنع أي تطبيق محظور من تسريب الاتصال حتى عند تشغيل VPN أو Cloudflare WARP.
 * **فهم ذكي للأبناء والمشغلات المشتركة:** يعرض كل برنامج مع أدواته التابعة له ويرث لها الصلاحية تلقائياً، ويفصل تطبيقات المتجر (مثل Unigram) وخدمات النظام والشركات بوضوح دون تداخل.
 * **أوضاع حماية مرنة لكل شبكة:** يمكنك ربط كل شبكة Wi-Fi (حسب اسم الشبكة `SSID`) بوضعها الخاص وحصة بيانات يومية أو شهرية مع تنبيه **(قطع / إكمال)**.

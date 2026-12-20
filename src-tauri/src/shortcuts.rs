@@ -160,6 +160,7 @@ mod win_hotkeys {
     struct HotkeyWorkerHandle {
         thread_id: u32,
         cmd_tx: mpsc::Sender<WorkerCmd>,
+        join: Option<std::thread::JoinHandle<()>>,
     }
 
     static WORKER: OnceLock<Mutex<Option<HotkeyWorkerHandle>>> = OnceLock::new();
@@ -253,7 +254,7 @@ mod win_hotkeys {
             ID_TOGGLE_UNBLOCK_ALL => {
                 let (current_mode, _) = tray_state.current_mode_and_update_block();
                 let next_mode = if current_mode == FirewallMode::Paused {
-                    FirewallMode::WhitelistGuard
+                    tray_state.current_last_active_mode()
                 } else {
                     FirewallMode::Paused
                 };
@@ -261,7 +262,7 @@ mod win_hotkeys {
                 let tray_c = tray_state.clone();
                 tauri::async_runtime::spawn(async move {
                     if let Ok(IpcResponse::FirewallState(fw)) =
-                        ipc_client::send_rpc(IpcRequest::SetFirewallMode { mode: next_mode }, 6000)
+                        ipc_client::send_rpc(IpcRequest::SetFirewallMode { mode: next_mode }, 15_000)
                             .await
                     {
                         tray_c.update_mode(&app_h, fw.firewall_mode);
@@ -292,7 +293,7 @@ mod win_hotkeys {
                         IpcRequest::SetUpdateBlock {
                             enabled: next_enabled,
                         },
-                        6000,
+                        15_000,
                     )
                     .await
                     {
@@ -325,7 +326,7 @@ mod win_hotkeys {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<u32>(1);
 
-        let _ = std::thread::Builder::new()
+        let join_res = std::thread::Builder::new()
             .name("netlock-global-hotkeys".into())
             .spawn(move || unsafe {
                 let mut msg = MSG::default();
@@ -334,7 +335,11 @@ mod win_hotkeys {
                 let _ = apply_on_thread(&initial);
                 let _ = ready_tx.send(tid);
 
-                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                loop {
+                    let ret = GetMessageW(&mut msg, None, 0, 0);
+                    if ret.0 <= 0 {
+                        break;
+                    }
                     if msg.message == WM_HOTKEY {
                         handle_hotkey_pressed(&app, &tray_state, msg.wParam.0 as i32);
                     } else if msg.message == WM_RELOAD_HOTKEYS {
@@ -350,9 +355,17 @@ mod win_hotkeys {
                 let _ = UnregisterHotKey(None, ID_TOGGLE_UPDATE_BLOCK);
             });
 
-        if let Ok(thread_id) = ready_rx.recv() {
-            if let Ok(mut g) = cell.lock() {
-                *g = Some(HotkeyWorkerHandle { thread_id, cmd_tx });
+        if let Ok(join_handle) = join_res {
+            if let Ok(thread_id) = ready_rx.recv() {
+                if let Ok(mut g) = cell.lock() {
+                    *g = Some(HotkeyWorkerHandle {
+                        thread_id,
+                        cmd_tx,
+                        join: Some(join_handle),
+                    });
+                }
+            } else {
+                let _ = join_handle.join();
             }
         }
     }
@@ -391,13 +404,16 @@ mod win_hotkeys {
     }
 
     pub fn shutdown() {
-        if let Some(cell) = WORKER.get() {
-            if let Ok(mut guard) = cell.lock() {
-                if let Some(handle) = guard.take() {
-                    unsafe {
-                        let _ = PostThreadMessageW(handle.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
-                    }
-                }
+        let handle = WORKER.get().and_then(|cell| match cell.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(p) => p.into_inner().take(),
+        });
+        if let Some(mut h) = handle {
+            unsafe {
+                let _ = PostThreadMessageW(h.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+            if let Some(join) = h.join.take() {
+                let _ = join.join();
             }
         }
     }

@@ -173,9 +173,12 @@ where
             first = false;
             ServerOptions::new()
                 .first_pipe_instance(true)
+                .reject_remote_clients(true)
                 .create(&pipe_name)
         } else {
-            ServerOptions::new().create(&pipe_name)
+            ServerOptions::new()
+                .reject_remote_clients(true)
+                .create(&pipe_name)
         };
 
         let mut pipe = match server {
@@ -193,7 +196,9 @@ where
         let cb_clone = cb.clone();
         tauri::async_runtime::spawn(async move {
             let mut buf = [0u8; 64];
-            if let Ok(n) = pipe.read(&mut buf).await {
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_secs(2), pipe.read(&mut buf)).await
+            {
                 if n > 0 {
                     let msg = String::from_utf8_lossy(&buf[..n]);
                     if msg.trim().eq_ignore_ascii_case("SHOW") {

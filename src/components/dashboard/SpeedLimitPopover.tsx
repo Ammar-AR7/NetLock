@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Gauge, X } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
@@ -26,19 +26,65 @@ export const SpeedLimitEditorModal: React.FC<SpeedLimitEditorModalProps> = ({
   const [dl, setDl] = useState<string>(initialRule.download_kbps ? String(initialRule.download_kbps) : '');
   const [ul, setUl] = useState<string>(initialRule.upload_kbps ? String(initialRule.upload_kbps) : '');
   const [priority, setPriority] = useState<TrafficPriority>(initialRule.priority);
+  const [validationError, setValidationError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setDl(initialRule.download_kbps ? String(initialRule.download_kbps) : '');
+    setUl(initialRule.upload_kbps ? String(initialRule.upload_kbps) : '');
+    setPriority(initialRule.priority);
+    setValidationError(null);
+  }, [open, initialRule.download_kbps, initialRule.upload_kbps, initialRule.priority]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, busy, onClose]);
 
   if (!open) return null;
 
-  const parseCap = (val: string): number | null => {
-    const n = Number(val);
-    if (!Number.isFinite(n) || n <= 0) return null;
-    return Math.round(n);
+  const parseCap = (val: string): { ok: true; value: number | null } | { ok: false } => {
+    const trimmed = val.trim();
+    if (!trimmed) return { ok: true, value: null };
+    const n = Number(trimmed);
+    if (!Number.isFinite(n) || n < 0) return { ok: false };
+    return { ok: true, value: n === 0 ? null : Math.round(n) };
+  };
+
+  const handleApply = () => {
+    const parsedDl = parseCap(dl);
+    const parsedUl = parseCap(ul);
+    if (!parsedDl.ok || !parsedUl.ok) {
+      setValidationError(t.invalidSpeedLimitError);
+      return;
+    }
+    setValidationError(null);
+    onSave({
+      download_kbps: parsedDl.value,
+      upload_kbps: parsedUl.value,
+      priority,
+    });
   };
 
   const presets = [128, 512, 1024, 5120];
+  const dlSliderVal = Number.isFinite(Number(dl)) ? Math.max(0, Math.min(20480, Number(dl))) : 0;
+  const ulSliderVal = Number.isFinite(Number(ul)) ? Math.max(0, Math.min(20480, Number(ul))) : 0;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+    <div
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !busy) {
+          onClose();
+        }
+      }}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
+    >
       <div
         role="dialog"
         aria-modal="true"
@@ -56,8 +102,10 @@ export const SpeedLimitEditorModal: React.FC<SpeedLimitEditorModalProps> = ({
           </div>
           <button
             type="button"
+            aria-label={t.closeLabel}
+            disabled={busy}
             onClick={onClose}
-            className="p-1.5 rounded-lg text-[var(--muted-text)] hover:text-[var(--foreground)] hover:bg-slate-500/10"
+            className="p-1.5 rounded-lg text-[var(--muted-text)] hover:text-[var(--foreground)] hover:bg-slate-500/10 disabled:opacity-50"
           >
             <X className="w-4 h-4" />
           </button>
@@ -72,7 +120,10 @@ export const SpeedLimitEditorModal: React.FC<SpeedLimitEditorModalProps> = ({
               min={0}
               placeholder={t.unlimited}
               value={dl}
-              onChange={(e) => setDl(e.target.value)}
+              onChange={(e) => {
+                setDl(e.target.value);
+                setValidationError(null);
+              }}
             />
             <input
               dir="ltr"
@@ -80,8 +131,11 @@ export const SpeedLimitEditorModal: React.FC<SpeedLimitEditorModalProps> = ({
               min={0}
               max={20480}
               step={64}
-              value={Number(dl) || 0}
-              onChange={(e) => setDl(Number(e.target.value) > 0 ? e.target.value : '')}
+              value={dlSliderVal}
+              onChange={(e) => {
+                setDl(Number(e.target.value) > 0 ? e.target.value : '');
+                setValidationError(null);
+              }}
               className="w-full mt-2 accent-[var(--primary-color)]"
             />
             <div className="flex flex-wrap gap-1.5 mt-1.5">
@@ -89,7 +143,10 @@ export const SpeedLimitEditorModal: React.FC<SpeedLimitEditorModalProps> = ({
                 <button
                   key={p}
                   type="button"
-                  onClick={() => setDl(String(p))}
+                  onClick={() => {
+                    setDl(String(p));
+                    setValidationError(null);
+                  }}
                   className="px-2 py-0.5 rounded-lg text-[11px] font-mono border border-[var(--surface-border)] hover:bg-slate-500/10"
                 >
                   {p >= 1024 ? `${p / 1024} MB/s` : `${p} KB/s`}
@@ -106,7 +163,10 @@ export const SpeedLimitEditorModal: React.FC<SpeedLimitEditorModalProps> = ({
               min={0}
               placeholder={t.unlimited}
               value={ul}
-              onChange={(e) => setUl(e.target.value)}
+              onChange={(e) => {
+                setUl(e.target.value);
+                setValidationError(null);
+              }}
             />
             <input
               dir="ltr"
@@ -114,8 +174,11 @@ export const SpeedLimitEditorModal: React.FC<SpeedLimitEditorModalProps> = ({
               min={0}
               max={20480}
               step={64}
-              value={Number(ul) || 0}
-              onChange={(e) => setUl(Number(e.target.value) > 0 ? e.target.value : '')}
+              value={ulSliderVal}
+              onChange={(e) => {
+                setUl(Number(e.target.value) > 0 ? e.target.value : '');
+                setValidationError(null);
+              }}
               className="w-full mt-2 accent-[var(--primary-color)]"
             />
           </div>
@@ -147,18 +210,23 @@ export const SpeedLimitEditorModal: React.FC<SpeedLimitEditorModalProps> = ({
           </div>
         </div>
 
+        {validationError && (
+          <p className="text-xs font-semibold text-rose-500">{validationError}</p>
+        )}
+
         <div className="flex items-center justify-between gap-2 pt-2">
           <Button
             variant="ghost"
             size="sm"
             disabled={busy}
-            onClick={() =>
+            onClick={() => {
+              setValidationError(null);
               onSave({
                 download_kbps: null,
                 upload_kbps: null,
                 priority: 'normal',
-              })
-            }
+              });
+            }}
           >
             {t.clearLimit}
           </Button>
@@ -170,13 +238,7 @@ export const SpeedLimitEditorModal: React.FC<SpeedLimitEditorModalProps> = ({
               variant="primary"
               size="sm"
               disabled={busy}
-              onClick={() =>
-                onSave({
-                  download_kbps: parseCap(dl),
-                  upload_kbps: parseCap(ul),
-                  priority,
-                })
-              }
+              onClick={handleApply}
             >
               {t.applyLimit}
             </Button>

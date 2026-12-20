@@ -1,7 +1,8 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { open as openFileDialog } from '@tauri-apps/plugin-dialog';
 import {
   Activity,
+  ArrowDownUp,
   ChevronDown,
   ChevronUp,
   FolderPlus,
@@ -31,9 +32,7 @@ import {
 } from '@/core/query/useNetLockData';
 import { useTelemetryStore } from '@/core/store/useTelemetryStore';
 import { formatBytes, formatSpeedBps } from '@/core/utils/format';
-import type { AppFamily, AppPeriodUsage, AppTrafficStats, UsageSummaryPayload } from '@/types/ipc';
-
-const EMPTY_TELEMETRY_APPS: AppTrafficStats[] = [];
+import type { AppFamily, AppPeriodUsage, UsageSummaryPayload } from '@/types/ipc';
 
 type AppFilter = 'all' | 'running' | 'allowed' | 'blocked' | 'limited';
 
@@ -97,7 +96,7 @@ const DashboardTrafficKpiCards: React.FC<DashboardTrafficKpiCardsProps> = ({
           </div>
         </div>
         <div className="w-10 h-10 rounded-xl bg-orange-500/15 text-orange-500 flex items-center justify-center shrink-0">
-          <FolderPlus className="w-5 h-5" />
+          <ArrowDownUp className="w-5 h-5" />
         </div>
       </Card>
     </>
@@ -119,14 +118,33 @@ export const DashboardPage: React.FC = () => {
   const [manualInputOpen, setManualInputOpen] = useState(false);
   const [manualPath, setManualPath] = useState('');
   const [timeRange, setTimeRange] = useState<TimeRangeSelection>(createDefaultTimeRange);
+  const [nowTick, setNowTick] = useState(() => Date.now());
   const [inspectingFamily, setInspectingFamily] = useState<AppFamily | null>(null);
-  const liveTelemetryApps = useTelemetryStore((s) =>
-    filter === 'running' ? s.apps : EMPTY_TELEMETRY_APPS
-  );
+
+  useEffect(() => {
+    if (timeRange.preset === 'custom') return;
+    const interval = window.setInterval(() => {
+      setNowTick(Date.now());
+    }, 30_000);
+    return () => window.clearInterval(interval);
+  }, [timeRange.preset]);
+
+  // Primitive key avoids re-rendering DashboardPage every 1s unless active app set changes.
+  const activeLiveIdsKey = useTelemetryStore((s) => {
+    if (filter !== 'running') return '';
+    const ids: string[] = [];
+    for (const st of s.apps) {
+      if (st.active_connections > 0 || st.upload_bps > 0 || st.download_bps > 0) {
+        ids.push(st.app_id);
+      }
+    }
+    ids.sort();
+    return ids.join('\0');
+  });
 
   const resolvedWindow = useMemo(
-    () => resolveTimeRangeWindow(timeRange, language),
-    [timeRange, language]
+    () => resolveTimeRangeWindow(timeRange, language, nowTick),
+    [timeRange, language, nowTick]
   );
 
   const usageSummaryQuery = useUsageSummaryQuery(
@@ -151,11 +169,9 @@ export const DashboardPage: React.FC = () => {
   // Build active app IDs from live telemetry (when Running filter is active) and snapshot traffic stats.
   const activeLiveAppIds = useMemo(() => {
     const ids = new Set<string>();
-    if (filter === 'running') {
-      for (const st of liveTelemetryApps) {
-        if (st.active_connections > 0 || st.upload_bps > 0 || st.download_bps > 0) {
-          ids.add(st.app_id);
-        }
+    if (filter === 'running' && activeLiveIdsKey) {
+      for (const id of activeLiveIdsKey.split('\0')) {
+        if (id) ids.add(id);
       }
     }
     for (const st of snapshotTrafficStats ?? []) {
@@ -170,7 +186,7 @@ export const DashboardPage: React.FC = () => {
       }
     }
     return ids;
-  }, [filter, liveTelemetryApps, snapshotTrafficStats]);
+  }, [filter, activeLiveIdsKey, snapshotTrafficStats]);
 
   const ruleCounts = useMemo(() => {
     let allowed = 0;

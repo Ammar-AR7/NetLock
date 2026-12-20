@@ -17,7 +17,9 @@ use windows::Win32::NetworkManagement::WiFi::{
 };
 use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6};
 
-use crate::win_utils::{from_pwstr, from_wide_slice};
+use crate::win_utils::{
+    aligned_buffer_capacity_bytes, aligned_buffer_resize, aligned_byte_buffer, from_pwstr,
+};
 
 #[derive(Debug, Clone)]
 pub struct AdapterCounters {
@@ -119,6 +121,12 @@ pub fn is_virtual_adapter_fields(
         || combined.contains("teredo")
         || combined.contains("6to4")
         || combined.contains("isatap")
+        || combined.contains("tailscale")
+        || combined.contains("zerotier")
+        || combined.contains("nordlynx")
+        || combined.contains("docker")
+        || combined.contains("wsl")
+        || combined.contains("wan miniport")
 }
 
 /// Returns true if an adapter represents a virtual switch, hypervisor bridge, Wi-Fi Direct, Bluetooth, or VPN/tunnel interface.
@@ -202,35 +210,50 @@ pub fn pick_primary_adapter(networks: &[ActiveNetworkInfo]) -> Option<&ActiveNet
         .max_by_key(|n| adapter_priority_score(n))
 }
 
+fn has_vpn_driver_token(text: &str) -> bool {
+    text.contains("warp")
+        || text.contains("cloudflare")
+        || text.contains("wintun")
+        || text.contains("wireguard")
+        || text.contains("tap-windows")
+        || text.contains("openvpn")
+        || text.contains("tailscale")
+        || text.contains("zerotier")
+        || text.contains("nordlynx")
+        || text.contains("vpn")
+        || text.contains("tunnel")
+        || text.contains("wan miniport")
+}
+
 /// Classifies an interface using IANA ifType and adapter description/friendly name.
 pub fn classify_adapter(if_type: u32, description: &str, friendly: &str) -> (NetworkAdapterKind, bool) {
     let lower_desc = description.to_ascii_lowercase();
     let lower_name = friendly.to_ascii_lowercase();
-    let combined = format!("{lower_desc} {lower_name}");
-
-    let is_vpn = combined.contains("warp")
-        || combined.contains("cloudflare")
-        || combined.contains("wintun")
-        || combined.contains("wireguard")
-        || combined.contains("tap-windows")
-        || combined.contains("openvpn")
-        || combined.contains("vpn")
-        || combined.contains("tunnel")
-        || if_type == 131; // IF_TYPE_TUNNEL
 
     if if_type == 24 {
         return (NetworkAdapterKind::Loopback, false);
     }
-    if is_vpn {
+    if if_type == 131 || has_vpn_driver_token(&lower_desc) {
         return (NetworkAdapterKind::Vpn, true);
     }
-    if if_type == 71 || combined.contains("wi-fi") || combined.contains("wifi") || combined.contains("wireless") {
+    // Check physical IANA types before loose substring matching on user-editable friendly names.
+    if if_type == 71 {
         return (NetworkAdapterKind::Wifi, false);
     }
     if if_type == 6 {
         return (NetworkAdapterKind::Ethernet, false);
     }
-    if if_type == 243 || if_type == 244 || combined.contains("wwan") || combined.contains("mobile") {
+    if if_type == 243 || if_type == 244 {
+        return (NetworkAdapterKind::Mobile, false);
+    }
+    if has_vpn_driver_token(&lower_name) {
+        return (NetworkAdapterKind::Vpn, true);
+    }
+    let combined = format!("{lower_desc} {lower_name}");
+    if combined.contains("wi-fi") || combined.contains("wifi") || combined.contains("wireless") {
+        return (NetworkAdapterKind::Wifi, false);
+    }
+    if combined.contains("wwan") || combined.contains("mobile") {
         return (NetworkAdapterKind::Mobile, false);
     }
     (NetworkAdapterKind::Other, false)
@@ -262,33 +285,32 @@ fn query_wifi_ssids() -> HashMap<String, String> {
                         &mut data_ptr,
                         None,
                     );
-                    if rc == ERROR_SUCCESS.0
-                        && !data_ptr.is_null()
-                        && (data_size as usize) >= std::mem::size_of::<WLAN_CONNECTION_ATTRIBUTES>()
-                    {
-                        let attrs = &*(data_ptr.cast::<WLAN_CONNECTION_ATTRIBUTES>());
-                        let ssid_len = (attrs.wlanAssociationAttributes.dot11Ssid.uSSIDLength as usize)
-                            .min(attrs.wlanAssociationAttributes.dot11Ssid.ucSSID.len());
-                        if ssid_len > 0 {
-                            let ssid = String::from_utf8_lossy(
-                                &attrs.wlanAssociationAttributes.dot11Ssid.ucSSID[..ssid_len],
-                            )
-                            .into_owned();
-                            let guid = format!(
-                                "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
-                                item.InterfaceGuid.data1,
-                                item.InterfaceGuid.data2,
-                                item.InterfaceGuid.data3,
-                                item.InterfaceGuid.data4[0],
-                                item.InterfaceGuid.data4[1],
-                                item.InterfaceGuid.data4[2],
-                                item.InterfaceGuid.data4[3],
-                                item.InterfaceGuid.data4[4],
-                                item.InterfaceGuid.data4[5],
-                                item.InterfaceGuid.data4[6],
-                                item.InterfaceGuid.data4[7],
-                            );
-                            ssids.insert(guid.to_ascii_lowercase(), ssid);
+                    if rc == ERROR_SUCCESS.0 && !data_ptr.is_null() {
+                        if (data_size as usize) >= std::mem::size_of::<WLAN_CONNECTION_ATTRIBUTES>() {
+                            let attrs = &*(data_ptr.cast::<WLAN_CONNECTION_ATTRIBUTES>());
+                            let ssid_len = (attrs.wlanAssociationAttributes.dot11Ssid.uSSIDLength as usize)
+                                .min(attrs.wlanAssociationAttributes.dot11Ssid.ucSSID.len());
+                            if ssid_len > 0 {
+                                let ssid = String::from_utf8_lossy(
+                                    &attrs.wlanAssociationAttributes.dot11Ssid.ucSSID[..ssid_len],
+                                )
+                                .into_owned();
+                                let guid = format!(
+                                    "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+                                    item.InterfaceGuid.data1,
+                                    item.InterfaceGuid.data2,
+                                    item.InterfaceGuid.data3,
+                                    item.InterfaceGuid.data4[0],
+                                    item.InterfaceGuid.data4[1],
+                                    item.InterfaceGuid.data4[2],
+                                    item.InterfaceGuid.data4[3],
+                                    item.InterfaceGuid.data4[4],
+                                    item.InterfaceGuid.data4[5],
+                                    item.InterfaceGuid.data4[6],
+                                    item.InterfaceGuid.data4[7],
+                                );
+                                ssids.insert(guid.to_ascii_lowercase(), ssid);
+                            }
                         }
                         WlanFreeMemory(data_ptr);
                     }
@@ -324,17 +346,10 @@ pub fn enumerate_adapters() -> Vec<AdapterCounters> {
     let mut results = Vec::new();
 
     unsafe {
-        let mut buf_len = 16_384u32;
-        let mut buf = vec![0u8; buf_len as usize];
-        let mut rc = GetAdaptersAddresses(
-            AF_UNSPEC.0 as u32,
-            GAA_FLAG_INCLUDE_PREFIX,
-            None,
-            Some(buf.as_mut_ptr().cast()),
-            &mut buf_len,
-        );
-        if rc == ERROR_BUFFER_OVERFLOW.0 && buf_len > 0 {
-            buf.resize(buf_len as usize, 0);
+        let mut buf = aligned_byte_buffer(16_384);
+        let mut buf_len = aligned_buffer_capacity_bytes(&buf) as u32;
+        let mut rc = ERROR_BUFFER_OVERFLOW.0;
+        for _ in 0..4 {
             rc = GetAdaptersAddresses(
                 AF_UNSPEC.0 as u32,
                 GAA_FLAG_INCLUDE_PREFIX,
@@ -342,6 +357,11 @@ pub fn enumerate_adapters() -> Vec<AdapterCounters> {
                 Some(buf.as_mut_ptr().cast()),
                 &mut buf_len,
             );
+            if rc != ERROR_BUFFER_OVERFLOW.0 || buf_len == 0 {
+                break;
+            }
+            aligned_buffer_resize(&mut buf, (buf_len as usize).saturating_add(1024));
+            buf_len = aligned_buffer_capacity_bytes(&buf) as u32;
         }
         if rc != ERROR_SUCCESS.0 {
             return results;
@@ -394,7 +414,6 @@ pub fn enumerate_adapters() -> Vec<AdapterCounters> {
                 let ssid = ssids.get(&adapter_guid.to_ascii_lowercase()).cloned();
                 let (in_octets, out_octets) = octets.get(&if_index).copied().unwrap_or((0, 0));
 
-                let _ = from_wide_slice(&[]);
                 results.push(AdapterCounters {
                     adapter_guid,
                     interface_index: if_index,
@@ -511,6 +530,15 @@ mod tests {
         let (kind_w, is_vpn_w) = classify_adapter(71, "Intel(R) Wi-Fi 6", "Wi-Fi");
         assert_eq!(kind_w, NetworkAdapterKind::Wifi);
         assert!(!is_vpn_w);
+
+        // User-friendly name containing "VPN" must not override physical Wi-Fi/Ethernet driver type
+        let (kind_named, is_vpn_named) = classify_adapter(71, "Intel(R) Wi-Fi 6 AX201", "Office VPN");
+        assert_eq!(kind_named, NetworkAdapterKind::Wifi);
+        assert!(!is_vpn_named);
+
+        let (kind_ts, is_vpn_ts) = classify_adapter(6, "Tailscale Tunnel", "Tailscale");
+        assert_eq!(kind_ts, NetworkAdapterKind::Vpn);
+        assert!(is_vpn_ts);
     }
 
     #[test]
@@ -535,7 +563,7 @@ mod tests {
             }
         };
 
-        let wifi = mk("Wi-Fi", "Intel(R) Wi-Fi 6 AX201", NetworkAdapterKind::Wifi, Some("Ammar"), "192.168.1.42", false);
+        let wifi = mk("Wi-Fi", "Intel(R) Wi-Fi 6 AX201", NetworkAdapterKind::Wifi, Some("HomeWiFi"), "192.168.1.42", false);
         let vmnet = mk("VMware Network Adapter VMnet1", "VMware Virtual Ethernet Adapter for VMnet1", NetworkAdapterKind::Ethernet, None, "192.168.59.1", false);
         let apipa = mk("Ethernet", "Realtek PCIe GbE Family Controller", NetworkAdapterKind::Ethernet, None, "169.254.10.2", false);
         let wifi_direct = mk("Local Area Connection* 10", "Microsoft Wi-Fi Direct Virtual Adapter #2", NetworkAdapterKind::Wifi, None, "169.254.22.1", false);
@@ -571,9 +599,9 @@ mod tests {
             bytes_used_month: 0,
             last_connected_at: None,
         };
-        let ammar = mk_wifi_profile("wifi_ammar", "Ammar");
+        let home = mk_wifi_profile("wifi_home", "HomeWiFi");
         let rswifi = mk_wifi_profile("wifi_rs5g", "rsWiFi-5G");
-        let profiles = vec![default_p, ammar, rswifi];
+        let profiles = vec![default_p, home, rswifi];
 
         let adapter_rs = ActiveNetworkInfo {
             adapter_guid: "{WIFI-CARD-GUID}".into(),
@@ -595,7 +623,7 @@ mod tests {
         let matched = resolve_profile_for_adapter(&adapter_rs, &profiles).expect("rsWiFi-5G profile");
         assert_eq!(matched.id, "wifi_rs5g");
 
-        // Unknown SSID on the same Wi-Fi card GUID must NOT be hijacked by Ammar or rsWiFi-5G!
+        // Unknown SSID on the same Wi-Fi card GUID must NOT be hijacked by HomeWiFi or rsWiFi-5G!
         let mut adapter_other = adapter_rs;
         adapter_other.ssid = Some("CafeGuest".into());
         let fallback = resolve_profile_for_adapter(&adapter_other, &profiles).expect("default fallback");

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, useEffect, useState } from 'react';
 import { QueryClientProvider } from '@tanstack/react-query';
 import {
   Outlet,
@@ -8,14 +8,50 @@ import {
   createRouter,
 } from '@tanstack/react-router';
 import { AppShell } from './components/layout/AppShell';
+import { useTranslation } from './core/i18n/useTranslation';
 import { getAppQueryClient } from './core/query/queryClient';
 import { syncThemeDom, useUIStore } from './core/store/useUIStore';
-import { AnalyticsPage } from './pages/AnalyticsPage';
-import { DashboardPage } from './pages/DashboardPage';
-import { DiscoveryPage } from './pages/DiscoveryPage';
-import { GuidePage } from './pages/GuidePage';
-import { ProfilesPage } from './pages/ProfilesPage';
-import { SettingsPage } from './pages/SettingsPage';
+
+const loadDashboardPage = () =>
+  import('./pages/DashboardPage').then((m) => ({ default: m.DashboardPage }));
+const loadDiscoveryPage = () =>
+  import('./pages/DiscoveryPage').then((m) => ({ default: m.DiscoveryPage }));
+const loadProfilesPage = () =>
+  import('./pages/ProfilesPage').then((m) => ({ default: m.ProfilesPage }));
+const loadAnalyticsPage = () =>
+  import('./pages/AnalyticsPage').then((m) => ({ default: m.AnalyticsPage }));
+const loadSettingsPage = () =>
+  import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage }));
+const loadGuidePage = () =>
+  import('./pages/GuidePage').then((m) => ({ default: m.GuidePage }));
+
+const LazyDashboardPage = React.lazy(loadDashboardPage);
+const LazyDiscoveryPage = React.lazy(loadDiscoveryPage);
+const LazyProfilesPage = React.lazy(loadProfilesPage);
+const LazyAnalyticsPage = React.lazy(loadAnalyticsPage);
+const LazySettingsPage = React.lazy(loadSettingsPage);
+const LazyGuidePage = React.lazy(loadGuidePage);
+
+function PageLoadingSkeleton() {
+  const { t } = useTranslation();
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      aria-label={t.loadingPageLabel}
+      className="space-y-4 animate-pulse"
+    >
+      <div className="h-20 rounded-2xl border border-[var(--surface-border)] bg-[var(--surface-card)]/70" />
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+        <div className="h-24 rounded-2xl border border-[var(--surface-border)] bg-[var(--surface-card)]/70" />
+        <div className="h-24 rounded-2xl border border-[var(--surface-border)] bg-[var(--surface-card)]/70" />
+        <div className="h-24 rounded-2xl border border-[var(--surface-border)] bg-[var(--surface-card)]/70" />
+        <div className="h-24 rounded-2xl border border-[var(--surface-border)] bg-[var(--surface-card)]/70" />
+      </div>
+      <div className="h-64 rounded-2xl border border-[var(--surface-border)] bg-[var(--surface-card)]/70" />
+    </div>
+  );
+}
 
 function ThemeDomSync() {
   const theme = useUIStore((s) => s.theme);
@@ -77,7 +113,9 @@ const rootRoute = createRootRoute({
   component: () => (
     <RootProviders>
       <AppShell>
-        <Outlet />
+        <Suspense fallback={<PageLoadingSkeleton />}>
+          <Outlet />
+        </Suspense>
       </AppShell>
     </RootProviders>
   ),
@@ -86,37 +124,55 @@ const rootRoute = createRootRoute({
 const dashboardRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/',
-  component: DashboardPage,
+  loader: async () => {
+    await loadDashboardPage();
+  },
+  component: LazyDashboardPage,
 });
 
 const discoveryRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/discovery',
-  component: DiscoveryPage,
+  loader: async () => {
+    await loadDiscoveryPage();
+  },
+  component: LazyDiscoveryPage,
 });
 
 const profilesRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/profiles',
-  component: ProfilesPage,
+  loader: async () => {
+    await loadProfilesPage();
+  },
+  component: LazyProfilesPage,
 });
 
 const analyticsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/analytics',
-  component: AnalyticsPage,
+  loader: async () => {
+    await loadAnalyticsPage();
+  },
+  component: LazyAnalyticsPage,
 });
 
 const settingsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/settings',
-  component: SettingsPage,
+  loader: async () => {
+    await loadSettingsPage();
+  },
+  component: LazySettingsPage,
 });
 
 const guideRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/guide',
-  component: GuidePage,
+  loader: async () => {
+    await loadGuidePage();
+  },
+  component: LazyGuidePage,
 });
 
 const routeTree = rootRoute.addChildren([

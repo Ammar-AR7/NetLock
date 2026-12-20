@@ -337,32 +337,30 @@ dependencies = [
 
 [[package]]
 name = "netlock-data"
-version = "1.0.4"
+version = "2.0.0"
 dependencies = [
  "chrono",
  "netlock-domain",
  "parking_lot",
  "serde",
  "serde_json",
- "thiserror",
- "tracing",
 ]
 
 [[package]]
 name = "netlock-domain"
-version = "1.0.4"
+version = "2.0.0"
 dependencies = [
  "chrono",
  "hex",
  "serde",
+ "serde_json",
  "sha2",
  "thiserror",
- "uuid",
 ]
 
 [[package]]
 name = "netlock-engine"
-version = "1.0.4"
+version = "2.0.0"
 dependencies = [
  "base64",
  "chrono",
@@ -371,7 +369,6 @@ dependencies = [
  "once_cell",
  "parking_lot",
  "png",
- "thiserror",
  "tracing",
  "walkdir",
  "windows",
@@ -380,7 +377,7 @@ dependencies = [
 
 [[package]]
 name = "netlock-ipc"
-version = "1.0.4"
+version = "2.0.0"
 dependencies = [
  "chrono",
  "netlock-domain",
@@ -391,7 +388,7 @@ dependencies = [
 
 [[package]]
 name = "netlock-service"
-version = "1.0.4"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "chrono",
