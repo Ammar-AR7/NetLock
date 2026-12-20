@@ -16,7 +16,8 @@
     <a href="#-download--quick-start">Download v2.0.1</a> •
     <a href="#-key-features">Features</a> •
     <a href="#-how-to-use">How to Use</a> •
-    <a href="#-architecture">Architecture</a> •
+    <a href="DOCUMENTATION.md">Full Docs</a> •
+    <a href="AGENTS.md">AI Guide</a> •
     <a href="#-نظرة-عامة-بالعربية">العربية</a>
   </p>
 </div>
