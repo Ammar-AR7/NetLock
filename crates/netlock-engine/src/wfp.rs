@@ -8,9 +8,12 @@ use netlock_domain::{
     normalize_windows_path,
 };
 use parking_lot::Mutex;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use windows::core::{GUID, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
+use windows::Win32::Foundation::{
+    ERROR_BAD_NETPATH, ERROR_BAD_NET_NAME, ERROR_FILE_NOT_FOUND, ERROR_INVALID_DRIVE,
+    ERROR_NOT_READY, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HANDLE,
+};
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE,
     FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_CONDITION_VALUE0, FWP_MATCH_EQUAL,
@@ -686,13 +689,22 @@ impl WfpFirewallEngine {
                     let mut app_blob: *mut FWP_BYTE_BLOB = std::ptr::null_mut();
                     let rc = FwpmGetAppIdFromFileName0(PCWSTR(wide.as_ptr()), &mut app_blob);
                     if rc != ERROR_SUCCESS.0 || app_blob.is_null() {
-                        let msg = format!(
-                            "FwpmGetAppIdFromFileName0 failed for '{}' (filter '{}'): 0x{rc:08X}",
-                            path, planned.name
-                        );
-                        warn!("{msg}");
-                        if planned.action == FilterActionKind::Block {
-                            warnings.push(msg);
+                        if is_missing_app_path_error(rc) {
+                            // Stale/deleted/unmounted paths from prior scans cannot execute or match ALE_APP_ID.
+                            debug!(
+                                "Skipping WFP filter '{}' for missing/unavailable path '{}' (0x{rc:08X})",
+                                planned.name,
+                                path
+                            );
+                        } else {
+                            let msg = format!(
+                                "FwpmGetAppIdFromFileName0 failed for '{}' (filter '{}'): 0x{rc:08X}",
+                                path, planned.name
+                            );
+                            warn!("{msg}");
+                            if planned.action == FilterActionKind::Block {
+                                warnings.push(msg);
+                            }
                         }
                         free_app_blobs(&mut app_blobs);
                         return Ok(());
@@ -776,6 +788,15 @@ unsafe fn free_app_blobs(blobs: &mut Vec<*mut FWP_BYTE_BLOB>) {
     }
 }
 
+fn is_missing_app_path_error(rc: u32) -> bool {
+    rc == ERROR_FILE_NOT_FOUND.0
+        || rc == ERROR_PATH_NOT_FOUND.0
+        || rc == ERROR_INVALID_DRIVE.0
+        || rc == ERROR_NOT_READY.0
+        || rc == ERROR_BAD_NETPATH.0
+        || rc == ERROR_BAD_NET_NAME.0
+}
+
 impl FirewallEngine for WfpFirewallEngine {
     fn apply_policy(
         &self,
@@ -840,8 +861,14 @@ impl FirewallEngine for WfpFirewallEngine {
             st.active_filter_ids = new_ids;
             st.last_error = if warnings.is_empty() {
                 None
-            } else {
+            } else if warnings.len() <= 5 {
                 Some(warnings.join("; "))
+            } else {
+                Some(format!(
+                    "{}; (+{} more)",
+                    warnings[..5].join("; "),
+                    warnings.len() - 5
+                ))
             };
             Ok(st.active_filter_ids.len())
         }

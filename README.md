@@ -5,7 +5,7 @@
   <p>جدار حماية ذكي لويندوز، وحارس استهلاك الشبكة وإدارة التبعيات بالوقت الحقيقي</p>
 
   <p>
-    <a href="https://github.com/Ammar-AR7/NetLock/releases/tag/v2.0.0"><img src="https://img.shields.io/badge/Release-v2.0.0-10B981?style=for-the-badge" alt="Release v2.0.0" /></a>
+    <a href="https://github.com/Ammar-AR7/NetLock/releases/tag/v2.0.1"><img src="https://img.shields.io/badge/Release-v2.0.1-10B981?style=for-the-badge" alt="Release v2.0.1" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0EA5E9?style=for-the-badge" alt="Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/Engine-Rust%20%2B%20WFP%20%2B%20ETW%20%2B%20WinDivert-F97316?style=for-the-badge" alt="Rust WFP ETW WinDivert" />
     <img src="https://img.shields.io/badge/UI-Tauri%20v2%20%2B%20React%20%2B%20TypeScript-6366F1?style=for-the-badge" alt="Tauri v2 React" />
@@ -13,7 +13,7 @@
   </p>
 
   <p>
-    <a href="#-download--quick-start">Download v2.0.0</a> •
+    <a href="#-download--quick-start">Download v2.0.1</a> •
     <a href="#-key-features">Features</a> •
     <a href="#-how-to-use">How to Use</a> •
     <a href="#-architecture">Architecture</a> •
@@ -37,12 +37,18 @@ Most desktop firewalls either overwhelm you with raw socket tables, break when a
 
 ---
 
-## ✨ What's New in v2.0.0
+## ✨ What's New in v2.0.1
+
+- **Taskbar Widget Polish (Optional + Auto-Hide & Z-Order Fix)**
+  - The Win32 taskbar traffic widget is now **optional (disabled by default)** — enable it anytime from **Settings** or the **System Tray**.
+  - Properly hides when Windows 10/11 auto-hide taskbars slide off-screen (checking actual monitor overlap instead of `IsWindowVisible`), stays solidly pinned right above `Shell_TrayWnd` via scoped `WinEvent` hooks + lightweight watchdog, and never hides behind maximized windows unless a fullscreen app genuinely covers the taskbar.
+
+## ✨ Highlights from v2.0.0
 
 - **Lazy Loading & Lighter Engine**
   - Route-level code splitting, lightweight `get_snapshot_lite` startup, micro-batched on-demand icon loading, progressive row rendering (`IntersectionObserver`), and isolated per-row telemetry selectors keep startup instant and eliminate 1-second full-UI re-renders.
-- **Native Win32 Taskbar Traffic Monitor Widget**
-  - Ultra-light pure Win32 taskbar overlay (**&lt;1 MB RAM, 0 WebView2 overhead**) docked next to the system tray clock, showing live `↑ / ↓` speeds and optional **Today / Session / Month** totals. Supports drag repositioning, right-click metric menu, and double-click to open Analytics — auto-adapts to Windows light/dark taskbar themes and auto-hides in fullscreen.
+- **Native Win32 Taskbar Traffic Monitor Widget (Optional)**
+  - Ultra-light pure Win32 taskbar overlay (**&lt;1 MB RAM, 0 WebView2 overhead**) docked next to the system tray clock, showing live `↑ / ↓` speeds and optional **Today / Session / Month** totals. Disabled by default; supports drag repositioning, right-click metric menu, double-click to open Analytics, Windows light/dark taskbar themes, auto-hide taskbar tracking, and fullscreen hide.
 - **Instant New-App-Installed Notifications with Open Folder**
   - Fast, low-CPU background detection checks Registry Uninstall, Start Menu shortcuts, and WindowsApps after boot and pops up an instant **New App Installed** alert with the full executable path, **Copy Path**, and **Open Folder** buttons (also available on regular Ask-to-Connect alerts) so you can inspect and allow/block immediately.
 
@@ -73,7 +79,7 @@ Most desktop firewalls either overwhelm you with raw socket tables, break when a
 
 ## 📥 Download & Quick Start
 
-1. Download **`NetLock_Setup.exe`** (`NetLock_2.0.0_x64-setup.exe`) from the [**v2.0.0 Release Page**](https://github.com/Ammar-AR7/NetLock/releases/tag/v2.0.0).
+1. Download **`NetLock_Setup.exe`** (`NetLock_2.0.1_x64-setup.exe`) from the [**v2.0.1 Release Page**](https://github.com/Ammar-AR7/NetLock/releases/tag/v2.0.1).
 2. Run the installer (UAC Administrator prompt required once to register and start `NetLockService` + `WinDivert` driver cleanly).
 3. Launch **NetLock** from the Start Menu or System Tray.
 
@@ -139,7 +145,9 @@ npx tauri build --ignore-version-mismatches -- --target-dir target-stage
 
 **NetLock** هو جدار حماية ذكي ومتكامل لنظام ويندوز (10/11 64-bit) مبني بلغة **Rust** و **Tauri v2 + React**؛ يتيح لك التحكم الكامل في وصول التطبيقات للإنترنت، ومراقبة الاستهلاك اللحظي والتاريخي، وتحديد سرعة التحميل والرفع لكل برنامج بدقة عالية:
 
-* **جديد الإصدار v2.0.0:**
+* **جديد الإصدار v2.0.1:**
+  * **مراقب السرعة على شريط المهام أصبح اختيارياً وثابتاً 100%:** يُعطل افتراضياً (يمكن تفعيله من الإعدادات أو أيقونة النظام)، ويختفي فوراً مع الإخفاء التلقائي لشريط المهام في ويندوز 10/11، ويبقى ثابتاً فوق الشريط عند النقر أو تكبير النوافذ عبر خطافات `WinEvent` فورية.
+* **مزايا الإصدار v2.0.0:**
   * **تحميل كسول ومحرك أخف بكثير:** تقسيم صفحات الواجهة برمجياً (`React.lazy`)، وجلب خفيف عند التشغيل (`get_snapshot_lite`)، وتحميل الأيقونات عند الظهور فقط، مع عزل تحديثات السرعة لمنع إعادة رسم الواجهة كل ثانية.
   * **مراقب السرعة الأصلي على شريط المهام (Win32):** مؤشر خفيف جداً (**أقل من 1 MB RAM**) بجانب الساعة يعرض سرعة الرفع والتنزيل مع إجمالي **اليوم / الجلسة / الشهر**، ويدعم السحب وتغيير المقياس بالزر الأيمن والنقر المزدوج لفتح التحليلات.
   * **تنبيه فوري عند تثبيت برنامج جديد مع زر فتح المجلد:** يرصد البرامج المثبتة حديثاً ويعرض مسارها الكامل مع أزرار **فتح المجلد** و**نسخ المسار** (متاح أيضاً في تنبيهات `Ask-to-Connect`) للتحقق والسماح أو الحظر فوراً.

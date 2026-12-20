@@ -1,7 +1,17 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Link } from '@tanstack/react-router';
 import { useIsMutating, useQueryClient } from '@tanstack/react-query';
-import { AlertCircle, BookOpen, Play, RefreshCw, ShieldAlert, Terminal } from 'lucide-react';
+import {
+  AlertCircle,
+  BookOpen,
+  ChevronDown,
+  ChevronUp,
+  Play,
+  RefreshCw,
+  ShieldAlert,
+  Terminal,
+  X,
+} from 'lucide-react';
 import { Button } from '@/components/ui/Button';
 import { useTranslation } from '@/core/i18n/useTranslation';
 import { runServiceAction } from '@/core/ipc/client';
@@ -19,12 +29,14 @@ export const ServiceStatusBanner: React.FC<ServiceStatusBannerProps> = ({
   engineStatus,
   firewallMode,
 }) => {
-  const { t } = useTranslation();
+  const { t, isRtl } = useTranslation();
   const queryClient = useQueryClient();
   const { setFirewallMode } = useNetLockMutations();
   const isSwitchingMode = useIsMutating({ mutationKey: ['netlock', 'set_firewall_mode'] }) > 0;
   const [actionError, setActionError] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<ServiceAction | null>(null);
+  const [dismissedErrorText, setDismissedErrorText] = useState<string | null>(null);
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const timersRef = useRef<number[]>([]);
 
   useEffect(() => {
@@ -124,8 +136,9 @@ export const ServiceStatusBanner: React.FC<ServiceStatusBannerProps> = ({
     Boolean(firewallMode && firewallMode !== 'paused') &&
     (engineStatus?.wfp_filter_count ?? 0) === 0;
   const engineLastError = engineStatus?.last_error?.trim() || null;
+  const showDismissibleError = Boolean(engineLastError && dismissedErrorText !== engineLastError);
 
-  if (!wfpZeroWarning && !engineLastError) {
+  if (!wfpZeroWarning && !showDismissibleError) {
     return null;
   }
 
@@ -136,7 +149,7 @@ export const ServiceStatusBanner: React.FC<ServiceStatusBannerProps> = ({
           <div className="w-9 h-9 rounded-xl bg-rose-500/20 text-rose-500 flex items-center justify-center shrink-0">
             <ShieldAlert className="w-5 h-5" />
           </div>
-          <div className="min-w-0 space-y-1">
+          <div className="min-w-0 flex-1 space-y-1.5">
             <p className="font-bold text-[var(--foreground)]">
               {wfpZeroWarning ? t.wfpInactiveTitle : t.engineErrorTitle}
             </p>
@@ -145,14 +158,38 @@ export const ServiceStatusBanner: React.FC<ServiceStatusBannerProps> = ({
                 {t.wfpInactiveDesc}
               </p>
             )}
-            {engineLastError && (
-              <p
-                dir="ltr"
-                className="inline-flex items-center gap-1.5 text-[11px] font-mono text-rose-600 dark:text-rose-300 break-all"
-              >
-                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                <span>{engineLastError}</span>
-              </p>
+            {engineLastError && showDismissibleError && (
+              <div className="space-y-1.5">
+                <button
+                  type="button"
+                  onClick={() => setDetailsOpen((prev) => !prev)}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-rose-600 dark:text-rose-300 hover:underline"
+                >
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    {detailsOpen
+                      ? isRtl
+                        ? 'إخفاء التفاصيل التقنية'
+                        : 'Hide technical details'
+                      : isRtl
+                        ? 'عرض التفاصيل التقنية'
+                        : 'Show technical details'}
+                  </span>
+                  {detailsOpen ? (
+                    <ChevronUp className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                </button>
+                {detailsOpen && (
+                  <div
+                    dir="ltr"
+                    className="select-text rounded-xl border border-rose-500/25 bg-rose-950/10 dark:bg-black/25 p-2.5 text-[11px] font-mono text-rose-700 dark:text-rose-200 break-all max-h-32 overflow-y-auto leading-relaxed"
+                  >
+                    {engineLastError}
+                  </div>
+                )}
+              </div>
             )}
           </div>
         </div>
@@ -178,6 +215,20 @@ export const ServiceStatusBanner: React.FC<ServiceStatusBannerProps> = ({
             <BookOpen className="w-3.5 h-3.5 text-[var(--primary-color)]" />
             <span>{t.openGuideBtn}</span>
           </Link>
+          {!wfpZeroWarning && engineLastError && (
+            <button
+              type="button"
+              onClick={() => {
+                setDismissedErrorText(engineLastError);
+                setDetailsOpen(false);
+              }}
+              aria-label={t.closeLabel}
+              title={t.closeLabel}
+              className="w-8 h-8 rounded-xl border border-rose-500/30 bg-[var(--surface-card)]/80 text-rose-600 dark:text-rose-300 hover:bg-rose-500/15 flex items-center justify-center transition-colors"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
         </div>
       </div>
     </div>

@@ -28,7 +28,7 @@ impl Default for TrayMenuValues {
             firewall_mode: FirewallMode::WhitelistGuard,
             last_active_mode: FirewallMode::WhitelistGuard,
             update_block_enabled: false,
-            taskbar_widget_enabled: true,
+            taskbar_widget_enabled: false,
             autostart_enabled: false,
         }
     }
