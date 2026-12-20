@@ -137,7 +137,7 @@ mod tests {
         assert!(parsed.warp_dns_guard_enabled);
         assert!(parsed.windows_update_block_enabled);
         assert_eq!(parsed.firewall_mode, FirewallMode::MonitorOnly);
-        assert!(parsed.taskbar_widget_enabled);
+        assert!(!parsed.taskbar_widget_enabled);
         assert_eq!(parsed.taskbar_widget_metric, "today");
         assert!(parsed.taskbar_widget_show_total);
         assert_eq!(parsed.taskbar_widget_offset_x, 0);

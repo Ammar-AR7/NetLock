@@ -104,7 +104,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
 
   const snapSettings = snapshotQuery.data?.settings;
   const hasSnapSettings = Boolean(snapSettings);
-  const widgetEnabled = snapSettings?.taskbar_widget_enabled ?? true;
+  const widgetEnabled = snapSettings?.taskbar_widget_enabled ?? false;
   const widgetMetric =
     snapSettings?.taskbar_widget_metric === 'session' ||
     snapSettings?.taskbar_widget_metric === 'month'

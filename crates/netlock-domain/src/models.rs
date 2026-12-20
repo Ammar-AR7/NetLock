@@ -647,7 +647,7 @@ impl Default for AppSettings {
             warp_dns_guard_enabled: true,
             windows_update_block_enabled: false,
             firewall_mode: FirewallMode::WhitelistGuard,
-            taskbar_widget_enabled: true,
+            taskbar_widget_enabled: false,
             taskbar_widget_metric: "today".to_string(),
             taskbar_widget_show_total: true,
             taskbar_widget_offset_x: 0,

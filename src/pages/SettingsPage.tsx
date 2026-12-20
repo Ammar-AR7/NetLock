@@ -248,7 +248,7 @@ export const SettingsPage: React.FC = () => {
   const snapshotQuery = useSnapshotQuery(connected);
   const { updateSettings } = useNetLockMutations();
 
-  const [appVersion, setAppVersion] = useState('2.0.0');
+  const [appVersion, setAppVersion] = useState('2.0.1');
   const [hexInput, setHexInput] = useState(ui.customColors.primaryAccent);
   const [colorSaved, setColorSaved] = useState(false);
   const [svcFeedback, setSvcFeedback] = useState<string | null>(null);
@@ -266,7 +266,7 @@ export const SettingsPage: React.FC = () => {
     taskbar_widget_offset_y: number;
     notify_on_new_app_install: boolean;
   }>({
-    taskbar_widget_enabled: true,
+    taskbar_widget_enabled: false,
     taskbar_widget_metric: 'today',
     taskbar_widget_show_total: true,
     taskbar_widget_offset_x: 0,
@@ -289,7 +289,7 @@ export const SettingsPage: React.FC = () => {
     const safeMetric: WidgetMetric =
       rawMetric === 'session' || rawMetric === 'month' ? rawMetric : 'today';
     setWidgetLocal({
-      taskbar_widget_enabled: s.taskbar_widget_enabled ?? true,
+      taskbar_widget_enabled: s.taskbar_widget_enabled ?? false,
       taskbar_widget_metric: safeMetric,
       taskbar_widget_show_total: s.taskbar_widget_show_total ?? true,
       taskbar_widget_offset_x: s.taskbar_widget_offset_x ?? 0,

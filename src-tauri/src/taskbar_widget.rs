@@ -19,7 +19,7 @@ pub struct TaskbarWidgetConfig {
 impl Default for TaskbarWidgetConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             metric: "today".to_string(),
             show_total: true,
             offset_x: 0,
@@ -129,6 +129,59 @@ pub fn pick_total_bytes(snap: &TrafficSnapshot, metric: &str) -> u64 {
     }
 }
 
+pub fn rect_intersection(a: RectI32, b: RectI32) -> Option<RectI32> {
+    let left = a.left.max(b.left);
+    let top = a.top.max(b.top);
+    let right = a.right.min(b.right);
+    let bottom = a.bottom.min(b.bottom);
+    if right > left && bottom > top {
+        Some(RectI32 {
+            left,
+            top,
+            right,
+            bottom,
+        })
+    } else {
+        None
+    }
+}
+
+/// Returns `true` only when the taskbar itself is genuinely revealed on screen.
+/// Auto-hidden Windows 10/11 taskbars keep `IsWindowVisible == true` while sliding
+/// off-screen to a 1–2 px sliver along the monitor edge.
+pub fn is_taskbar_revealed(shell: RectI32, monitor: RectI32) -> bool {
+    let shell_w = shell.width();
+    let shell_h = shell.height();
+    if shell_w < 16 || shell_h < 16 {
+        return false;
+    }
+    let Some(inter) = rect_intersection(shell, monitor) else {
+        return false;
+    };
+    if shell_w >= shell_h {
+        inter.width() >= (shell_w / 2).max(64) && inter.height() >= (shell_h * 3) / 4
+    } else {
+        inter.height() >= (shell_h / 2).max(64) && inter.width() >= (shell_w * 3) / 4
+    }
+}
+
+/// Hides the widget only when a fullscreen app genuinely covers the taskbar.
+/// If the user brings the taskbar above a maximized or fullscreen window, keep showing it.
+pub fn should_hide_for_fullscreen(
+    shell_is_above_fg: bool,
+    fg_is_above_shell: bool,
+    fg_covers_monitor: bool,
+    quns_fullscreen: bool,
+) -> bool {
+    if shell_is_above_fg {
+        return false;
+    }
+    if quns_fullscreen {
+        return true;
+    }
+    fg_covers_monitor && fg_is_above_shell
+}
+
 pub fn clamp_to_rect(x: i32, y: i32, w: i32, h: i32, bounds: RectI32) -> (i32, i32) {
     let max_x = (bounds.right - w).max(bounds.left);
     let max_y = (bounds.bottom - h).max(bounds.top);
@@ -187,8 +240,10 @@ pub fn compute_taskbar_anchor(
 mod win_widget {
     use super::*;
     use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::{mpsc, Mutex, OnceLock};
     use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
     use tauri::Emitter;
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -203,6 +258,7 @@ mod win_widget {
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
@@ -213,16 +269,20 @@ mod win_widget {
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
         DispatchMessageW, FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos,
-        GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect, IsWindowVisible,
-        KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
-        RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow,
-        CS_DBLCLKS, GWLP_USERDATA, HWND_TOPMOST, IDC_HAND, IDC_SIZEALL, MF_CHECKED, MF_SEPARATOR,
-        MF_STRING, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, TPM_NONOTIFY, TPM_RETURNCMD,
-        TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE,
-        WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY,
-        WM_NULL, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        GetForegroundWindow, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowLongW,
+        GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible, KillTimer,
+        LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+        SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, CS_DBLCLKS, EVENT_OBJECT_HIDE,
+        EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE,
+        GWLP_USERDATA, GW_HWNDNEXT, GW_HWNDPREV, HWND_TOPMOST, IDC_HAND, IDC_SIZEALL, MF_CHECKED,
+        MF_SEPARATOR, MF_STRING, MSG, OBJID_WINDOW, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, TPM_NONOTIFY,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+        WM_APP, WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDBLCLK,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP,
+        WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
     const AC_SRC_OVER_U8: u8 = 0;
@@ -231,9 +291,17 @@ mod win_widget {
     const WM_APP_CONFIG_UPDATED: u32 = WM_APP + 101;
     const WM_APP_DATA_UPDATED: u32 = WM_APP + 102;
     const WM_APP_SHUTDOWN: u32 = WM_APP + 103;
+    const WM_APP_SHELL_EVENT: u32 = WM_APP + 104;
     const TIMER_REANCHOR_ID: usize = 1;
-    const TIMER_REANCHOR_MS: u32 = 2000;
+    const TIMER_WATCHDOG_MS: u32 = 120;
+    const THEME_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
     const DRAG_THRESHOLD_PX: i32 = 5;
+    const ZORDER_WALK_LIMIT: usize = 512;
+
+    static WIDGET_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
+    static WATCHED_SHELL_HWND: AtomicIsize = AtomicIsize::new(0);
+    static WATCHED_TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+    static SHELL_EVENT_PENDING: AtomicBool = AtomicBool::new(false);
 
     const MENU_OPEN_DASHBOARD: usize = 1001;
     const MENU_METRIC_TODAY: usize = 1002;
@@ -415,6 +483,14 @@ mod win_widget {
         live_offset: (i32, i32),
         menu_open: bool,
         light_taskbar: bool,
+        needs_paint: bool,
+        timer_active: bool,
+        last_theme_check: Instant,
+        fg_hook: HWINEVENTHOOK,
+        shell_show_hide_hook: HWINEVENTHOOK,
+        shell_loc_hook: HWINEVENTHOOK,
+        hooked_shell_hwnd: isize,
+        hooked_shell_tid: u32,
     }
 
     impl WidgetWindowState {
@@ -442,7 +518,110 @@ mod win_widget {
                 live_offset: (0, 0),
                 menu_open: false,
                 light_taskbar: is_light_taskbar(),
+                needs_paint: true,
+                timer_active: false,
+                last_theme_check: Instant::now(),
+                fg_hook: HWINEVENTHOOK::default(),
+                shell_show_hide_hook: HWINEVENTHOOK::default(),
+                shell_loc_hook: HWINEVENTHOOK::default(),
+                hooked_shell_hwnd: 0,
+                hooked_shell_tid: 0,
             }
+        }
+
+        fn unhook_shell_hooks(&mut self) {
+            unsafe {
+                if !self.shell_show_hide_hook.is_invalid() {
+                    let _ = UnhookWinEvent(self.shell_show_hide_hook);
+                    self.shell_show_hide_hook = HWINEVENTHOOK::default();
+                }
+                if !self.shell_loc_hook.is_invalid() {
+                    let _ = UnhookWinEvent(self.shell_loc_hook);
+                    self.shell_loc_hook = HWINEVENTHOOK::default();
+                }
+            }
+            self.hooked_shell_hwnd = 0;
+            self.hooked_shell_tid = 0;
+            WATCHED_SHELL_HWND.store(0, Ordering::Release);
+            WATCHED_TRAY_HWND.store(0, Ordering::Release);
+        }
+
+        fn teardown_tracking(&mut self, hwnd: HWND) {
+            if self.timer_active {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_REANCHOR_ID);
+                }
+                self.timer_active = false;
+            }
+            unsafe {
+                if !self.fg_hook.is_invalid() {
+                    let _ = UnhookWinEvent(self.fg_hook);
+                    self.fg_hook = HWINEVENTHOOK::default();
+                }
+            }
+            self.unhook_shell_hooks();
+            SHELL_EVENT_PENDING.store(false, Ordering::Release);
+        }
+
+        fn ensure_tracking(&mut self, hwnd: HWND, shell_hwnd: Option<HWND>, tray_hwnd: Option<HWND>) {
+            if !self.timer_active {
+                unsafe {
+                    let _ = SetTimer(Some(hwnd), TIMER_REANCHOR_ID, TIMER_WATCHDOG_MS, None);
+                }
+                self.timer_active = true;
+            }
+            unsafe {
+                if self.fg_hook.is_invalid() {
+                    self.fg_hook = SetWinEventHook(
+                        EVENT_SYSTEM_FOREGROUND,
+                        EVENT_SYSTEM_FOREGROUND,
+                        None,
+                        Some(win_event_proc),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                    );
+                }
+            }
+
+            let Some(sh) = shell_hwnd else {
+                self.unhook_shell_hooks();
+                return;
+            };
+            let sh_raw = sh.0 as isize;
+            let tr_raw = tray_hwnd.map(|t| t.0 as isize).unwrap_or(0);
+            let mut shell_pid: u32 = 0;
+            let shell_tid = unsafe { GetWindowThreadProcessId(sh, Some(&mut shell_pid)) };
+
+            if self.hooked_shell_hwnd != sh_raw || self.hooked_shell_tid != shell_tid {
+                self.unhook_shell_hooks();
+                if shell_pid != 0 && shell_tid != 0 {
+                    unsafe {
+                        self.shell_show_hide_hook = SetWinEventHook(
+                            EVENT_OBJECT_SHOW,
+                            EVENT_OBJECT_HIDE,
+                            None,
+                            Some(win_event_proc),
+                            shell_pid,
+                            shell_tid,
+                            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                        );
+                        self.shell_loc_hook = SetWinEventHook(
+                            EVENT_OBJECT_LOCATIONCHANGE,
+                            EVENT_OBJECT_LOCATIONCHANGE,
+                            None,
+                            Some(win_event_proc),
+                            shell_pid,
+                            shell_tid,
+                            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                        );
+                    }
+                    self.hooked_shell_hwnd = sh_raw;
+                    self.hooked_shell_tid = shell_tid;
+                }
+            }
+            WATCHED_SHELL_HWND.store(sh_raw, Ordering::Release);
+            WATCHED_TRAY_HWND.store(tr_raw, Ordering::Release);
         }
 
         fn free_fonts(&mut self) {
@@ -563,14 +742,148 @@ mod win_widget {
         }
     }
 
+    unsafe extern "system" fn win_event_proc(
+        _hook: HWINEVENTHOOK,
+        event: u32,
+        hwnd: HWND,
+        id_object: i32,
+        id_child: i32,
+        _id_event_thread: u32,
+        _dwms_event_time: u32,
+    ) {
+        let target_raw = WIDGET_HWND_RAW.load(Ordering::Acquire);
+        if target_raw == 0 {
+            return;
+        }
+        let relevant = if event == EVENT_SYSTEM_FOREGROUND {
+            true
+        } else {
+            if id_object != OBJID_WINDOW.0 || id_child != 0 {
+                return;
+            }
+            let h_raw = hwnd.0 as isize;
+            h_raw != 0
+                && (h_raw == WATCHED_SHELL_HWND.load(Ordering::Acquire)
+                    || h_raw == WATCHED_TRAY_HWND.load(Ordering::Acquire))
+        };
+        if !relevant {
+            return;
+        }
+        if !SHELL_EVENT_PENDING.swap(true, Ordering::AcqRel) {
+            let _ = PostMessageW(
+                Some(HWND(target_raw as *mut c_void)),
+                WM_APP_SHELL_EVENT,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+
+    fn has_topmost_style(hwnd: HWND) -> bool {
+        unsafe { (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0 }
+    }
+
+    /// Returns `true` iff `a` appears strictly above `b` in the Win32 Z-order.
+    /// (`GW_HWNDNEXT` walks from top/front toward bottom/back.)
+    fn is_hwnd_above(a: HWND, b: HWND) -> bool {
+        if a.is_invalid() || b.is_invalid() || a == b {
+            return false;
+        }
+        let mut cur = unsafe { GetWindow(a, GW_HWNDNEXT) }.ok();
+        let mut steps = 0usize;
+        while let Some(h) = cur {
+            if h.is_invalid() {
+                break;
+            }
+            if h == b {
+                return true;
+            }
+            steps += 1;
+            if steps >= ZORDER_WALK_LIMIT {
+                break;
+            }
+            cur = unsafe { GetWindow(h, GW_HWNDNEXT) }.ok();
+        }
+        false
+    }
+
+    fn ensure_widget_above_shell(
+        hwnd: HWND,
+        shell_hwnd: HWND,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        moved_or_resized: bool,
+        need_show: bool,
+    ) {
+        let actually_visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+        let above_shell = is_hwnd_above(hwnd, shell_hwnd);
+        let topmost = has_topmost_style(hwnd);
+
+        if !need_show && actually_visible && above_shell && topmost && !moved_or_resized {
+            return;
+        }
+
+        let pos_flags = if moved_or_resized {
+            SET_WINDOW_POS_FLAGS(0)
+        } else {
+            SWP_NOMOVE | SWP_NOSIZE
+        };
+
+        // Place right above `shell_hwnd` (below Start Menu / Tray Overflow / Action Center flyouts).
+        let prev = unsafe { GetWindow(shell_hwnd, GW_HWNDPREV) }
+            .ok()
+            .filter(|p| !p.is_invalid());
+        let insert_after = match prev {
+            Some(p) if p == hwnd && topmost => None,
+            Some(p) if p != hwnd && has_topmost_style(p) => Some(p),
+            _ => Some(HWND_TOPMOST),
+        };
+        let z_flags = if insert_after.is_none() {
+            SWP_NOZORDER
+        } else {
+            SET_WINDOW_POS_FLAGS(0)
+        };
+
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                insert_after,
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | pos_flags | z_flags,
+            );
+            // If `prev` raced or failed to place us above `shell_hwnd`, promote cleanly to HWND_TOPMOST.
+            if !is_hwnd_above(hwnd, shell_hwnd) || !has_topmost_style(hwnd) {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    x,
+                    y,
+                    w,
+                    h,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW | pos_flags,
+                );
+            }
+        }
+    }
+
+    fn hide_widget(hwnd: HWND, state: &mut WidgetWindowState) {
+        if state.visible || unsafe { IsWindowVisible(hwnd).as_bool() } {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+        state.visible = false;
+        state.hovered = false;
+        state.tracking_leave = false;
+    }
+
     fn is_fullscreen_covering_monitor(widget_hwnd: HWND, shell_hwnd: HWND, mon: RectI32) -> bool {
         unsafe {
-            if let Ok(state) = SHQueryUserNotificationState() {
-                if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE {
-                    return true;
-                }
-            }
-
             let fg = GetForegroundWindow();
             if fg.is_invalid() || fg == widget_hwnd || fg == shell_hwnd {
                 return false;
@@ -597,15 +910,31 @@ mod win_widget {
                 }
             }
 
-            let mut fg_rect = RECT::default();
-            if GetWindowRect(fg, &mut fg_rect).is_ok() {
-                return fg_rect.left <= mon.left
+            let shell_is_above_fg = is_hwnd_above(shell_hwnd, fg);
+            if shell_is_above_fg {
+                return false;
+            }
+
+            let quns_fullscreen = SHQueryUserNotificationState()
+                .map(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN || s == QUNS_PRESENTATION_MODE)
+                .unwrap_or(false);
+            let fg_covers_monitor = {
+                let mut fg_rect = RECT::default();
+                GetWindowRect(fg, &mut fg_rect).is_ok()
+                    && fg_rect.left <= mon.left
                     && fg_rect.top <= mon.top
                     && fg_rect.right >= mon.right
-                    && fg_rect.bottom >= mon.bottom;
-            }
+                    && fg_rect.bottom >= mon.bottom
+            };
+            let fg_is_above_shell = fg_covers_monitor && is_hwnd_above(fg, shell_hwnd);
+
+            should_hide_for_fullscreen(
+                shell_is_above_fg,
+                fg_is_above_shell,
+                fg_covers_monitor,
+                quns_fullscreen,
+            )
         }
-        false
     }
 
     fn measure_text_width(hdc: HDC, font: HFONT, text: &str, rtl: bool) -> i32 {
@@ -844,9 +1173,11 @@ mod win_widget {
         let pad_y = (3.0 * scale).round() as i32;
         let col_gap = (12.0 * scale).round() as i32;
 
-        let min_h = (34.0 * scale).round() as i32;
+        let min_h = (22.0 * scale).round() as i32;
         let max_h = (44.0 * scale).round() as i32;
-        let win_h = (shell_thickness - (6.0 * scale).round() as i32).clamp(min_h, max_h);
+        let win_h = (shell_thickness - (6.0 * scale).round() as i32)
+            .clamp(min_h, max_h)
+            .min((shell_thickness - 2).max(20));
 
         let dc = state.txt_dib.as_ref().map(|d| d.hdc).unwrap_or_default();
         let arrow_w = if !dc.is_invalid() {
@@ -1106,9 +1437,16 @@ mod win_widget {
         state.txt_dib = Some(txt);
     }
 
-    fn reanchor_and_paint(hwnd: HWND, state: &mut WidgetWindowState, force_zorder: bool) {
+    fn reanchor_and_paint(hwnd: HWND, state: &mut WidgetWindowState, force_repaint: bool) {
+        if force_repaint {
+            state.needs_paint = true;
+        }
+
         if state.dragging || state.menu_open {
-            // While dragging/in-menu, only repaint in place without snapping back to anchor.
+            // While dragging/in-menu, only repaint in place when needed without snapping back to anchor.
+            if !state.needs_paint {
+                return;
+            }
             let data = lock_shared().clone();
             let dpi = get_effective_dpi(hwnd);
             let up_text = format_speed_rate(data.upload_bps);
@@ -1129,40 +1467,35 @@ mod win_widget {
                 &format_total_bytes(total_raw),
             );
             render_and_present(hwnd, state, &layout);
+            state.needs_paint = false;
             return;
         }
 
         let data = lock_shared().clone();
         if !data.config.enabled {
-            if state.visible {
-                unsafe {
-                    let _ = ShowWindow(hwnd, SW_HIDE);
-                }
-                state.visible = false;
-            }
+            state.teardown_tracking(hwnd);
+            hide_widget(hwnd, state);
             return;
         }
 
-        let shell_hwnd = match unsafe { FindWindowW(w!("Shell_TrayWnd"), None) } {
-            Ok(h) if !h.is_invalid() => h,
-            _ => {
-                if state.visible {
-                    unsafe {
-                        let _ = ShowWindow(hwnd, SW_HIDE);
-                    }
-                    state.visible = false;
-                }
-                return;
-            }
+        let shell_hwnd_opt = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }
+            .ok()
+            .filter(|h| !h.is_invalid() && unsafe { IsWindow(Some(*h)).as_bool() });
+        let tray_hwnd_opt = shell_hwnd_opt.and_then(|sh| {
+            unsafe { FindWindowExW(Some(sh), None, w!("TrayNotifyWnd"), None) }
+                .ok()
+                .filter(|h| !h.is_invalid())
+        });
+
+        state.ensure_tracking(hwnd, shell_hwnd_opt, tray_hwnd_opt);
+
+        let Some(shell_hwnd) = shell_hwnd_opt else {
+            hide_widget(hwnd, state);
+            return;
         };
 
         if unsafe { !IsWindowVisible(shell_hwnd).as_bool() } {
-            if state.visible {
-                unsafe {
-                    let _ = ShowWindow(hwnd, SW_HIDE);
-                }
-                state.visible = false;
-            }
+            hide_widget(hwnd, state);
             return;
         }
 
@@ -1183,27 +1516,31 @@ mod win_widget {
             shell_rect
         };
 
-        if is_fullscreen_covering_monitor(hwnd, shell_hwnd, mon_rect) {
-            if state.visible {
-                unsafe {
-                    let _ = ShowWindow(hwnd, SW_HIDE);
-                }
-                state.visible = false;
-            }
+        // Critical Windows 10/11 auto-hide check: hidden taskbars stay WS_VISIBLE while sliding off-screen.
+        if !is_taskbar_revealed(shell_rect, mon_rect) {
+            hide_widget(hwnd, state);
             return;
         }
 
-        let tray_rect = unsafe { FindWindowExW(Some(shell_hwnd), None, w!("TrayNotifyWnd"), None) }
-            .ok()
-            .filter(|h| !h.is_invalid())
+        if is_fullscreen_covering_monitor(hwnd, shell_hwnd, mon_rect) {
+            hide_widget(hwnd, state);
+            return;
+        }
+
+        let tray_rect = tray_hwnd_opt
             .and_then(|tray_hwnd| {
                 let mut r = RECT::default();
                 unsafe { GetWindowRect(tray_hwnd, &mut r).ok().map(|()| rect_to_i32(r)) }
+            })
+            .filter(|tr| {
+                tr.width() > 0
+                    && tr.height() > 0
+                    && rect_intersection(*tr, shell_rect).is_some()
             });
 
         let dpi = get_effective_dpi(shell_hwnd);
         let scale = dpi as f32 / 96.0;
-        let shell_thickness = shell_rect.width().min(shell_rect.height()).max(32);
+        let shell_thickness = shell_rect.width().min(shell_rect.height()).max(24);
 
         let up_text = format_speed_rate(data.upload_bps);
         let down_text = format_speed_rate(data.download_bps);
@@ -1235,26 +1572,29 @@ mod win_widget {
             data.config.offset_y,
         );
 
-        let moved_or_resized = x != state.x || y != state.y || layout.win_w != state.width || layout.win_h != state.height;
+        let resized = layout.win_w != state.width || layout.win_h != state.height;
+        let moved = x != state.x || y != state.y;
+        let need_show = !state.visible || unsafe { !IsWindowVisible(hwnd).as_bool() };
         state.x = x;
         state.y = y;
 
-        render_and_present(hwnd, state, &layout);
-
-        if force_zorder || !state.visible || moved_or_resized {
-            unsafe {
-                let _ = SetWindowPos(
-                    hwnd,
-                    Some(HWND_TOPMOST),
-                    x,
-                    y,
-                    layout.win_w,
-                    layout.win_h,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-            }
-            state.visible = true;
+        let should_paint = state.needs_paint || resized || need_show;
+        if should_paint {
+            render_and_present(hwnd, state, &layout);
+            state.needs_paint = false;
         }
+
+        ensure_widget_above_shell(
+            hwnd,
+            shell_hwnd,
+            x,
+            y,
+            layout.win_w,
+            layout.win_h,
+            moved || resized,
+            need_show,
+        );
+        state.visible = true;
     }
 
     fn emit_config_changed(next_cfg: TaskbarWidgetConfig) {
@@ -1452,17 +1792,28 @@ mod win_widget {
 
         if msg == state.taskbar_created_msg && msg != 0 {
             state.light_taskbar = is_light_taskbar();
+            state.last_theme_check = Instant::now();
+            state.unhook_shell_hooks();
             reanchor_and_paint(hwnd, state, true);
             return LRESULT(0);
         }
 
         match msg {
             WM_TIMER if wparam.0 == TIMER_REANCHOR_ID => {
-                let next_light = is_light_taskbar();
-                if next_light != state.light_taskbar {
-                    state.light_taskbar = next_light;
+                if state.last_theme_check.elapsed() >= THEME_REFRESH_INTERVAL {
+                    state.last_theme_check = Instant::now();
+                    let next_light = is_light_taskbar();
+                    if next_light != state.light_taskbar {
+                        state.light_taskbar = next_light;
+                        state.needs_paint = true;
+                    }
                 }
-                reanchor_and_paint(hwnd, state, true);
+                reanchor_and_paint(hwnd, state, false);
+                LRESULT(0)
+            }
+            WM_APP_SHELL_EVENT => {
+                SHELL_EVENT_PENDING.store(false, Ordering::Release);
+                reanchor_and_paint(hwnd, state, false);
                 LRESULT(0)
             }
             WM_DISPLAYCHANGE | WM_DPICHANGED => {
@@ -1471,8 +1822,11 @@ mod win_widget {
                 LRESULT(0)
             }
             WM_SETTINGCHANGE => {
-                state.light_taskbar = is_light_taskbar();
-                reanchor_and_paint(hwnd, state, true);
+                state.last_theme_check = Instant::now();
+                let next_light = is_light_taskbar();
+                let changed = next_light != state.light_taskbar;
+                state.light_taskbar = next_light;
+                reanchor_and_paint(hwnd, state, changed);
                 LRESULT(0)
             }
             WM_APP_CONFIG_UPDATED => {
@@ -1480,13 +1834,14 @@ mod win_widget {
                 LRESULT(0)
             }
             WM_APP_DATA_UPDATED => {
+                state.needs_paint = true;
                 if state.visible {
-                    reanchor_and_paint(hwnd, state, false);
+                    reanchor_and_paint(hwnd, state, true);
                 }
                 LRESULT(0)
             }
             WM_APP_SHUTDOWN => {
-                let _ = KillTimer(Some(hwnd), TIMER_REANCHOR_ID);
+                state.teardown_tracking(hwnd);
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }
@@ -1516,7 +1871,7 @@ mod win_widget {
                 }
                 if !state.hovered {
                     state.hovered = true;
-                    reanchor_and_paint(hwnd, state, false);
+                    reanchor_and_paint(hwnd, state, true);
                 }
                 if state.dragging {
                     let mut pt = POINT::default();
@@ -1557,7 +1912,7 @@ mod win_widget {
                 state.tracking_leave = false;
                 if !state.dragging && state.hovered {
                     state.hovered = false;
-                    reanchor_and_paint(hwnd, state, false);
+                    reanchor_and_paint(hwnd, state, true);
                 }
                 LRESULT(0)
             }
@@ -1619,7 +1974,8 @@ mod win_widget {
                 LRESULT(0)
             }
             WM_DESTROY => {
-                let _ = KillTimer(Some(hwnd), TIMER_REANCHOR_ID);
+                state.teardown_tracking(hwnd);
+                WIDGET_HWND_RAW.store(0, Ordering::Release);
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -1693,9 +2049,9 @@ mod win_widget {
                 let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
                 let state = Box::new(WidgetWindowState::new(taskbar_created));
                 let state_ptr = Box::into_raw(state);
+                WIDGET_HWND_RAW.store(hwnd.0 as isize, Ordering::Release);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
 
-                let _ = SetTimer(Some(hwnd), TIMER_REANCHOR_ID, TIMER_REANCHOR_MS, None);
                 reanchor_and_paint(hwnd, &mut *state_ptr, true);
                 let _ = ready_tx.send(hwnd.0 as isize);
 
@@ -1785,15 +2141,9 @@ mod win_widget {
     }
 
     pub fn update_traffic(snap: &TrafficSnapshot) {
-        let sess = snap
-            .total_session_download_bytes
-            .saturating_add(snap.total_session_upload_bytes);
-        let today = snap
-            .total_today_download_bytes
-            .saturating_add(snap.total_today_upload_bytes);
-        let month = snap
-            .total_month_download_bytes
-            .saturating_add(snap.total_month_upload_bytes);
+        let sess = pick_total_bytes(snap, "session");
+        let today = pick_total_bytes(snap, "today");
+        let month = pick_total_bytes(snap, "month");
 
         let changed = {
             let mut g = lock_shared();
@@ -1978,5 +2328,88 @@ mod tests {
         assert_eq!(pick_total_bytes(&snap, "today"), 300);
         assert_eq!(pick_total_bytes(&snap, "month"), u64::MAX);
         assert_eq!(normalize_metric("weird"), "today");
+        assert!(!TaskbarWidgetConfig::default().enabled);
+    }
+
+    #[test]
+    fn detects_autohidden_and_revealed_taskbar_geometry() {
+        // Exact Windows 11 Build 26300 monitor + auto-hide geometry observed live:
+        let mon = RectI32 {
+            left: 0,
+            top: 0,
+            right: 1536,
+            bottom: 864,
+        };
+        let hidden_bottom = RectI32 {
+            left: 0,
+            top: 862,
+            right: 1536,
+            bottom: 910,
+        };
+        let animating_half = RectI32 {
+            left: 0,
+            top: 840,
+            right: 1536,
+            bottom: 888,
+        };
+        let revealed_bottom = RectI32 {
+            left: 0,
+            top: 816,
+            right: 1536,
+            bottom: 864,
+        };
+        assert!(!is_taskbar_revealed(hidden_bottom, mon));
+        assert!(!is_taskbar_revealed(animating_half, mon));
+        assert!(is_taskbar_revealed(revealed_bottom, mon));
+
+        // Top, left, right auto-hidden vs revealed
+        assert!(!is_taskbar_revealed(
+            RectI32 {
+                left: 0,
+                top: -46,
+                right: 1536,
+                bottom: 2,
+            },
+            mon
+        ));
+        assert!(is_taskbar_revealed(
+            RectI32 {
+                left: 0,
+                top: 0,
+                right: 1536,
+                bottom: 48,
+            },
+            mon
+        ));
+        assert!(!is_taskbar_revealed(
+            RectI32 {
+                left: 1534,
+                top: 0,
+                right: 1594,
+                bottom: 864,
+            },
+            mon
+        ));
+        assert!(is_taskbar_revealed(
+            RectI32 {
+                left: 1476,
+                top: 0,
+                right: 1536,
+                bottom: 864,
+            },
+            mon
+        ));
+    }
+
+    #[test]
+    fn fullscreen_hide_respects_taskbar_zorder() {
+        // Maximized window behind the visible taskbar -> NEVER hide widget.
+        assert!(!should_hide_for_fullscreen(false, false, true, false));
+        assert!(!should_hide_for_fullscreen(true, false, true, false));
+        // User brought taskbar up over a fullscreen D3D app/video -> SHOW widget.
+        assert!(!should_hide_for_fullscreen(true, false, true, true));
+        // Fullscreen borderless/D3D app genuinely covering taskbar -> HIDE widget.
+        assert!(should_hide_for_fullscreen(false, true, true, false));
+        assert!(should_hide_for_fullscreen(false, false, false, true));
     }
 }
