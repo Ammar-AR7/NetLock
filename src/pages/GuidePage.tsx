@@ -24,6 +24,8 @@ export const GuidePage: React.FC = () => {
   const connected = hostStatus.data?.connection.connected ?? false;
   const snapshotQuery = useSnapshotQuery(connected);
   const engine = snapshotQuery.data?.engine_status;
+  const firewallMode = snapshotQuery.data?.settings.firewall_mode;
+  const isPaused = firewallMode === 'paused';
   const startTour = useTourStore((s) => s.startTour);
 
   const [selectedRoute, setSelectedRoute] = useState<'all' | (typeof TOUR_STEPS)[number]['route']>('all');
@@ -99,36 +101,42 @@ export const GuidePage: React.FC = () => {
               {isAr ? 'الحالة اللحظية لمحرك الحماية الآن' : 'Live Engine Protection Status'}
             </span>
           </h2>
-          <Badge variant={svcOk && wfpOk && etwOk ? 'success' : 'warning'}>
-            {svcOk && wfpOk && etwOk
-              ? isAr
-                ? 'الحماية الكاملة نشطة'
-                : 'Full Enforcement Active'
-              : isAr
-                ? 'يتطلب التحقق'
-                : 'Attention Needed'}
+          <Badge
+            variant={
+              svcOk && etwOk && (wfpOk || isPaused)
+                ? isPaused
+                  ? 'warning'
+                  : 'success'
+                : 'warning'
+            }
+          >
+            {svcOk && isPaused
+              ? t.guideBadgePaused
+              : svcOk && wfpOk && etwOk
+                ? t.guideBadgeFullActive
+                : t.guideBadgeAttention}
           </Badge>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
           <div className="rounded-xl border border-[var(--surface-border)] p-3 flex items-center justify-between gap-2">
-            <span className="font-bold">NetLockService</span>
+            <span className="font-bold">{t.guideServiceName}</span>
             <Badge variant={svcOk ? 'success' : 'danger'}>
-              {svcOk ? (isAr ? 'تعمل' : 'Running') : isAr ? 'متوقفة' : 'Stopped'}
+              {svcOk ? t.statusRunning : t.statusStopped}
             </Badge>
           </div>
 
           <div className="rounded-xl border border-[var(--surface-border)] p-3 flex items-center justify-between gap-2">
-            <span className="font-bold">WFP Kernel Filters</span>
-            <Badge variant={wfpOk ? 'success' : 'danger'}>
-              {wfpCount} {isAr ? 'فلتر' : 'filters'}
+            <span className="font-bold">{t.guideWfpFiltersName}</span>
+            <Badge variant={wfpOk ? 'success' : isPaused ? 'neutral' : 'danger'}>
+              {isPaused ? t.modePaused : `${wfpCount} ${t.guideFilterUnit}`}
             </Badge>
           </div>
 
           <div className="rounded-xl border border-[var(--surface-border)] p-3 flex items-center justify-between gap-2">
-            <span className="font-bold">ETW Traffic Monitor</span>
+            <span className="font-bold">{t.guideEtwMonitorName}</span>
             <Badge variant={etwOk ? 'success' : 'warning'}>
-              {etwOk ? (isAr ? 'نشط' : 'Active') : isAr ? 'استعداد' : 'Standby'}
+              {etwOk ? t.statusActive : t.statusStandby}
             </Badge>
           </div>
         </div>

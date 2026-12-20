@@ -296,8 +296,8 @@ impl CoreGuardrail {
                 name: "Cloudflare WARP Tunnel".into(),
                 name_ar: "نفق Cloudflare WARP".into(),
                 category: GuardrailCategory::CloudflareWarp,
-                description: "Permits warp-svc.exe & Cloudflare WARP tunnel transport (UDP 2408/500/4500/443) while WFP still blocks non-whitelisted apps pre-tunnel.".into(),
-                description_ar: "يسمح بخدمة Cloudflare WARP مع بقاء حظر التطبيقات غير المصرح بها فعالاً قبل التغليف.".into(),
+                description: "Permits warp-svc.exe & Cloudflare WARP tunnel transport (UDP 2408/500/1701/4500/443) while WFP still blocks non-whitelisted apps pre-tunnel.".into(),
+                description_ar: "يسمح بخدمة Cloudflare WARP ونقل النفق (UDP 2408/500/1701/4500/443) مع بقاء حظر التطبيقات غير المصرح بها فعالاً قبل التغليف.".into(),
                 immutable: false,
                 executables: vec![
                     r"C:\Program Files\Cloudflare\Cloudflare WARP\warp-svc.exe".into(),
@@ -311,14 +311,14 @@ impl CoreGuardrail {
                 name: "Encrypted DNS (DoH / DoT / DNSCrypt)".into(),
                 name_ar: "نظام DNS المشفر (DoH / DoT / DNSCrypt)".into(),
                 category: GuardrailCategory::EncryptedDns,
-                description: "Permits DNS-over-HTTPS (443), DNS-over-TLS (853), and DNSCrypt (443/5443) resolvers for system DNS privacy.".into(),
-                description_ar: "يسمح ببروتوكولات DNS المشفرة لحماية استعلامات الأسماء من الانقطاع.".into(),
+                description: "Permits DNS-over-HTTPS (443, known resolver IPs only), DNS-over-TLS (853), and DNSCrypt (5443) via svchost.exe/warp-svc.exe for system DNS privacy.".into(),
+                description_ar: "يسمح ببروتوكولات DNS المشفرة (DoH 443 لعناوين المحللات المعروفة، DoT 853، DNSCrypt 5443) لحماية استعلامات الأسماء من الانقطاع.".into(),
                 immutable: false,
                 executables: vec![
                     r"C:\Windows\System32\svchost.exe".into(),
                     r"C:\Program Files\Cloudflare\Cloudflare WARP\warp-svc.exe".into(),
                 ],
-                ports: vec![853, 5443],
+                ports: vec![443, 853, 5443],
                 active: warp_dns_guard_enabled,
             },
             Self {
@@ -549,6 +549,7 @@ pub enum ActivityEventKind {
     ModeChanged,
     PanicReset,
     ServiceStateChanged,
+    NewAppInstalled,
 }
 
 /// Single entry in the live activity log.
@@ -619,6 +620,7 @@ pub struct WindowsUpdateBlockReport {
 
 /// Global settings synchronized across service SQLite and Tauri UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     pub locale: String,
     pub theme_mode: String,
@@ -627,6 +629,12 @@ pub struct AppSettings {
     pub warp_dns_guard_enabled: bool,
     pub windows_update_block_enabled: bool,
     pub firewall_mode: FirewallMode,
+    pub taskbar_widget_enabled: bool,
+    pub taskbar_widget_metric: String,
+    pub taskbar_widget_show_total: bool,
+    pub taskbar_widget_offset_x: i32,
+    pub taskbar_widget_offset_y: i32,
+    pub notify_on_new_app_install: bool,
 }
 
 impl Default for AppSettings {
@@ -639,6 +647,12 @@ impl Default for AppSettings {
             warp_dns_guard_enabled: true,
             windows_update_block_enabled: false,
             firewall_mode: FirewallMode::WhitelistGuard,
+            taskbar_widget_enabled: true,
+            taskbar_widget_metric: "today".to_string(),
+            taskbar_widget_show_total: true,
+            taskbar_widget_offset_x: 0,
+            taskbar_widget_offset_y: 0,
+            notify_on_new_app_install: true,
         }
     }
 }

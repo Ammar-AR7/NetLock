@@ -1,5 +1,10 @@
-import React, { useState } from 'react';
-import { formatBytes, formatSpeedBps, formatTimeShort } from '@/core/utils/format';
+import React, { useId, useState } from 'react';
+import {
+  formatBytes,
+  formatDateTimeShort,
+  formatSpeedBps,
+  formatTimeShort,
+} from '@/core/utils/format';
 import type { ThroughputPoint } from '@/core/query/useNetLockData';
 import type { TrafficHistoryBucket } from '@/types/ipc';
 
@@ -14,7 +19,7 @@ interface LiveThroughputChartProps {
   peakLabel?: string;
 }
 
-export const LiveThroughputChart: React.FC<LiveThroughputChartProps> = ({
+const LiveThroughputChartImpl: React.FC<LiveThroughputChartProps> = ({
   points,
   locale,
   downloadLabel = '↓',
@@ -22,6 +27,10 @@ export const LiveThroughputChart: React.FC<LiveThroughputChartProps> = ({
   peakLabel = 'Peak',
 }) => {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const rawId = useId().replace(/:/g, '');
+  const dlGradId = `nbDlFill-${rawId}`;
+  const ulGradId = `nbUlFill-${rawId}`;
+
   const width = 640;
   const height = 210;
   const padLeft = 68;
@@ -59,6 +68,10 @@ export const LiveThroughputChart: React.FC<LiveThroughputChartProps> = ({
 
   const yTicks = [0, 0.5, 1];
   const xGridRatios = [0, 0.25, 0.5, 0.75, 1];
+  const xLabelIndices = Array.from(
+    new Set([0, Math.floor((series.length - 1) / 2), series.length - 1])
+  );
+  const halfSlot = series.length > 1 ? innerW / (series.length - 1) / 2 : innerW / 2;
 
   return (
     <div className="space-y-2">
@@ -82,14 +95,17 @@ export const LiveThroughputChart: React.FC<LiveThroughputChartProps> = ({
         </span>
       </div>
 
-      <div className="w-full overflow-hidden rounded-xl border border-[var(--surface-border)] bg-slate-500/5 p-2">
+      <div
+        dir="ltr"
+        className="w-full overflow-hidden rounded-xl border border-[var(--surface-border)] bg-slate-500/5 p-2"
+      >
         <svg viewBox={`0 0 ${width} ${height}`} className="w-full h-48 block">
           <defs>
-            <linearGradient id="nbDlFill" x1="0" y1="0" x2="0" y2="1">
+            <linearGradient id={dlGradId} x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stopColor={DOWNLOAD_COLOR} stopOpacity="0.28" />
               <stop offset="100%" stopColor={DOWNLOAD_COLOR} stopOpacity="0.02" />
             </linearGradient>
-            <linearGradient id="nbUlFill" x1="0" y1="0" x2="0" y2="1">
+            <linearGradient id={ulGradId} x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stopColor={UPLOAD_COLOR} stopOpacity="0.2" />
               <stop offset="100%" stopColor={UPLOAD_COLOR} stopOpacity="0.01" />
             </linearGradient>
@@ -148,13 +164,13 @@ export const LiveThroughputChart: React.FC<LiveThroughputChartProps> = ({
             );
           })}
 
-          {/* Bottom X-axis time markers */}
-          {[0, Math.floor((series.length - 1) / 2), series.length - 1].map((idx, pos) => (
+          {/* Bottom X-axis time markers (deduplicated for short series) */}
+          {xLabelIndices.map((idx) => (
             <text
-              key={`xl-${pos}`}
+              key={`xl-${idx}`}
               x={mapX(idx)}
               y={height - 6}
-              textAnchor={pos === 0 ? 'start' : pos === 2 ? 'end' : 'middle'}
+              textAnchor={idx === 0 ? 'start' : idx === series.length - 1 ? 'end' : 'middle'}
               fill="currentColor"
               fillOpacity="0.6"
               fontSize="10"
@@ -164,8 +180,8 @@ export const LiveThroughputChart: React.FC<LiveThroughputChartProps> = ({
             </text>
           ))}
 
-          <polygon points={dlArea} fill="url(#nbDlFill)" />
-          <polygon points={ulArea} fill="url(#nbUlFill)" />
+          <polygon points={dlArea} fill={`url(#${dlGradId})`} />
+          <polygon points={ulArea} fill={`url(#${ulGradId})`} />
           <polyline
             fill="none"
             stroke={DOWNLOAD_COLOR}
@@ -181,18 +197,22 @@ export const LiveThroughputChart: React.FC<LiveThroughputChartProps> = ({
             points={ulPoints}
           />
 
-          {series.map((_, i) => (
-            <rect
-              key={i}
-              x={mapX(i) - innerW / (series.length * 2)}
-              y={0}
-              width={innerW / series.length}
-              height={height}
-              fill="transparent"
-              onMouseEnter={() => setHoverIdx(i)}
-              onMouseLeave={() => setHoverIdx(null)}
-            />
-          ))}
+          {series.map((_, i) => {
+            const xStart = Math.max(padLeft, mapX(i) - halfSlot);
+            const xEnd = Math.min(width - padRight, mapX(i) + halfSlot);
+            return (
+              <rect
+                key={i}
+                x={xStart}
+                y={padTop}
+                width={Math.max(0, xEnd - xStart)}
+                height={innerH}
+                fill="transparent"
+                onMouseEnter={() => setHoverIdx(i)}
+                onMouseLeave={() => setHoverIdx(null)}
+              />
+            );
+          })}
 
           {hoverIdx !== null && series[hoverIdx] && (
             <g pointerEvents="none">
@@ -225,18 +245,22 @@ export const LiveThroughputChart: React.FC<LiveThroughputChartProps> = ({
   );
 };
 
+export const LiveThroughputChart = React.memo(LiveThroughputChartImpl);
+
 interface HistoricalUsageChartProps {
   buckets: TrafficHistoryBucket[];
   emptyLabel: string;
   hoverHintLabel: string;
   maxLabel?: string;
+  locale?: 'ar' | 'en';
 }
 
-export const HistoricalUsageChart: React.FC<HistoricalUsageChartProps> = ({
+const HistoricalUsageChartImpl: React.FC<HistoricalUsageChartProps> = ({
   buckets,
   emptyLabel,
   hoverHintLabel,
   maxLabel = 'Max',
+  locale = 'en',
 }) => {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const items = buckets.slice(-24);
@@ -251,22 +275,33 @@ export const HistoricalUsageChart: React.FC<HistoricalUsageChartProps> = ({
 
   const maxBytes = Math.max(1024, ...items.map((b) => b.download_bytes + b.upload_bytes));
   const width = 640;
-  const height = 200;
+  const height = 210;
   const padLeft = 64;
   const padRight = 14;
   const padTop = 16;
-  const padBottom = 22;
+  const padBottom = 26;
   const innerW = width - padLeft - padRight;
   const chartH = height - padTop - padBottom;
   const barSlot = innerW / items.length;
   const barW = Math.max(7, Math.min(26, barSlot * 0.56));
   const hovered = hoverIdx !== null ? items[hoverIdx] : null;
+  const xLabelIndices = Array.from(
+    new Set([0, Math.floor((items.length - 1) / 2), items.length - 1])
+  );
+
+  const formatBucketLabel = (bucket: TrafficHistoryBucket): string =>
+    bucket.granularity === 'daily'
+      ? formatDateTimeShort(bucket.bucket_start, locale)
+      : formatTimeShort(bucket.bucket_start, locale);
 
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs min-h-[20px]">
         {hovered ? (
-          <div dir="ltr" className="font-mono flex items-center gap-3">
+          <div dir="ltr" className="font-mono flex flex-wrap items-center gap-3">
+            <span className="text-[var(--muted-text)]">
+              {formatDateTimeShort(hovered.bucket_start, locale)}
+            </span>
             <span className="text-emerald-500 font-bold">
               ↓ {formatBytes(hovered.download_bytes)}
             </span>
@@ -282,7 +317,10 @@ export const HistoricalUsageChart: React.FC<HistoricalUsageChartProps> = ({
         </span>
       </div>
 
-      <div className="w-full overflow-hidden rounded-xl border border-[var(--surface-border)] bg-slate-500/5 p-2">
+      <div
+        dir="ltr"
+        className="w-full overflow-hidden rounded-xl border border-[var(--surface-border)] bg-slate-500/5 p-2"
+      >
         <svg viewBox={`0 0 ${width} ${height}`} className="w-full h-44 block">
           {/* Horizontal grid guidelines */}
           {[0, 0.25, 0.5, 0.75, 1].map((ratio) => {
@@ -320,12 +358,43 @@ export const HistoricalUsageChart: React.FC<HistoricalUsageChartProps> = ({
             );
           })}
 
+          {/* X-axis timestamps */}
+          {xLabelIndices.map((idx) => {
+            const centerX = padLeft + idx * barSlot + barSlot / 2;
+            return (
+              <text
+                key={`hxl-${idx}`}
+                x={centerX}
+                y={height - 6}
+                textAnchor={
+                  items.length === 1
+                    ? 'middle'
+                    : idx === 0
+                      ? 'start'
+                      : idx === items.length - 1
+                        ? 'end'
+                        : 'middle'
+                }
+                fill="currentColor"
+                fillOpacity="0.6"
+                fontSize="10"
+                fontFamily="monospace"
+              >
+                {formatBucketLabel(items[idx])}
+              </text>
+            );
+          })}
+
           {items.map((b, i) => {
             const x = padLeft + i * barSlot + (barSlot - barW) / 2;
-            const dlH = (b.download_bytes / maxBytes) * chartH;
-            const ulH = (b.upload_bytes / maxBytes) * chartH;
-            const dlY = padTop + chartH - dlH;
-            const ulY = dlY - ulH;
+            const rawDlH = b.download_bytes > 0 ? Math.max(2, (b.download_bytes / maxBytes) * chartH) : 0;
+            const rawUlH = b.upload_bytes > 0 ? Math.max(2, (b.upload_bytes / maxBytes) * chartH) : 0;
+            const combined = rawDlH + rawUlH;
+            const scale = combined > chartH && combined > 0 ? chartH / combined : 1;
+            const drawDlH = rawDlH * scale;
+            const drawUlH = rawUlH * scale;
+            const dlY = padTop + chartH - drawDlH;
+            const ulY = dlY - drawUlH;
             return (
               <g
                 key={`${b.bucket_start}-${i}`}
@@ -339,24 +408,28 @@ export const HistoricalUsageChart: React.FC<HistoricalUsageChartProps> = ({
                   height={chartH}
                   fill="transparent"
                 />
-                <rect
-                  x={x}
-                  y={dlY}
-                  width={barW}
-                  height={Math.max(2, dlH)}
-                  rx={3}
-                  fill={DOWNLOAD_COLOR}
-                  fillOpacity={hoverIdx === i ? 1 : 0.88}
-                />
-                <rect
-                  x={x}
-                  y={ulY}
-                  width={barW}
-                  height={Math.max(1, ulH)}
-                  rx={3}
-                  fill={UPLOAD_COLOR}
-                  fillOpacity={hoverIdx === i ? 1 : 0.9}
-                />
+                {drawDlH > 0 && (
+                  <rect
+                    x={x}
+                    y={dlY}
+                    width={barW}
+                    height={drawDlH}
+                    rx={Math.min(3, drawDlH / 2)}
+                    fill={DOWNLOAD_COLOR}
+                    fillOpacity={hoverIdx === i ? 1 : 0.88}
+                  />
+                )}
+                {drawUlH > 0 && (
+                  <rect
+                    x={x}
+                    y={ulY}
+                    width={barW}
+                    height={drawUlH}
+                    rx={Math.min(3, drawUlH / 2)}
+                    fill={UPLOAD_COLOR}
+                    fillOpacity={hoverIdx === i ? 1 : 0.9}
+                  />
+                )}
               </g>
             );
           })}
@@ -365,3 +438,5 @@ export const HistoricalUsageChart: React.FC<HistoricalUsageChartProps> = ({
     </div>
   );
 };
+
+export const HistoricalUsageChart = React.memo(HistoricalUsageChartImpl);

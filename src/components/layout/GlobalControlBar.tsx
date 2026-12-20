@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -11,6 +11,7 @@ import {
   RotateCcw,
   ShieldCheck,
   Wifi,
+  X,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
@@ -21,12 +22,130 @@ import { useNetLockMutations } from '@/core/query/useNetLockData';
 import { useTelemetryStore } from '@/core/store/useTelemetryStore';
 import { formatSpeedBps } from '@/core/utils/format';
 import { formatNetworkDisplayName, pickPrimaryNetwork } from '@/core/utils/network';
-import type { FirewallMode, SystemSnapshot } from '@/types/ipc';
+import type { ActiveNetworkInfo, FirewallMode, SystemSnapshot } from '@/types/ipc';
 
 interface GlobalControlBarProps {
   snapshot: SystemSnapshot | null | undefined;
   connected: boolean;
 }
+
+const LiveSpeedReadout: React.FC<{ fallbackNetworks: ActiveNetworkInfo[] }> = React.memo(
+  ({ fallbackNetworks }) => {
+    const hasTelemetry = useTelemetryStore((s) => s.activeNetworks.length > 0);
+    const telemetryUploadBps = useTelemetryStore((s) => s.totalUploadBps);
+    const telemetryDownloadBps = useTelemetryStore((s) => s.totalDownloadBps);
+
+    const fallbackTotals = useMemo(() => {
+      let up = 0;
+      let dl = 0;
+      for (const n of fallbackNetworks) {
+        up += n.upload_bps;
+        dl += n.download_bps;
+      }
+      return { up, dl };
+    }, [fallbackNetworks]);
+
+    const totalDownloadBps = hasTelemetry ? telemetryDownloadBps : fallbackTotals.dl;
+    const totalUploadBps = hasTelemetry ? telemetryUploadBps : fallbackTotals.up;
+
+    return (
+      <div
+        dir="ltr"
+        className="flex items-center gap-3 font-mono text-xs font-semibold shrink-0"
+      >
+        <span className="inline-flex items-center gap-1 text-emerald-500">
+          <ArrowDown className="w-3.5 h-3.5" />
+          {formatSpeedBps(totalDownloadBps)}
+        </span>
+        <span className="inline-flex items-center gap-1 text-orange-500">
+          <ArrowUp className="w-3.5 h-3.5" />
+          {formatSpeedBps(totalUploadBps)}
+        </span>
+      </div>
+    );
+  }
+);
+LiveSpeedReadout.displayName = 'LiveSpeedReadout';
+
+const ActiveNetworkBadges: React.FC<{
+  fallbackNetworks: ActiveNetworkInfo[];
+  firewallMode: FirewallMode;
+}> = React.memo(({ fallbackNetworks, firewallMode }) => {
+  const { t } = useTranslation();
+  const liveSignature = useTelemetryStore((s) => {
+    const primary = pickPrimaryNetwork(s.activeNetworks);
+    if (!primary) return '';
+    return [
+      primary.adapter_guid,
+      formatNetworkDisplayName(primary),
+      primary.kind,
+      primary.assigned_profile_name,
+      primary.is_vpn_or_warp ? '1' : '0',
+    ].join('\u0001');
+  });
+
+  const summary = useMemo(() => {
+    if (liveSignature) {
+      const [, displayName, kind, profileName, vpnFlag] = liveSignature.split('\u0001');
+      return {
+        displayName,
+        kind,
+        profileName,
+        isVpn: vpnFlag === '1',
+      };
+    }
+    const primary = pickPrimaryNetwork(fallbackNetworks);
+    if (!primary) return null;
+    return {
+      displayName: formatNetworkDisplayName(primary),
+      kind: primary.kind,
+      profileName: primary.assigned_profile_name,
+      isVpn: primary.is_vpn_or_warp,
+    };
+  }, [liveSignature, fallbackNetworks]);
+
+  return (
+    <div className="flex flex-wrap items-center gap-2 min-w-0">
+      <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-[var(--primary-soft)] text-[var(--primary-color)] font-semibold min-w-0 max-w-full">
+        {summary?.kind === 'wifi' ? (
+          <Wifi className="w-3.5 h-3.5 shrink-0" />
+        ) : (
+          <Network className="w-3.5 h-3.5 shrink-0" />
+        )}
+        <span className="truncate">{summary ? summary.displayName : t.noActiveNetwork}</span>
+      </div>
+
+      {summary && (
+        <Badge variant="neutral" className="max-w-[260px] min-w-0">
+          <span className="truncate">
+            {t.profileLabel}: {summary.profileName}
+          </span>
+        </Badge>
+      )}
+
+      {summary?.isVpn && (
+        <Badge variant="info">
+          <ShieldCheck className="w-3 h-3" />
+          {t.vpnActiveBadge}
+        </Badge>
+      )}
+
+      {firewallMode === 'whitelist_guard' ? (
+        <Badge variant="success">{t.modeWhitelistGuard}</Badge>
+      ) : firewallMode === 'paused' ? (
+        <Badge variant="danger">
+          <AlertTriangle className="w-3 h-3" />
+          {t.modePaused}
+        </Badge>
+      ) : (
+        <Badge variant="warning">{t.modeMonitorOnly}</Badge>
+      )}
+    </div>
+  );
+});
+ActiveNetworkBadges.displayName = 'ActiveNetworkBadges';
+
+const EMPTY_NETWORKS: ActiveNetworkInfo[] = [];
 
 export const GlobalControlBar: React.FC<GlobalControlBarProps> = ({ snapshot, connected }) => {
   const { t } = useTranslation();
@@ -36,21 +155,15 @@ export const GlobalControlBar: React.FC<GlobalControlBarProps> = ({ snapshot, co
   const firewallMode: FirewallMode = snapshot?.settings.firewall_mode ?? 'whitelist_guard';
   const updateBlockEnabled = snapshot?.settings.windows_update_block_enabled ?? false;
   const warpGuardEnabled = snapshot?.settings.warp_dns_guard_enabled ?? true;
-  const telemetryNetworks = useTelemetryStore((s) => s.activeNetworks);
-  const telemetryUploadBps = useTelemetryStore((s) => s.totalUploadBps);
-  const telemetryDownloadBps = useTelemetryStore((s) => s.totalDownloadBps);
+  const fallbackNetworks = snapshot?.active_networks ?? EMPTY_NETWORKS;
 
-  const networks = telemetryNetworks.length > 0 ? telemetryNetworks : (snapshot?.active_networks ?? []);
-  const primaryNet = pickPrimaryNetwork(networks);
-
-  const totalUploadBps =
-    telemetryNetworks.length > 0
-      ? telemetryUploadBps
-      : networks.reduce((sum, n) => sum + n.upload_bps, 0);
-  const totalDownloadBps =
-    telemetryNetworks.length > 0
-      ? telemetryDownloadBps
-      : networks.reduce((sum, n) => sum + n.download_bps, 0);
+  useEffect(() => {
+    if (!panicReset.isSuccess) return;
+    const timer = window.setTimeout(() => {
+      panicReset.reset();
+    }, 5000);
+    return () => window.clearTimeout(timer);
+  }, [panicReset.isSuccess, panicReset.reset]);
 
   const globalError =
     setFirewallMode.error ||
@@ -105,6 +218,7 @@ export const GlobalControlBar: React.FC<GlobalControlBarProps> = ({ snapshot, co
                   <button
                     key={m.id}
                     type="button"
+                    aria-pressed={active}
                     title={m.tooltip}
                     disabled={!connected || setFirewallMode.isPending}
                     onClick={() => setFirewallMode.mutate(m.id)}
@@ -177,72 +291,30 @@ export const GlobalControlBar: React.FC<GlobalControlBarProps> = ({ snapshot, co
 
         {/* Live Active Network & Speed Strip */}
         <div className="mt-3 pt-3 border-t border-[var(--surface-border)] flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div className="flex flex-wrap items-center gap-2 min-w-0">
-            <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-[var(--primary-soft)] text-[var(--primary-color)] font-semibold min-w-0 max-w-full">
-              {primaryNet?.kind === 'wifi' ? (
-                <Wifi className="w-3.5 h-3.5 shrink-0" />
-              ) : (
-                <Network className="w-3.5 h-3.5 shrink-0" />
-              )}
-              <span className="truncate">
-                {primaryNet ? formatNetworkDisplayName(primaryNet) : t.noActiveNetwork}
-              </span>
-            </div>
-
-            {primaryNet && (
-              <Badge variant="neutral" className="max-w-[260px] min-w-0">
-                <span className="truncate">
-                  {t.profileLabel}: {primaryNet.assigned_profile_name}
-                </span>
-              </Badge>
-            )}
-
-            {primaryNet?.is_vpn_or_warp && (
-              <Badge variant="info">
-                <ShieldCheck className="w-3 h-3" />
-                {t.vpnActiveBadge}
-              </Badge>
-            )}
-
-            {firewallMode === 'whitelist_guard' ? (
-              <Badge variant="success">{t.modeWhitelistGuard}</Badge>
-            ) : firewallMode === 'paused' ? (
-              <Badge variant="danger">
-                <AlertTriangle className="w-3 h-3" />
-                {t.modePaused}
-              </Badge>
-            ) : (
-              <Badge variant="warning">{t.modeMonitorOnly}</Badge>
-            )}
-          </div>
-
-          <div
-            dir="ltr"
-            className="flex items-center gap-3 font-mono text-xs font-semibold shrink-0"
-          >
-            <span className="inline-flex items-center gap-1 text-emerald-500">
-              <ArrowDown className="w-3.5 h-3.5" />
-              {formatSpeedBps(totalDownloadBps)}
-            </span>
-            <span className="inline-flex items-center gap-1 text-orange-500">
-              <ArrowUp className="w-3.5 h-3.5" />
-              {formatSpeedBps(totalUploadBps)}
-            </span>
-          </div>
+          <ActiveNetworkBadges fallbackNetworks={fallbackNetworks} firewallMode={firewallMode} />
+          <LiveSpeedReadout fallbackNetworks={fallbackNetworks} />
         </div>
 
         {globalError && (
           <div
             dir="ltr"
-            className="mt-2.5 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-1.5 text-[11px] font-mono text-rose-500 break-all"
+            className="mt-2.5 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-1.5 text-[11px] font-mono text-rose-500 break-all select-text"
           >
             {globalError instanceof Error ? globalError.message : String(globalError)}
           </div>
         )}
 
         {panicReset.isSuccess && !globalError && (
-          <div className="mt-2.5 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-500">
-            {t.panicResetSuccess}
+          <div className="mt-2.5 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-500 flex items-center justify-between gap-2">
+            <span>{t.panicResetSuccess}</span>
+            <button
+              type="button"
+              onClick={() => panicReset.reset()}
+              aria-label={t.closeLabel}
+              className="p-0.5 rounded-md text-emerald-500/80 hover:text-emerald-500 hover:bg-emerald-500/15 transition-colors"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
           </div>
         )}
       </div>

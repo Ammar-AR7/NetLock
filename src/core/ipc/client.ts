@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
+  AppIconEntry,
   AskToConnectDecision,
   ConnectionSnapshot,
   FirewallMode,
@@ -15,6 +16,7 @@ import type {
   ServiceAction,
   ShortcutActionEvent,
   SystemSnapshot,
+  TaskbarWidgetConfig,
   UpdateCheckResult,
   UpdateProgressPayload,
 } from '@/types/ipc';
@@ -42,6 +44,49 @@ export async function invokeIpc<T extends IpcResponse['type']>(
   return resp as Extract<IpcResponse, { type: T }> extends never
     ? IpcResponse
     : Extract<IpcResponse, { type: T }>;
+}
+
+export async function fetchAppVersion(): Promise<string> {
+  if (!isTauriRuntime()) {
+    return '2.0.0';
+  }
+  return invoke<string>('get_app_version');
+}
+
+export async function openPathInExplorer(path: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('open_path_in_explorer', { path });
+}
+
+export async function syncTaskbarWidgetSettings(config: TaskbarWidgetConfig): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('sync_taskbar_widget_settings', { config });
+}
+
+export async function listenTaskbarWidgetChanged(
+  handler: (config: TaskbarWidgetConfig) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<TaskbarWidgetConfig>('netlock://taskbar-widget-changed', (e) => handler(e.payload));
+}
+
+export async function listenOpenAnalytics(handler: () => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen('netlock://open-analytics', () => handler());
+}
+
+export async function fetchAppIcons(appIds: string[]): Promise<AppIconEntry[]> {
+  if (!isTauriRuntime() || appIds.length === 0) return [];
+  const res = await invokeIpc(
+    { method: 'get_app_icons', params: { app_ids: appIds } },
+    'app_icons'
+  );
+  return res.data;
+}
+
+export async function dismissAskToConnect(promptId: string): Promise<void> {
+  if (!isTauriRuntime() || !promptId) return;
+  await invokeIpc({ method: 'dismiss_ask_to_connect', params: { prompt_id: promptId } });
 }
 
 export async function fetchHostStatus(): Promise<HostStatusResponse> {

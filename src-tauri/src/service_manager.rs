@@ -32,6 +32,16 @@ fn find_in_dir_variants(dir: &Path) -> Option<PathBuf> {
     None
 }
 
+fn system_sc_path() -> String {
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32")
+        .join("sc.exe")
+        .to_string_lossy()
+        .to_string()
+}
+
 pub fn find_service_binary(resource_dir: Option<&Path>) -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -39,19 +49,23 @@ pub fn find_service_binary(resource_dir: Option<&Path>) -> Option<PathBuf> {
                 return Some(found);
             }
 
-            // Dev builds run from target/{debug,release}; inspect ancestor target dirs.
-            let mut cursor = Some(dir);
-            for _ in 0..5 {
-                if let Some(base) = cursor {
-                    for profile in ["release", "debug"] {
-                        let candidate = base.join("target").join(profile).join("netlock-service.exe");
-                        if candidate.is_file() {
-                            return Some(candidate);
+            #[cfg(debug_assertions)]
+            {
+                // Dev builds run from target/{debug,release}; inspect ancestor target dirs only in debug builds.
+                let mut cursor = Some(dir);
+                for _ in 0..5 {
+                    if let Some(base) = cursor {
+                        for profile in ["release", "debug"] {
+                            let candidate =
+                                base.join("target").join(profile).join("netlock-service.exe");
+                            if candidate.is_file() {
+                                return Some(candidate);
+                            }
                         }
+                        cursor = base.parent();
+                    } else {
+                        break;
                     }
-                    cursor = base.parent();
-                } else {
-                    break;
                 }
             }
         }
@@ -63,6 +77,7 @@ pub fn find_service_binary(resource_dir: Option<&Path>) -> Option<PathBuf> {
         }
     }
 
+    #[cfg(debug_assertions)]
     if let Ok(cwd) = std::env::current_dir() {
         for base in [cwd.as_path(), cwd.parent().unwrap_or(cwd.as_path())] {
             for profile in ["release", "debug"] {
@@ -257,7 +272,8 @@ pub fn execute_service_action(
 ) -> Result<String, String> {
     match action {
         ServiceAction::Start => {
-            shell_execute_runas("sc.exe", "start NetLockService", false)?;
+            let sc_exe = system_sc_path();
+            shell_execute_runas(&sc_exe, "start NetLockService", false)?;
             Ok("Requested UAC elevation to start NetLockService.".into())
         }
         ServiceAction::InstallAndStart => {
@@ -288,17 +304,19 @@ pub fn execute_service_action(
             Ok("Requested UAC elevation to stop and uninstall NetLockService.".into())
         }
         ServiceAction::FullUninstallApp => {
-            if let Some(exe) = find_service_binary(resource_dir) {
-                let exe_str = exe.to_string_lossy().to_string();
-                shell_execute_runas(&exe_str, "--uninstall", false)?;
-            }
+            // Avoid double-UAC race: when NSIS uninstall.exe exists, its NSIS_HOOK_PREUNINSTALL
+            // executes netlock-service.exe --uninstall synchronously in the same elevated session.
             if let Some(uninstaller) = find_nsis_uninstaller() {
                 let uninst_str = uninstaller.to_string_lossy().to_string();
                 shell_execute_runas(&uninst_str, "", true)?;
                 return Ok(format!(
-                    "Removed NetLockService, WFP filters, Windows Update locks & autostart; launched {}.",
+                    "Launched {} to stop and remove NetLockService, WFP filters, and application files.",
                     uninst_str
                 ));
+            }
+            if let Some(exe) = find_service_binary(resource_dir) {
+                let exe_str = exe.to_string_lossy().to_string();
+                shell_execute_runas(&exe_str, "--uninstall", false)?;
             }
             Ok(
                 "Removed NetLockService, WFP filters, Windows Update locks, and autostart cleanly (no NSIS uninstall.exe present in dev/portable run)."

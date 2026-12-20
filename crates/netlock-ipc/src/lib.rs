@@ -13,7 +13,7 @@ use thiserror::Error;
 pub const PIPE_NAME: &str = r"\\.\pipe\NetLockService";
 
 /// Protocol version for compatibility checks between Tauri host and Windows Service.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Maximum newline-delimited JSON frame size (16 MiB) to protect against malformed frames.
 pub const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -48,6 +48,10 @@ pub struct IpcClientMessage {
 pub enum IpcRequest {
     Ping,
     GetSnapshot,
+    GetSnapshotLite,
+    GetAppIcons {
+        app_ids: Vec<String>,
+    },
     SubscribeEvents,
     SetFirewallMode {
         mode: FirewallMode,
@@ -108,6 +112,9 @@ pub enum IpcRequest {
         prompt_id: String,
         decision: AskToConnectDecision,
     },
+    DismissAskToConnect {
+        prompt_id: String,
+    },
     RespondQuotaAlert {
         alert_id: String,
         profile_id: String,
@@ -153,6 +160,13 @@ pub struct SystemSnapshot {
     pub update_block_report: WindowsUpdateBlockReport,
 }
 
+/// Compact icon payload returned by `GetAppIcons` for lazy on-demand icon loading.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppIconEntry {
+    pub id: String,
+    pub icon_base64: String,
+}
+
 /// Live traffic tick payload (per-app + per-adapter).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrafficSnapshot {
@@ -161,6 +175,18 @@ pub struct TrafficSnapshot {
     pub total_download_bps: u64,
     pub active_networks: Vec<ActiveNetworkInfo>,
     pub apps: Vec<AppTrafficStats>,
+    #[serde(default)]
+    pub total_session_download_bytes: u64,
+    #[serde(default)]
+    pub total_session_upload_bytes: u64,
+    #[serde(default)]
+    pub total_today_download_bytes: u64,
+    #[serde(default)]
+    pub total_today_upload_bytes: u64,
+    #[serde(default)]
+    pub total_month_download_bytes: u64,
+    #[serde(default)]
+    pub total_month_upload_bytes: u64,
 }
 
 /// Firewall state payload after mode / WARP guard switches.
@@ -194,6 +220,7 @@ pub enum IpcResponse {
     Subscribed,
     Ok,
     Snapshot(SystemSnapshot),
+    AppIcons(Vec<AppIconEntry>),
     FirewallState(FirewallStatePayload),
     UpdateBlockResult(WindowsUpdateBlockReport),
     PanicResetResult(PanicResetReport),
@@ -209,6 +236,14 @@ pub enum IpcResponse {
     Settings(AppSettings),
     Guardrails(Vec<CoreGuardrail>),
     EngineStatus(EngineStatus),
+}
+
+fn default_prompt_reason() -> String {
+    "outbound_attempt".to_string()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Ask-to-Connect popup payload pushed to subscribed UI clients.
@@ -228,6 +263,14 @@ pub struct AskToConnectPrompt {
     pub network_profile_id: String,
     pub network_name: String,
     pub family_member_count: usize,
+    #[serde(default)]
+    pub install_dir: Option<String>,
+    #[serde(default = "default_prompt_reason")]
+    pub reason: String,
+    #[serde(default)]
+    pub is_new_install: bool,
+    #[serde(default = "default_true")]
+    pub network_capable: bool,
 }
 
 /// Quota threshold reached alert payload (for Cut / Continue prompt).
@@ -305,8 +348,8 @@ impl IpcServerMessage {
 /// Serializes any IPC frame as a single UTF-8 NDJSON line.
 pub fn encode_line<T: Serialize>(value: &T) -> Result<String, IpcCodecError> {
     let mut line = serde_json::to_string(value)?;
-    if line.len() > MAX_IPC_FRAME_BYTES {
-        return Err(IpcCodecError::FrameTooLarge(line.len()));
+    if line.len() + 1 > MAX_IPC_FRAME_BYTES {
+        return Err(IpcCodecError::FrameTooLarge(line.len() + 1));
     }
     line.push('\n');
     Ok(line)
@@ -376,6 +419,10 @@ mod tests {
             network_profile_id: "__default_unknown__".into(),
             network_name: "Home Wi-Fi".into(),
             family_member_count: 1,
+            install_dir: Some(r"C:\Windows\System32".into()),
+            reason: "outbound_attempt".into(),
+            is_new_install: false,
+            network_capable: true,
         }));
         let line = encode_line(&prompt).expect("encode event");
         assert!(line.contains(r#""kind":"event""#));
@@ -395,5 +442,98 @@ mod tests {
         let huge = "a".repeat(MAX_IPC_FRAME_BYTES + 1);
         let err = decode_client_message(&huge).expect_err("must reject oversized frame");
         assert!(matches!(err, IpcCodecError::FrameTooLarge(_)));
+    }
+
+    #[test]
+    fn encode_line_checks_trailing_newline_against_max_frame_bytes() {
+        // JSON string adds 2 quote bytes + 1 trailing newline = 3 overhead bytes.
+        let exact_fit = "a".repeat(MAX_IPC_FRAME_BYTES - 3);
+        let ok = encode_line(&exact_fit).expect("exact MAX_IPC_FRAME_BYTES frame fits");
+        assert_eq!(ok.len(), MAX_IPC_FRAME_BYTES);
+
+        let one_too_big = "a".repeat(MAX_IPC_FRAME_BYTES - 2);
+        let err = encode_line(&one_too_big).expect_err("MAX_IPC_FRAME_BYTES + 1 must fail");
+        assert!(matches!(err, IpcCodecError::FrameTooLarge(n) if n == MAX_IPC_FRAME_BYTES + 1));
+    }
+
+    #[test]
+    fn roundtrip_v2_ipc_variants_and_defaults() {
+        assert_eq!(PROTOCOL_VERSION, 2);
+
+        for (req, expected_method) in [
+            (IpcRequest::GetSnapshotLite, r#""method":"get_snapshot_lite""#),
+            (
+                IpcRequest::GetAppIcons {
+                    app_ids: vec!["app_1".into(), "fam_2".into()],
+                },
+                r#""method":"get_app_icons""#,
+            ),
+            (
+                IpcRequest::DismissAskToConnect {
+                    prompt_id: "p-99".into(),
+                },
+                r#""method":"dismiss_ask_to_connect""#,
+            ),
+        ] {
+            let msg = IpcClientMessage {
+                id: "v2-req".into(),
+                request: req,
+            };
+            let line = encode_line(&msg).expect("encode v2 request");
+            assert!(line.contains(expected_method), "missing {expected_method} in {line}");
+            assert_eq!(decode_client_message(&line).expect("decode v2 request"), msg);
+        }
+
+        let icon_resp = IpcServerMessage::ok(
+            "v2-icons",
+            IpcResponse::AppIcons(vec![AppIconEntry {
+                id: "app_1".into(),
+                icon_base64: "data:image/png;base64,AAAA".into(),
+            }]),
+        );
+        let icon_line = encode_line(&icon_resp).expect("encode app_icons");
+        assert!(icon_line.contains(r#""type":"app_icons""#));
+        assert_eq!(decode_server_message(&icon_line).expect("decode app_icons"), icon_resp);
+
+        // Legacy v1 AskToConnectPrompt defaults new fields cleanly
+        let legacy_prompt_json = r#"{
+            "prompt_id": "p-1",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "app_id": "app_1",
+            "family_id": "fam_1",
+            "app_name": "app.exe",
+            "exe_path": "C:\\app.exe",
+            "publisher": null,
+            "icon_base64": null,
+            "remote_addr": "1.1.1.1",
+            "remote_port": 443,
+            "protocol": "TCP",
+            "network_profile_id": "__default_unknown__",
+            "network_name": "Default",
+            "family_member_count": 1
+        }"#;
+        let prompt: AskToConnectPrompt =
+            serde_json::from_str(legacy_prompt_json).expect("decode legacy prompt");
+        assert_eq!(prompt.install_dir, None);
+        assert_eq!(prompt.reason, "outbound_attempt");
+        assert!(!prompt.is_new_install);
+        assert!(prompt.network_capable);
+
+        // Legacy v1 TrafficSnapshot defaults total counters to 0
+        let legacy_snap_json = r#"{
+            "timestamp": "2026-01-01T00:00:00Z",
+            "total_upload_bps": 10,
+            "total_download_bps": 20,
+            "active_networks": [],
+            "apps": []
+        }"#;
+        let snap: TrafficSnapshot =
+            serde_json::from_str(legacy_snap_json).expect("decode legacy snapshot");
+        assert_eq!(snap.total_session_download_bytes, 0);
+        assert_eq!(snap.total_session_upload_bytes, 0);
+        assert_eq!(snap.total_today_download_bytes, 0);
+        assert_eq!(snap.total_today_upload_bytes, 0);
+        assert_eq!(snap.total_month_download_bytes, 0);
+        assert_eq!(snap.total_month_upload_bytes, 0);
     }
 }

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BadgeCheck,
   Compass,
@@ -16,11 +16,128 @@ import { PageIntroBanner } from '@/components/ui/PageIntroBanner';
 import { useTranslation } from '@/core/i18n/useTranslation';
 import {
   useHostStatusQuery,
+  useLazyAppIcon,
   useNetLockMutations,
   useSnapshotQuery,
 } from '@/core/query/useNetLockData';
 import { formatIconSrc } from '@/core/utils/format';
-import type { AppExecutable, AppFamily, DiscoverySource } from '@/types/ipc';
+import type { AppExecutable, AppFamily, DiscoverySource, RuleAction } from '@/types/ipc';
+
+const INITIAL_VISIBLE_COUNT = 50;
+const LOAD_MORE_STEP = 50;
+
+interface DiscoveryExeCardProps {
+  family: AppFamily;
+  exe: AppExecutable;
+  selected: boolean;
+  connected: boolean;
+  busy: boolean;
+  sourceLabelText: string;
+  allowExeBtn: string;
+  blockExeBtn: string;
+  onSelect: (familyId: string) => void;
+  onSetRule: (exeId: string, action: RuleAction) => void;
+}
+
+const DiscoveryExeCard: React.FC<DiscoveryExeCardProps> = React.memo(
+  ({
+    family,
+    exe,
+    selected,
+    connected,
+    busy,
+    sourceLabelText,
+    allowExeBtn,
+    blockExeBtn,
+    onSelect,
+    onSetRule,
+  }) => {
+    const rawIcon = useLazyAppIcon(exe.id, exe.icon_base64 || family.icon_base64);
+    const iconSrc = formatIconSrc(rawIcon);
+
+    return (
+      <Card
+        role="button"
+        tabIndex={0}
+        aria-pressed={selected}
+        onClick={() => onSelect(family.id)}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return;
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onSelect(family.id);
+          }
+        }}
+        className={`p-3.5 cursor-pointer transition-all outline-none focus-visible:ring-2 focus-visible:ring-[var(--primary-color)] ${
+          selected ? 'border-[var(--primary-color)] ring-1 ring-[var(--primary-color)]/40' : ''
+        }`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0 flex-1">
+            {iconSrc ? (
+              <img
+                src={iconSrc}
+                alt={exe.name}
+                loading="lazy"
+                className="w-9 h-9 rounded-xl object-contain bg-slate-500/10 p-1 shrink-0"
+              />
+            ) : (
+              <div className="w-9 h-9 rounded-xl bg-[var(--primary-soft)] text-[var(--primary-color)] flex items-center justify-center font-black text-xs shrink-0">
+                {exe.name.trim().charAt(0).toUpperCase() || 'A'}
+              </div>
+            )}
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="font-bold text-sm truncate">{exe.name}</span>
+                {exe.publisher_verified && (
+                  <BadgeCheck className="w-3.5 h-3.5 text-sky-500 shrink-0" />
+                )}
+                <Badge variant="neutral" className="text-[10px]">
+                  {sourceLabelText}
+                </Badge>
+              </div>
+              <p
+                dir="ltr"
+                title={exe.exe_path}
+                className="text-[11px] font-mono text-[var(--muted-text)] truncate mt-0.5 select-text"
+              >
+                {exe.exe_path}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <Button
+              size="xs"
+              variant="success"
+              disabled={!connected || busy}
+              onClick={(e) => {
+                e.stopPropagation();
+                onSetRule(exe.id, 'allow');
+              }}
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              <span>{allowExeBtn}</span>
+            </Button>
+            <Button
+              size="xs"
+              variant="danger"
+              disabled={!connected || busy}
+              onClick={(e) => {
+                e.stopPropagation();
+                onSetRule(exe.id, 'block');
+              }}
+            >
+              <ShieldBan className="w-3.5 h-3.5" />
+              <span>{blockExeBtn}</span>
+            </Button>
+          </div>
+        </div>
+      </Card>
+    );
+  }
+);
+DiscoveryExeCard.displayName = 'DiscoveryExeCard';
 
 export const DiscoveryPage: React.FC = () => {
   const { t } = useTranslation();
@@ -32,8 +149,14 @@ export const DiscoveryPage: React.FC = () => {
   const [search, setSearch] = useState('');
   const [sourceFilter, setSourceFilter] = useState<'all' | DiscoverySource>('all');
   const [selectedFamilyId, setSelectedFamilyId] = useState<string | null>(null);
+  const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_COUNT);
+  const sentinelRef = useRef<HTMLDivElement | null>(null);
 
   const families = snapshotQuery.data?.families ?? [];
+
+  useEffect(() => {
+    setVisibleCount(INITIAL_VISIBLE_COUNT);
+  }, [search, sourceFilter]);
 
   const flatEntries = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -56,6 +179,28 @@ export const DiscoveryPage: React.FC = () => {
     return list;
   }, [families, search, sourceFilter]);
 
+  const visibleEntries = useMemo(
+    () => flatEntries.slice(0, visibleCount),
+    [flatEntries, visibleCount]
+  );
+  const hasMore = visibleEntries.length < flatEntries.length;
+
+  useEffect(() => {
+    if (!hasMore) return;
+    const node = sentinelRef.current;
+    if (!node || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setVisibleCount((curr) => Math.min(flatEntries.length, curr + LOAD_MORE_STEP));
+        }
+      },
+      { rootMargin: '220px' }
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [hasMore, flatEntries.length]);
+
   const selectedFamily = useMemo(() => {
     if (selectedFamilyId) {
       const found = families.find((f) => f.id === selectedFamilyId);
@@ -77,6 +222,12 @@ export const DiscoveryPage: React.FC = () => {
   const sourceLabel = (src: DiscoverySource): string =>
     sourceTabs.find((tab) => tab.id === src)?.label ?? src;
 
+  const actionLabel = (action: RuleAction): string => {
+    if (action === 'allow') return t.allow;
+    if (action === 'block') return t.block;
+    return t.inherit;
+  };
+
   const discoveryError = scanApps.error || setFamilyRule.error || setExecutableRule.error;
 
   return (
@@ -89,7 +240,7 @@ export const DiscoveryPage: React.FC = () => {
       {discoveryError && (
         <div
           dir="ltr"
-          className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3.5 py-2 text-xs font-mono text-rose-500 break-all"
+          className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3.5 py-2 text-xs font-mono text-rose-500 break-all select-text"
         >
           {discoveryError instanceof Error ? discoveryError.message : String(discoveryError)}
         </div>
@@ -158,85 +309,56 @@ export const DiscoveryPage: React.FC = () => {
               {t.noAppsMatch}
             </Card>
           ) : (
-            flatEntries.map(({ family, exe }) => {
-              const selected = selectedFamily?.id === family.id;
-              const iconSrc = formatIconSrc(exe.icon_base64 || family.icon_base64);
-              return (
-                <Card
-                  key={exe.id}
-                  onClick={() => setSelectedFamilyId(family.id)}
-                  className={`p-3.5 cursor-pointer transition-all ${
-                    selected ? 'border-[var(--primary-color)] ring-1 ring-[var(--primary-color)]/40' : ''
-                  }`}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex items-center gap-3 min-w-0 flex-1">
-                      {iconSrc ? (
-                        <img
-                          src={iconSrc}
-                          alt={exe.name}
-                          className="w-9 h-9 rounded-xl object-contain bg-slate-500/10 p-1 shrink-0"
-                        />
-                      ) : (
-                        <div className="w-9 h-9 rounded-xl bg-[var(--primary-soft)] text-[var(--primary-color)] flex items-center justify-center font-black text-xs shrink-0">
-                          {exe.name.charAt(0).toUpperCase()}
-                        </div>
-                      )}
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <span className="font-bold text-sm truncate">{exe.name}</span>
-                          {exe.publisher_verified && (
-                            <BadgeCheck className="w-3.5 h-3.5 text-sky-500 shrink-0" />
-                          )}
-                          <Badge variant="neutral" className="text-[10px]">
-                            {sourceLabel(exe.discovery_source)}
-                          </Badge>
-                        </div>
-                        <p
-                          dir="ltr"
-                          title={exe.exe_path}
-                          className="text-[11px] font-mono text-[var(--muted-text)] truncate mt-0.5"
-                        >
-                          {exe.exe_path}
-                        </p>
-                      </div>
-                    </div>
+            <>
+              <div className="flex items-center justify-between px-1 text-[11px] font-semibold text-[var(--muted-text)]">
+                <span>
+                  {t.showingCountOfTotal
+                    .replace('{shown}', String(visibleEntries.length))
+                    .replace('{total}', String(flatEntries.length))}
+                </span>
+              </div>
 
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <Button
-                        size="xs"
-                        variant="success"
-                        disabled={!connected || setExecutableRule.isPending}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setExecutableRule.mutate({ exe_id: exe.id, action: 'allow' });
-                        }}
-                      >
-                        <ShieldCheck className="w-3.5 h-3.5" />
-                        <span>{t.allowExeBtn}</span>
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="danger"
-                        disabled={!connected || setExecutableRule.isPending}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setExecutableRule.mutate({ exe_id: exe.id, action: 'block' });
-                        }}
-                      >
-                        <ShieldBan className="w-3.5 h-3.5" />
-                        <span>{t.blockExeBtn}</span>
-                      </Button>
-                    </div>
-                  </div>
-                </Card>
-              );
-            })
+              {visibleEntries.map(({ family, exe }) => (
+                <DiscoveryExeCard
+                  key={exe.id}
+                  family={family}
+                  exe={exe}
+                  selected={selectedFamily?.id === family.id}
+                  connected={connected}
+                  busy={setExecutableRule.isPending}
+                  sourceLabelText={sourceLabel(exe.discovery_source)}
+                  allowExeBtn={t.allowExeBtn}
+                  blockExeBtn={t.blockExeBtn}
+                  onSelect={setSelectedFamilyId}
+                  onSetRule={(exeId, action) =>
+                    setExecutableRule.mutate({ exe_id: exeId, action })
+                  }
+                />
+              ))}
+
+              {hasMore && (
+                <div ref={sentinelRef} className="pt-2 flex justify-center">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() =>
+                      setVisibleCount((curr) =>
+                        Math.min(flatEntries.length, curr + LOAD_MORE_STEP)
+                      )
+                    }
+                  >
+                    <span>
+                      {t.loadMoreBtn} ({flatEntries.length - visibleEntries.length})
+                    </span>
+                  </Button>
+                </div>
+              )}
+            </>
           )}
         </div>
 
         {/* Sticky Dependency Preview Card */}
-        <div data-tour="discovery-preview" className="lg:col-span-5 lg:sticky lg:top-20 min-w-0">
+        <div data-tour="discovery-preview" className="lg:col-span-5 lg:sticky lg:top-4 min-w-0">
           <Card className="p-4 sm:p-5 space-y-3">
             <div className="flex items-center gap-2">
               <FolderTree className="w-4 h-4 text-[var(--primary-color)] shrink-0" />
@@ -249,10 +371,10 @@ export const DiscoveryPage: React.FC = () => {
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-bold text-sm truncate">{selectedFamily.name}</span>
                     <Badge variant={selectedFamily.action === 'allow' ? 'success' : 'danger'}>
-                      {selectedFamily.action === 'allow' ? t.allow : t.block}
+                      {actionLabel(selectedFamily.action)}
                     </Badge>
                   </div>
-                  <p dir="ltr" className="text-[11px] font-mono text-[var(--muted-text)] break-all">
+                  <p dir="ltr" className="text-[11px] font-mono text-[var(--muted-text)] break-all select-text">
                     {selectedFamily.install_root}
                   </p>
                   <p className="text-xs text-[var(--muted-text)]">
@@ -268,7 +390,7 @@ export const DiscoveryPage: React.FC = () => {
                     >
                       <div className="min-w-0">
                         <p className="font-semibold truncate">{member.name}</p>
-                        <p dir="ltr" className="text-[10px] font-mono text-[var(--muted-text)] truncate">
+                        <p dir="ltr" className="text-[10px] font-mono text-[var(--muted-text)] truncate select-text">
                           {member.exe_path}
                         </p>
                       </div>
@@ -281,7 +403,7 @@ export const DiscoveryPage: React.FC = () => {
                               : 'neutral'
                         }
                       >
-                        {member.action}
+                        {actionLabel(member.action)}
                       </Badge>
                     </div>
                   ))}

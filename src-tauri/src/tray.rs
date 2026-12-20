@@ -7,7 +7,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Wry};
 use tauri_plugin_autostart::ManagerExt;
 
-use crate::ipc_client;
+use crate::{ipc_client, shortcuts, taskbar_widget};
 
 pub static IS_QUITTING: AtomicBool = AtomicBool::new(false);
 
@@ -15,7 +15,9 @@ pub static IS_QUITTING: AtomicBool = AtomicBool::new(false);
 struct TrayMenuValues {
     locale: String,
     firewall_mode: FirewallMode,
+    last_active_mode: FirewallMode,
     update_block_enabled: bool,
+    taskbar_widget_enabled: bool,
     autostart_enabled: bool,
 }
 
@@ -24,7 +26,9 @@ impl Default for TrayMenuValues {
         Self {
             locale: "ar".to_string(),
             firewall_mode: FirewallMode::WhitelistGuard,
+            last_active_mode: FirewallMode::WhitelistGuard,
             update_block_enabled: false,
+            taskbar_widget_enabled: true,
             autostart_enabled: false,
         }
     }
@@ -34,6 +38,7 @@ struct TrayHandles {
     open_item: MenuItem<Wry>,
     guard_item: CheckMenuItem<Wry>,
     update_item: CheckMenuItem<Wry>,
+    taskbar_widget_item: CheckMenuItem<Wry>,
     panic_item: MenuItem<Wry>,
     autostart_item: CheckMenuItem<Wry>,
     quit_item: MenuItem<Wry>,
@@ -58,8 +63,15 @@ impl TrayRuntimeState {
         if let Some(ref mut h) = *guard {
             h.values.locale = settings.locale.clone();
             h.values.firewall_mode = settings.firewall_mode;
+            if settings.firewall_mode != FirewallMode::Paused {
+                h.values.last_active_mode = settings.firewall_mode;
+            }
             h.values.update_block_enabled = settings.windows_update_block_enabled;
-            h.values.autostart_enabled = app.autolaunch().is_enabled().unwrap_or(settings.autostart_enabled);
+            h.values.taskbar_widget_enabled = settings.taskbar_widget_enabled;
+            h.values.autostart_enabled = app
+                .autolaunch()
+                .is_enabled()
+                .unwrap_or(settings.autostart_enabled);
             apply_tray_labels(h);
         }
     }
@@ -71,6 +83,9 @@ impl TrayRuntimeState {
         };
         if let Some(ref mut h) = *guard {
             h.values.firewall_mode = mode;
+            if mode != FirewallMode::Paused {
+                h.values.last_active_mode = mode;
+            }
             apply_tray_labels(h);
         }
     }
@@ -82,6 +97,17 @@ impl TrayRuntimeState {
         };
         if let Some(ref mut h) = *guard {
             h.values.update_block_enabled = enabled;
+            apply_tray_labels(h);
+        }
+    }
+
+    pub fn update_taskbar_widget_enabled(&self, enabled: bool) {
+        let mut guard = match self.handles.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(ref mut h) = *guard {
+            h.values.taskbar_widget_enabled = enabled;
             apply_tray_labels(h);
         }
     }
@@ -110,6 +136,10 @@ impl TrayRuntimeState {
         let v = self.current_values();
         (v.firewall_mode, v.update_block_enabled)
     }
+
+    pub fn current_last_active_mode(&self) -> FirewallMode {
+        self.current_values().last_active_mode
+    }
 }
 
 fn apply_tray_labels(h: &TrayHandles) {
@@ -117,21 +147,23 @@ fn apply_tray_labels(h: &TrayHandles) {
     let guard_on = h.values.firewall_mode == FirewallMode::WhitelistGuard;
 
     let open_label = if is_ar { "فتح لوحة التحكم" } else { "Open Dashboard" };
-    let guard_label = if is_ar {
-        if guard_on {
-            "الحظر الفوري مفعّل (اضغط لإيقاف الحظر)"
-        } else {
-            "تفعيل الحظر الفوري (Whitelist Guard)"
-        }
-    } else if guard_on {
-        "Whitelist Guard Active (Click to Pause)"
-    } else {
-        "Enable Whitelist Guard"
+    let guard_label = match (is_ar, h.values.firewall_mode) {
+        (true, FirewallMode::WhitelistGuard) => "الحظر الفوري مفعّل (اضغط للإيقاف المؤقت)",
+        (true, FirewallMode::MonitorOnly) => "وضع المراقبة فقط (اضغط لتفعيل الحظر)",
+        (true, FirewallMode::Paused) => "الحماية متوقفة مؤقتاً (اضغط لتفعيل الحظر)",
+        (false, FirewallMode::WhitelistGuard) => "Whitelist Guard Active (Click to Pause)",
+        (false, FirewallMode::MonitorOnly) => "Monitor Only (Click to Enable Guard)",
+        (false, FirewallMode::Paused) => "Protection Paused (Click to Enable Guard)",
     };
     let update_label = if is_ar {
         "حظر تحديثات ويندوز"
     } else {
         "Windows Update Block"
+    };
+    let taskbar_label = if is_ar {
+        "شريط سرعة الشبكة في شريط المهام"
+    } else {
+        "Taskbar Speed Widget"
     };
     let panic_label = if is_ar {
         "استعادة الوضع الافتراضي (Panic Reset)"
@@ -154,6 +186,12 @@ fn apply_tray_labels(h: &TrayHandles) {
     let _ = h.guard_item.set_checked(guard_on);
     let _ = h.update_item.set_text(update_label);
     let _ = h.update_item.set_checked(h.values.update_block_enabled);
+    let _ = h
+        .taskbar_widget_item
+        .set_text(taskbar_label);
+    let _ = h
+        .taskbar_widget_item
+        .set_checked(h.values.taskbar_widget_enabled);
     let _ = h.panic_item.set_text(panic_label);
     let _ = h.autostart_item.set_text(autostart_label);
     let _ = h.autostart_item.set_checked(h.values.autostart_enabled);
@@ -191,6 +229,14 @@ pub fn setup_tray(app: &tauri::App, tray_state: TrayRuntimeState) -> tauri::Resu
         false,
         None::<&str>,
     )?;
+    let taskbar_widget_item = CheckMenuItem::with_id(
+        app,
+        "toggle_taskbar_widget",
+        "شريط سرعة الشبكة في شريط المهام",
+        true,
+        true,
+        None::<&str>,
+    )?;
     let panic_item = MenuItem::with_id(
         app,
         "panic_reset",
@@ -219,6 +265,7 @@ pub fn setup_tray(app: &tauri::App, tray_state: TrayRuntimeState) -> tauri::Resu
             &sep1,
             &guard_item,
             &update_item,
+            &taskbar_widget_item,
             &panic_item,
             &sep2,
             &autostart_item,
@@ -236,6 +283,7 @@ pub fn setup_tray(app: &tauri::App, tray_state: TrayRuntimeState) -> tauri::Resu
             open_item,
             guard_item,
             update_item,
+            taskbar_widget_item,
             panic_item,
             autostart_item,
             quit_item,
@@ -266,7 +314,7 @@ pub fn setup_tray(app: &tauri::App, tray_state: TrayRuntimeState) -> tauri::Resu
                 let state_clone = tray_state_menu.clone();
                 tauri::async_runtime::spawn(async move {
                     if let Ok(IpcResponse::FirewallState(fw)) =
-                        ipc_client::send_rpc(IpcRequest::SetFirewallMode { mode: next_mode }, 4000)
+                        ipc_client::send_rpc(IpcRequest::SetFirewallMode { mode: next_mode }, 15_000)
                             .await
                     {
                         state_clone.update_mode(&app_handle, fw.firewall_mode);
@@ -286,7 +334,7 @@ pub fn setup_tray(app: &tauri::App, tray_state: TrayRuntimeState) -> tauri::Resu
                         IpcRequest::SetUpdateBlock {
                             enabled: next_enabled,
                         },
-                        5000,
+                        15_000,
                     )
                     .await
                     {
@@ -298,11 +346,15 @@ pub fn setup_tray(app: &tauri::App, tray_state: TrayRuntimeState) -> tauri::Resu
                     }
                 });
             }
+            "toggle_taskbar_widget" => {
+                let enabled = taskbar_widget::toggle_enabled_and_emit();
+                tray_state_menu.update_taskbar_widget_enabled(enabled);
+            }
             "panic_reset" => {
                 let app_handle = app.clone();
                 let state_clone = tray_state_menu.clone();
                 tauri::async_runtime::spawn(async move {
-                    if ipc_client::send_rpc(IpcRequest::PanicReset, 6000).await.is_ok() {
+                    if ipc_client::send_rpc(IpcRequest::PanicReset, 20_000).await.is_ok() {
                         state_clone.update_mode(&app_handle, FirewallMode::WhitelistGuard);
                         state_clone.update_update_block(&app_handle, false);
                         let _ = app_handle.emit("netlock://tray-action", "panic_reset");
@@ -312,10 +364,13 @@ pub fn setup_tray(app: &tauri::App, tray_state: TrayRuntimeState) -> tauri::Resu
             "toggle_autostart" => {
                 let launcher = app.autolaunch();
                 let currently_enabled = launcher.is_enabled().unwrap_or(false);
-                if currently_enabled {
-                    let _ = launcher.disable();
+                let res = if currently_enabled {
+                    launcher.disable()
                 } else {
-                    let _ = launcher.enable();
+                    launcher.enable()
+                };
+                if let Err(err) = res {
+                    eprintln!("[NetLock tray] failed toggling Windows autostart: {err}");
                 }
                 let locale = tray_state_menu.current_values().locale;
                 tray_state_menu.update_locale_and_autostart(app, &locale);
@@ -323,6 +378,8 @@ pub fn setup_tray(app: &tauri::App, tray_state: TrayRuntimeState) -> tauri::Resu
             }
             "quit_app" => {
                 IS_QUITTING.store(true, Ordering::SeqCst);
+                taskbar_widget::shutdown();
+                shortcuts::shutdown();
                 let _ = app.remove_tray_by_id("main_tray");
                 app.exit(0);
             }

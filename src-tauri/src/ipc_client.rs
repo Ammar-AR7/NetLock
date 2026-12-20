@@ -10,6 +10,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::alerts::{self, PendingAlertsState};
+use crate::taskbar_widget;
 use crate::tray::{self, TrayRuntimeState};
 
 #[derive(Debug, Error)]
@@ -96,6 +97,42 @@ impl PipeConnectionState {
 }
 
 #[cfg(target_os = "windows")]
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<usize, PipeError> {
+    use tokio::io::AsyncBufReadExt;
+    out.clear();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(out.len());
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if out.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                return Err(PipeError::Codec(netlock_ipc::IpcCodecError::FrameTooLarge(
+                    out.len().saturating_add(take),
+                )));
+            }
+            out.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            return Ok(out.len());
+        }
+        let len = available.len();
+        if out.len().saturating_add(len) > max_bytes {
+            return Err(PipeError::Codec(netlock_ipc::IpcCodecError::FrameTooLarge(
+                out.len().saturating_add(len),
+            )));
+        }
+        out.extend_from_slice(available);
+        reader.consume(len);
+    }
+}
+
+#[cfg(target_os = "windows")]
 async fn open_named_pipe() -> Result<tokio::net::windows::named_pipe::NamedPipeClient, PipeError> {
     use tokio::net::windows::named_pipe::ClientOptions;
 
@@ -126,40 +163,37 @@ async fn open_named_pipe() -> Result<tokio::net::windows::named_pipe::NamedPipeC
 
 #[cfg(target_os = "windows")]
 pub async fn send_rpc(request: IpcRequest, timeout_ms: u64) -> Result<IpcResponse, PipeError> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncWriteExt, BufReader};
 
-    let client = open_named_pipe().await?;
     let req_id = Uuid::new_v4().to_string();
     let msg = IpcClientMessage {
         id: req_id.clone(),
         request,
     };
     let line = encode_line(&msg)?;
+    let max_frame = MAX_IPC_FRAME_BYTES.saturating_add(1);
 
     let fut = async move {
+        let client = open_named_pipe().await?;
         let (read_half, mut write_half) = tokio::io::split(client);
         write_half.write_all(line.as_bytes()).await?;
         write_half.flush().await?;
 
         let mut reader = BufReader::new(read_half);
-        let mut resp_buf = String::new();
+        let mut resp_bytes = Vec::with_capacity(4096);
         loop {
-            resp_buf.clear();
-            let bytes = reader.read_line(&mut resp_buf).await?;
+            let bytes = read_bounded_line(&mut reader, &mut resp_bytes, max_frame).await?;
             if bytes == 0 {
                 return Err(PipeError::ServiceUnavailable(
                     "Named pipe closed before response was received.".to_string(),
                 ));
             }
-            if resp_buf.len() > MAX_IPC_FRAME_BYTES {
-                return Err(PipeError::Codec(netlock_ipc::IpcCodecError::FrameTooLarge(
-                    resp_buf.len(),
-                )));
-            }
-            if resp_buf.trim().is_empty() {
+            let resp_str = std::str::from_utf8(&resp_bytes)
+                .map_err(|e| PipeError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
+            if resp_str.trim().is_empty() {
                 continue;
             }
-            match decode_server_message(&resp_buf)? {
+            match decode_server_message(resp_str)? {
                 IpcServerMessage::Response {
                     id,
                     ok,
@@ -203,19 +237,31 @@ pub fn spawn_event_subscriber(
     alerts_state: PendingAlertsState,
     tray_state: TrayRuntimeState,
 ) {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncWriteExt, BufReader};
+
+    let max_frame = MAX_IPC_FRAME_BYTES.saturating_add(1);
 
     tauri::async_runtime::spawn(async move {
         loop {
-            let client = match open_named_pipe().await {
-                Ok(c) => c,
-                Err(PipeError::AccessDenied(msg)) => {
+            let client = match tokio::time::timeout(Duration::from_secs(5), open_named_pipe()).await {
+                Ok(Ok(c)) => c,
+                Ok(Err(PipeError::AccessDenied(msg))) => {
                     conn_state.set_status(&app, false, "access_denied", Some(msg));
                     tokio::time::sleep(Duration::from_secs(3)).await;
                     continue;
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     conn_state.set_status(&app, false, "disconnected", Some(err.to_string()));
+                    tokio::time::sleep(Duration::from_millis(1800)).await;
+                    continue;
+                }
+                Err(_) => {
+                    conn_state.set_status(
+                        &app,
+                        false,
+                        "timeout",
+                        Some("Timed out opening NetLockService named pipe.".to_string()),
+                    );
                     tokio::time::sleep(Duration::from_millis(1800)).await;
                     continue;
                 }
@@ -229,7 +275,7 @@ pub fn spawn_event_subscriber(
             let encoded = match encode_line(&sub_msg) {
                 Ok(s) => s,
                 Err(e) => {
-                    conn_state.set_status(&app, false, "error", Some(e.to_string()));
+                    conn_state.set_status(&app, false, "protocol_error", Some(e.to_string()));
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     continue;
                 }
@@ -241,22 +287,95 @@ pub fn spawn_event_subscriber(
                 tokio::time::sleep(Duration::from_millis(1500)).await;
                 continue;
             }
-            let _ = write_half.flush().await;
-
-            conn_state.set_status(&app, true, "connected", None);
-
-            // Sync initial snapshot to tray right after connecting.
-            if let Ok(IpcResponse::Snapshot(snap)) = send_rpc(IpcRequest::GetSnapshot, 4000).await {
-                tray_state.update_from_settings(&app, &snap.settings);
-                let _ = app.emit("netlock://snapshot-synced", &snap);
+            if let Err(e) = write_half.flush().await {
+                conn_state.set_status(&app, false, "disconnected", Some(e.to_string()));
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                continue;
             }
 
             let mut reader = BufReader::new(read_half);
-            let mut line_buf = String::new();
+            let mut line_bytes = Vec::with_capacity(4096);
+            let mut pending_events = Vec::new();
+
+            // Only transition to "connected" after SubscribeEvents receives an ok response.
+            let ack_res = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let n = read_bounded_line(&mut reader, &mut line_bytes, max_frame).await?;
+                    if n == 0 {
+                        return Err(PipeError::ServiceUnavailable(
+                            "Service closed pipe before acknowledging subscription.".to_string(),
+                        ));
+                    }
+                    let line_str = std::str::from_utf8(&line_bytes).map_err(|e| {
+                        PipeError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                    })?;
+                    if line_str.trim().is_empty() {
+                        continue;
+                    }
+                    match decode_server_message(line_str)? {
+                        IpcServerMessage::Response {
+                            id, ok, error, ..
+                        } if id == sub_id => {
+                            if ok {
+                                return Ok(());
+                            }
+                            let err = error.unwrap_or_else(|| {
+                                netlock_ipc::IpcError::new(
+                                    "subscribe_failed",
+                                    "Service rejected SubscribeEvents request",
+                                )
+                            });
+                            return Err(PipeError::Remote {
+                                code: err.code,
+                                message: err.message,
+                            });
+                        }
+                        IpcServerMessage::Event { event } => {
+                            pending_events.push(event);
+                        }
+                        IpcServerMessage::Response { .. } => continue,
+                    }
+                }
+            })
+            .await;
+
+            match ack_res {
+                Ok(Ok(())) => {
+                    conn_state.set_status(&app, true, "connected", None);
+                }
+                Ok(Err(err)) => {
+                    conn_state.set_status(&app, false, "protocol_error", Some(err.to_string()));
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    continue;
+                }
+                Err(_) => {
+                    conn_state.set_status(
+                        &app,
+                        false,
+                        "timeout",
+                        Some("Timed out waiting for SubscribeEvents acknowledgement.".to_string()),
+                    );
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    continue;
+                }
+            }
+
+            // Replay any event frames that arrived right alongside the SubscribeEvents ack.
+            for event in pending_events {
+                handle_ipc_event(&app, &alerts_state, &tray_state, event);
+            }
+
+            // Sync initial lightweight snapshot to tray, native taskbar widget, and UI right after connecting.
+            if let Ok(IpcResponse::Snapshot(snap)) =
+                send_rpc(IpcRequest::GetSnapshotLite, 6000).await
+            {
+                tray_state.update_from_settings(&app, &snap.settings);
+                taskbar_widget::update_from_settings(&snap.settings);
+                let _ = app.emit("netlock://snapshot-synced", &snap);
+            }
 
             loop {
-                line_buf.clear();
-                match reader.read_line(&mut line_buf).await {
+                match read_bounded_line(&mut reader, &mut line_bytes, max_frame).await {
                     Ok(0) => {
                         conn_state.set_status(
                             &app,
@@ -267,14 +386,21 @@ pub fn spawn_event_subscriber(
                         break;
                     }
                     Ok(_) => {
-                        if line_buf.len() > MAX_IPC_FRAME_BYTES || line_buf.trim().is_empty() {
+                        let Ok(line_str) = std::str::from_utf8(&line_bytes) else {
+                            continue;
+                        };
+                        if line_str.trim().is_empty() {
                             continue;
                         }
                         if let Ok(IpcServerMessage::Event { event }) =
-                            decode_server_message(&line_buf)
+                            decode_server_message(line_str)
                         {
                             handle_ipc_event(&app, &alerts_state, &tray_state, event);
                         }
+                    }
+                    Err(PipeError::Codec(e)) => {
+                        conn_state.set_status(&app, false, "protocol_error", Some(e.to_string()));
+                        break;
                     }
                     Err(e) => {
                         conn_state.set_status(&app, false, "disconnected", Some(e.to_string()));
@@ -304,6 +430,9 @@ fn handle_ipc_event(
     event: IpcEvent,
 ) {
     match &event {
+        IpcEvent::TrafficTick(snap) => {
+            taskbar_widget::update_traffic(snap);
+        }
         IpcEvent::AskToConnect(prompt) => {
             alerts::push_ask_to_connect(app, alerts_state, prompt.clone());
         }
@@ -314,12 +443,11 @@ fn handle_ipc_event(
             if let Some(mode) = applied_profile.auto_switch_mode {
                 tray_state.update_mode(app, mode);
             }
-            if applied_profile.update_block_enabled {
-                tray_state.update_update_block(app, true);
-            }
+            tray_state.update_update_block(app, applied_profile.update_block_enabled);
         }
         IpcEvent::SettingsChanged(settings) => {
             tray_state.update_from_settings(app, settings);
+            taskbar_widget::update_from_settings(settings);
         }
         IpcEvent::EngineStatusChanged(status) => {
             tray::update_tooltip_status(app, status.wfp_active, status.wfp_filter_count);

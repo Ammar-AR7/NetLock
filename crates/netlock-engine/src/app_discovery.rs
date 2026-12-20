@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -14,7 +15,7 @@ use netlock_domain::{
 use parking_lot::Mutex;
 use tracing::debug;
 use walkdir::WalkDir;
-use windows::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, MAX_PATH};
+use windows::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, GetDIBits, GetObjectW,
@@ -44,7 +45,15 @@ use winreg::RegKey;
 use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS};
 
 use crate::etw_traffic::{active_socket_pids, lookup_pid_exe_path};
-use crate::win_utils::{OwnedHandle, from_wide_slice, to_wide_null, windows_root};
+use crate::win_utils::{
+    OwnedHandle, aligned_buffer_capacity_bytes, aligned_byte_buffer, from_wide_slice,
+    to_wide_null, windows_root,
+};
+
+const METADATA_CACHE_CAP: usize = 2048;
+const APPX_MANIFEST_MAX_BYTES: u64 = 1024 * 1024;
+const LNK_FILE_MAX_BYTES: u64 = 256 * 1024;
+const MSIX_LOGO_MAX_BYTES: u64 = 512 * 1024;
 
 pub const WINDOWS_SYSTEM_FAMILY_ID: &str = "fam_windows_system";
 
@@ -710,6 +719,7 @@ pub fn group_executables_into_families(
                     || lower_name.ends_with(r"\mousocoreworker.exe")
                     || lower_name.ends_with(r"\wuauclt.exe")
                     || lower_name.ends_with(r"\waasmedicagent.exe")
+                    || lower_name.ends_with(r"\bitsadmin.exe")
                     || lower_name.ends_with(r"\sihclient.exe")
                     || lower_name.ends_with(r"\uhssvc.exe");
                 let is_critical = lower_name.ends_with(r"\svchost.exe")
@@ -945,7 +955,8 @@ pub fn compute_scoped_runtimes_for_families(
         for link in links {
             let has_conflict = blocked_parent_runtimes.contains(&link.runtime_exe_id);
             let inherited = link.parent_effective_action == RuleAction::Allow;
-            if inherited {
+            // Fail closed: never emit a scoped runtime permit when a blocked parent also uses this runtime exe.
+            if inherited && !has_conflict {
                 scoped_allow_exes.insert(normalize_windows_path(&link.exe_path));
             }
             let entry = grouped
@@ -1039,10 +1050,46 @@ pub fn canonical_install_root(dir: &str) -> String {
     norm
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileFingerprint {
+    size: u64,
+    mtime: Option<SystemTime>,
+}
+
+fn file_fingerprint(path: &str) -> Option<FileFingerprint> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileFingerprint {
+        size: meta.len(),
+        mtime: meta.modified().ok(),
+    })
+}
+
+fn non_empty_trimmed(opt: Option<&str>) -> Option<String> {
+    opt.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn read_file_capped(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if (buf.len() as u64) > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
 /// Deep Windows Application Discovery scanning processes, Start Menu, Program Files, per-user AppData, Registry Uninstall, and Services.
 pub struct WindowsAppDiscovery {
-    icon_cache: Mutex<HashMap<String, Option<String>>>,
-    publisher_cache: Mutex<HashMap<String, (Option<String>, bool)>>,
+    icon_cache: Mutex<HashMap<String, (FileFingerprint, Option<String>)>>,
+    publisher_cache: Mutex<HashMap<String, (FileFingerprint, (Option<String>, bool))>>,
 }
 
 impl Default for WindowsAppDiscovery {
@@ -1059,24 +1106,109 @@ impl WindowsAppDiscovery {
         }
     }
 
+    fn insert_bounded<V>(cache: &mut HashMap<String, V>, key: String, value: V) {
+        if cache.len() >= METADATA_CACHE_CAP && !cache.contains_key(&key) {
+            let evict_count = METADATA_CACHE_CAP / 4;
+            let keys: Vec<String> = cache.keys().take(evict_count).cloned().collect();
+            for k in keys {
+                cache.remove(&k);
+            }
+        }
+        cache.insert(key, value);
+    }
+
     fn extract_icon_cached(&self, exe_path: &str) -> Option<String> {
         let norm = normalize_windows_path(exe_path);
-        if let Some(cached) = self.icon_cache.lock().get(&norm) {
-            return cached.clone();
+        let fp = file_fingerprint(exe_path);
+        if let Some(cur_fp) = fp {
+            if let Some((cached_fp, cached_icon)) = self.icon_cache.lock().get(&norm) {
+                if *cached_fp == cur_fp {
+                    return cached_icon.clone();
+                }
+            }
         }
         let icon = extract_exe_icon_png_base64(exe_path);
-        self.icon_cache.lock().insert(norm, icon.clone());
+        if let Some(cur_fp) = fp {
+            Self::insert_bounded(&mut self.icon_cache.lock(), norm, (cur_fp, icon.clone()));
+        }
         icon
     }
 
     fn read_publisher_cached(&self, exe_path: &str) -> (Option<String>, bool) {
         let norm = normalize_windows_path(exe_path);
-        if let Some(cached) = self.publisher_cache.lock().get(&norm) {
-            return cached.clone();
+        let fp = file_fingerprint(exe_path);
+        if let Some(cur_fp) = fp {
+            if let Some((cached_fp, cached_pub)) = self.publisher_cache.lock().get(&norm) {
+                if *cached_fp == cur_fp {
+                    return cached_pub.clone();
+                }
+            }
         }
         let pub_info = read_authenticode_publisher(exe_path);
-        self.publisher_cache.lock().insert(norm, pub_info.clone());
+        if let Some(cur_fp) = fp {
+            Self::insert_bounded(
+                &mut self.publisher_cache.lock(),
+                norm,
+                (cur_fp, pub_info.clone()),
+            );
+        }
         pub_info
+    }
+
+    /// Lightweight fast scan for newly installed apps (Registry Uninstall + Start Menu `.lnk` + WindowsApps),
+    /// skipping the expensive deep `Program Files` walk so periodic polling stays very low overhead.
+    pub fn scan_newly_installed_candidates(
+        &self,
+        known_exe_ids: &HashSet<String>,
+        include_icons: bool,
+    ) -> Vec<AppFamily> {
+        let mut by_path: HashMap<String, ScannedEntry> = HashMap::new();
+
+        for store_app in scan_store_packages_filtered(Some(known_exe_ids), include_icons) {
+            let norm = normalize_windows_path(&store_app.exe_path);
+            if known_exe_ids.contains(&stable_app_id(&norm)) || is_transient_artifact_path(&norm) {
+                continue;
+            }
+            let entry = by_path.entry(norm).or_insert_with(|| ScannedEntry {
+                source: DiscoverySource::ProgramFiles,
+                pids: Vec::new(),
+                ppids: Vec::new(),
+                reg_name: None,
+                store_display_name: None,
+                store_publisher: None,
+                store_icon_base64: None,
+            });
+            if entry.store_display_name.is_none() {
+                entry.store_display_name = store_app.display_name;
+            }
+            if entry.store_publisher.is_none() {
+                entry.store_publisher = store_app.publisher;
+            }
+            if entry.store_icon_base64.is_none() {
+                entry.store_icon_base64 = store_app.icon_base64;
+            }
+        }
+
+        for (exe_path, reg_name) in scan_registry_uninstall() {
+            let norm = normalize_windows_path(&exe_path);
+            if known_exe_ids.contains(&stable_app_id(&norm)) || is_transient_artifact_path(&norm) {
+                continue;
+            }
+            insert_scanned_entry(&mut by_path, norm, DiscoverySource::RegistryUninstall, reg_name);
+        }
+
+        for exe_path in scan_start_menu_exes() {
+            let norm = normalize_windows_path(&exe_path);
+            if known_exe_ids.contains(&stable_app_id(&norm)) || is_transient_artifact_path(&norm) {
+                continue;
+            }
+            insert_scanned_entry(&mut by_path, norm, DiscoverySource::StartMenu, None);
+        }
+
+        if by_path.is_empty() {
+            return Vec::new();
+        }
+        self.build_candidates_and_group(by_path, include_icons)
     }
 
     fn build_candidates_and_group(
@@ -1094,18 +1226,16 @@ impl WindowsAppDiscovery {
             }
             let pe = read_pe_version_info(&norm_path);
             let (signer, verified) = self.read_publisher_cached(&norm_path);
-            let publisher = signer.or(pe.company_name);
+            let publisher = non_empty_trimmed(signer.as_deref())
+                .or_else(|| non_empty_trimmed(pe.company_name.as_deref()));
 
             let file_stem = Path::new(&norm_path)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| norm_path.clone());
-            let display_name = entry
-                .store_display_name
-                .clone()
-                .or_else(|| pe.file_description.clone())
-                .or(entry.reg_name)
-                .filter(|s| !s.trim().is_empty())
+            let display_name = non_empty_trimmed(entry.store_display_name.as_deref())
+                .or_else(|| non_empty_trimmed(pe.file_description.as_deref()))
+                .or_else(|| non_empty_trimmed(entry.reg_name.as_deref()))
                 .unwrap_or(file_stem);
 
             let icon_base64 = if include_icons {
@@ -1114,7 +1244,7 @@ impl WindowsAppDiscovery {
                 None
             };
 
-            let publisher = publisher.or(entry.store_publisher);
+            let publisher = publisher.or_else(|| non_empty_trimmed(entry.store_publisher.as_deref()));
 
             candidates.push(DiscoveredCandidate {
                 install_dir: parent_folder(&norm_path),
@@ -1122,7 +1252,8 @@ impl WindowsAppDiscovery {
                 display_name,
                 publisher,
                 publisher_verified: verified,
-                product_name: pe.product_name.or(entry.store_display_name),
+                product_name: non_empty_trimmed(pe.product_name.as_deref())
+                    .or_else(|| non_empty_trimmed(entry.store_display_name.as_deref())),
                 version: pe.file_version,
                 icon_base64,
                 active_pids: entry.pids,
@@ -1403,7 +1534,7 @@ impl AppDiscovery for WindowsAppDiscovery {
         }
 
         // 2. UWP / MSIX Store Apps (`WindowsApps` & AppModel Packages)
-        for store_app in scan_store_packages(include_icons) {
+        for store_app in scan_store_packages_filtered(None, include_icons) {
             let norm = normalize_windows_path(&store_app.exe_path);
             let entry = by_path.entry(norm).or_insert_with(|| ScannedEntry {
                 source: DiscoverySource::ProgramFiles,
@@ -1555,6 +1686,25 @@ pub fn snapshot_running_processes() -> Vec<(u32, u32, String)> {
     out
 }
 
+fn find_exe_end_boundary(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut last_valid = None;
+    while i + 4 <= bytes.len() {
+        if bytes[i..i + 4].eq_ignore_ascii_case(b".exe") {
+            let after = bytes.get(i + 4).copied();
+            if after.is_none()
+                || after.is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b',' | b';' | b'"' | b'\''))
+            {
+                last_valid = Some(i + 4);
+                break;
+            }
+        }
+        i += 1;
+    }
+    last_valid
+}
+
 fn clean_exe_command_line(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1563,8 +1713,8 @@ fn clean_exe_command_line(raw: &str) -> Option<String> {
     let expanded = expand_env_vars(trimmed);
     let candidate = if let Some(rest) = expanded.strip_prefix('"') {
         rest.split('"').next().unwrap_or("")
-    } else if let Some(idx) = expanded.to_ascii_lowercase().find(".exe") {
-        &expanded[..idx + 4]
+    } else if let Some(end) = find_exe_end_boundary(&expanded) {
+        &expanded[..end]
     } else {
         expanded.split_whitespace().next().unwrap_or("")
     };
@@ -1576,24 +1726,60 @@ fn clean_exe_command_line(raw: &str) -> Option<String> {
     }
 }
 
+fn replace_ascii_ci(input: &str, needle: &str, replacement: &str) -> String {
+    let in_bytes = input.as_bytes();
+    let n_bytes = needle.as_bytes();
+    if n_bytes.is_empty() || in_bytes.len() < n_bytes.len() {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < in_bytes.len() {
+        if i + n_bytes.len() <= in_bytes.len()
+            && in_bytes[i..i + n_bytes.len()].eq_ignore_ascii_case(n_bytes)
+        {
+            out.push_str(replacement);
+            i += n_bytes.len();
+            changed = true;
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    if changed { out } else { input.to_string() }
+}
+
 fn expand_env_vars(input: &str) -> String {
     let win_root = windows_root();
+    let sys_drive = std::env::var("SystemDrive").unwrap_or_else(|_| {
+        if win_root.len() >= 2 && win_root.as_bytes()[1] == b':' {
+            win_root[..2].to_string()
+        } else {
+            "C:".to_string()
+        }
+    });
     let mut out = input.to_string();
     if out.len() >= 12 && out[..12].eq_ignore_ascii_case(r"\SystemRoot\") {
         out = format!(r"{win_root}\{}", &out[12..]);
     } else if out.len() >= 9 && out[..9].eq_ignore_ascii_case("System32\\") {
         out = format!(r"{win_root}\{out}");
     }
-    for (var, fallback) in [
-        ("%SystemRoot%", win_root.clone()),
-        ("%windir%", win_root),
-        ("%ProgramFiles%", std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into())),
-        ("%ProgramFiles(x86)%", std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into())),
+    for (var, val) in [
+        ("%SYSTEMROOT%", win_root.clone()),
+        ("%WINDIR%", win_root),
+        ("%PROGRAMFILES%", std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into())),
+        ("%PROGRAMFILES(X86)%", std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into())),
+        ("%ProgramW6432%", std::env::var("ProgramW6432").unwrap_or_default()),
+        ("%ProgramData%", std::env::var("ProgramData").unwrap_or_default()),
+        ("%AppData%", std::env::var("AppData").unwrap_or_default()),
         ("%LocalAppData%", std::env::var("LocalAppData").unwrap_or_default()),
+        ("%USERPROFILE%", std::env::var("USERPROFILE").unwrap_or_default()),
+        ("%SystemDrive%", sys_drive),
     ] {
-        if !fallback.is_empty() {
-            out = out.replace(var, &fallback);
-            out = out.replace(&var.to_ascii_lowercase(), &fallback);
+        if !val.is_empty() {
+            out = replace_ascii_ci(&out, var, &val);
         }
     }
     out
@@ -1641,6 +1827,39 @@ fn user_profile_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+fn is_safe_install_location_dir(path: &Path) -> bool {
+    let norm = normalize_windows_path(&path.to_string_lossy());
+    if norm.len() <= 3 || is_windows_os_dir(&norm) {
+        return false;
+    }
+    let win = normalize_windows_path(&windows_root());
+    if norm == win || norm.starts_with(&format!("{win}\\")) {
+        return false;
+    }
+    let parts: Vec<&str> = norm.split('\\').filter(|s| !s.is_empty()).collect();
+    if parts.len() <= 1 {
+        return false;
+    }
+    if parts.len() == 2
+        && matches!(
+            parts[1],
+            "program files" | "program files (x86)" | "programdata" | "users" | "windows"
+        )
+    {
+        return false;
+    }
+    if parts.len() == 3 && parts[1] == "program files" && parts[2] == "windowsapps" {
+        return false;
+    }
+    if parts.len() == 3 && parts[1] == "users" {
+        return false;
+    }
+    !matches!(
+        parts.last().copied(),
+        Some("appdata" | "local" | "roaming" | "programs" | "temp" | "downloads" | "desktop")
+    )
+}
+
 fn collect_uninstall_from_key(key: &RegKey, out: &mut Vec<(String, Option<String>)>) {
     for name in key.enum_keys().flatten() {
         let Ok(sub) = key.open_subkey(&name) else {
@@ -1658,8 +1877,9 @@ fn collect_uninstall_from_key(key: &RegKey, out: &mut Vec<(String, Option<String
             }
         }
         if let Some(loc) = install_loc {
-            let p = Path::new(loc.trim().trim_matches('"'));
-            if p.is_dir() {
+            let expanded = expand_env_vars(loc.trim().trim_matches('"'));
+            let p = Path::new(&expanded);
+            if p.is_dir() && is_safe_install_location_dir(p) {
                 for entry in WalkDir::new(p).max_depth(2).into_iter().flatten() {
                     if entry.file_type().is_file() {
                         let s = entry.path().to_string_lossy();
@@ -1725,7 +1945,7 @@ fn scan_start_menu_exes() -> Vec<String> {
             if entry.file_type().is_file() {
                 let p = entry.path();
                 if p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("lnk")).unwrap_or(false) {
-                    if let Ok(bytes) = std::fs::read(p) {
+                    if let Some(bytes) = read_file_capped(p, LNK_FILE_MAX_BYTES) {
                         if let Some(target) = extract_lnk_exe_target(&bytes) {
                             if Path::new(&target).exists() {
                                 exes.push(target);
@@ -1739,18 +1959,38 @@ fn scan_start_menu_exes() -> Vec<String> {
     exes
 }
 
+fn is_exe_boundary_ascii(after: Option<u8>) -> bool {
+    after.is_none()
+        || after.is_some_and(|b| {
+            b == 0
+                || !(b.is_ascii_alphanumeric() || matches!(b, b'\\' | b'/' | b'.' | b'_' | b'-'))
+        })
+}
+
+fn is_exe_boundary_u16(after: Option<u16>) -> bool {
+    after.is_none()
+        || after.is_some_and(|c| {
+            c == 0
+                || (c <= 0x7f
+                    && !((c as u8).is_ascii_alphanumeric()
+                        || matches!(c as u8, b'\\' | b'/' | b'.' | b'_' | b'-')))
+        })
+}
+
 /// Extracts an `.exe` filesystem path embedded in a Windows `.lnk` Shell Link file without COM apartment overhead.
 /// Operates directly on raw ASCII byte slices and UTF-16LE code unit slices so arbitrary `.lnk` binary data can never panic on UTF-8 char boundaries.
 fn extract_lnk_exe_target(bytes: &[u8]) -> Option<String> {
-    // 1. Scan raw ASCII bytes for `<drive>:\...\.exe`
+    // 1. Scan raw ASCII bytes for `<drive>:\...\.exe` at a true token boundary (avoids matching `.exe` inside dir names)
     let lower_ascii: Vec<u8> = bytes.iter().map(|b| b.to_ascii_lowercase()).collect();
-    if let Some(exe_pos) = lower_ascii.windows(4).position(|w| w == b".exe") {
-        let prefix = &bytes[..exe_pos + 4];
-        if let Some(colon_rel) = prefix.windows(2).rposition(|w| w == b":\\") {
-            if colon_rel >= 1 && prefix[colon_rel - 1].is_ascii_alphabetic() {
-                let slice = &prefix[colon_rel - 1..];
-                if slice.iter().all(|&b| (0x20..0x7f).contains(&b)) {
-                    return Some(String::from_utf8_lossy(slice).into_owned());
+    for (exe_pos, win) in lower_ascii.windows(4).enumerate() {
+        if win == b".exe" && is_exe_boundary_ascii(bytes.get(exe_pos + 4).copied()) {
+            let prefix = &bytes[..exe_pos + 4];
+            if let Some(colon_rel) = prefix.windows(2).rposition(|w| w == b":\\") {
+                if colon_rel >= 1 && prefix[colon_rel - 1].is_ascii_alphabetic() {
+                    let slice = &prefix[colon_rel - 1..];
+                    if slice.iter().all(|&b| (0x20..0x7f).contains(&b)) {
+                        return Some(String::from_utf8_lossy(slice).into_owned());
+                    }
                 }
             }
         }
@@ -1766,19 +2006,21 @@ fn extract_lnk_exe_target(bytes: &[u8]) -> Option<String> {
             .collect();
         let exe_u16 = [b'.' as u16, b'e' as u16, b'x' as u16, b'e' as u16];
         let colon_u16 = [b':' as u16, b'\\' as u16];
-        if let Some(exe_pos) = u16s.windows(4).position(|w| {
-            w.iter()
+        for (exe_pos, win) in u16s.windows(4).enumerate() {
+            let matches_exe = win
+                .iter()
                 .zip(exe_u16.iter())
-                .all(|(&a, &b)| a <= 0x7f && (a as u8).to_ascii_lowercase() == b as u8)
-        }) {
-            let prefix = &u16s[..exe_pos + 4];
-            if let Some(colon_rel) = prefix.windows(2).rposition(|w| w == colon_u16) {
-                if colon_rel >= 1 {
-                    let drive = prefix[colon_rel - 1];
-                    if drive <= 0x7f && (drive as u8).is_ascii_alphabetic() {
-                        let cand = &prefix[colon_rel - 1..];
-                        if cand.iter().all(|&c| c >= 0x20 && c != 0xFFFF) {
-                            return Some(String::from_utf16_lossy(cand));
+                .all(|(&a, &b)| a <= 0x7f && (a as u8).to_ascii_lowercase() == b as u8);
+            if matches_exe && is_exe_boundary_u16(u16s.get(exe_pos + 4).copied()) {
+                let prefix = &u16s[..exe_pos + 4];
+                if let Some(colon_rel) = prefix.windows(2).rposition(|w| w == colon_u16) {
+                    if colon_rel >= 1 {
+                        let drive = prefix[colon_rel - 1];
+                        if drive <= 0x7f && (drive as u8).is_ascii_alphabetic() {
+                            let cand = &prefix[colon_rel - 1..];
+                            if cand.iter().all(|&c| c >= 0x20 && c != 0xFFFF) {
+                                return Some(String::from_utf16_lossy(cand));
+                            }
                         }
                     }
                 }
@@ -1877,7 +2119,26 @@ fn extract_xml_attr(snippet: &str, attr: &str) -> Option<String> {
     None
 }
 
+fn is_safe_relative_package_path(rel: &str) -> bool {
+    let trimmed = rel.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('\\')
+        || trimmed.starts_with('/')
+        || trimmed.contains(':')
+    {
+        return false;
+    }
+    let norm = trimmed.replace('/', "\\");
+    Path::new(&norm).components().all(|c| match c {
+        Component::Normal(_) | Component::CurDir => true,
+        Component::ParentDir | Component::RootDir | Component::Prefix(_) => false,
+    })
+}
+
 fn resolve_msix_logo_png_base64(pkg_root: &Path, logo_rel: &str) -> Option<String> {
+    if !is_safe_relative_package_path(logo_rel) {
+        return None;
+    }
     let rel_norm = logo_rel.replace('/', "\\");
     let direct = pkg_root.join(&rel_norm);
     let mut chosen = if direct.is_file() { Some(direct) } else { None };
@@ -1919,8 +2180,8 @@ fn resolve_msix_logo_png_base64(pkg_root: &Path, logo_rel: &str) -> Option<Strin
         }
     }
     let path = chosen?;
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) && bytes.len() <= 512 * 1024 {
+    let bytes = read_file_capped(&path, MSIX_LOGO_MAX_BYTES)?;
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
         Some(format!("data:image/png;base64,{}", BASE64.encode(bytes)))
     } else {
         None
@@ -1965,7 +2226,9 @@ fn parse_appx_manifest_str(
         let tag_end = rest.find('>').unwrap_or(rest.len());
         let tag = &rest[..tag_end];
         if let Some(exe_rel) = extract_xml_attr(tag, "Executable") {
-            if exe_rel.to_ascii_lowercase().ends_with(".exe") {
+            if exe_rel.to_ascii_lowercase().ends_with(".exe")
+                && is_safe_relative_package_path(&exe_rel)
+            {
                 let full = pkg_root.join(exe_rel.replace('/', "\\"));
                 exes.push(StoreAppDiscoveryEntry {
                     exe_path: full.to_string_lossy().into_owned(),
@@ -1980,7 +2243,10 @@ fn parse_appx_manifest_str(
     exes
 }
 
-fn scan_store_packages(include_icons: bool) -> Vec<StoreAppDiscoveryEntry> {
+fn scan_store_packages_filtered(
+    known_exe_ids: Option<&HashSet<String>>,
+    include_icons: bool,
+) -> Vec<StoreAppDiscoveryEntry> {
     let mut pkg_roots: Vec<(PathBuf, Option<String>)> = Vec::new();
     const APPMODEL_SUBKEY: &str =
         r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
@@ -2044,12 +2310,37 @@ fn scan_store_packages(include_icons: bool) -> Vec<StoreAppDiscoveryEntry> {
         }
         // Only treat real WindowsApps or SystemApps Store folders (skip framework/resource-only dirs without AppxManifest)
         let manifest_path = root.join("AppxManifest.xml");
-        let Ok(xml) = std::fs::read_to_string(&manifest_path) else {
+        let Some(xml_bytes) = read_file_capped(&manifest_path, APPX_MANIFEST_MAX_BYTES) else {
             continue;
         };
-        for mut entry in parse_appx_manifest_str(&xml, &root, include_icons) {
+        let Ok(xml) = String::from_utf8(xml_bytes) else {
+            continue;
+        };
+        let mut parsed = parse_appx_manifest_str(&xml, &root, false);
+        if let Some(known) = known_exe_ids {
+            parsed.retain(|e| !known.contains(&stable_app_id(&normalize_windows_path(&e.exe_path))));
+        }
+        if parsed.is_empty() {
+            continue;
+        }
+        let icon_b64 = if include_icons {
+            let logo_rel = extract_xml_tag_text(&xml, "Logo").or_else(|| {
+                xml.find("VisualElements").and_then(|idx| {
+                    let slice = &xml[idx..];
+                    extract_xml_attr(slice, "Square44x44Logo")
+                        .or_else(|| extract_xml_attr(slice, "Square150x150Logo"))
+                })
+            });
+            logo_rel.and_then(|rel| resolve_msix_logo_png_base64(&root, &rel))
+        } else {
+            None
+        };
+        for mut entry in parsed {
             if !Path::new(&entry.exe_path).is_file() {
                 continue;
+            }
+            if entry.icon_base64.is_none() {
+                entry.icon_base64 = icon_b64.clone();
             }
             if entry.display_name.is_none() {
                 entry.display_name = reg_disp
@@ -2099,10 +2390,20 @@ fn read_pe_version_info(exe_path: &str) -> PeMetadata {
         if size == 0 {
             return meta;
         }
-        let mut buf = vec![0u8; size as usize];
-        if GetFileVersionInfoW(PCWSTR(wide_path.as_ptr()), None, size, buf.as_mut_ptr().cast()).is_err() {
+        let mut buf = aligned_byte_buffer(size as usize);
+        let buf_cap = aligned_buffer_capacity_bytes(&buf);
+        if GetFileVersionInfoW(
+            PCWSTR(wide_path.as_ptr()),
+            None,
+            buf_cap as u32,
+            buf.as_mut_ptr().cast(),
+        )
+        .is_err()
+        {
             return meta;
         }
+        let buf_start = buf.as_ptr() as usize;
+        let buf_end = buf_start + buf_cap;
 
         let mut trans_ptr: *mut c_void = std::ptr::null_mut();
         let mut trans_len = 0u32;
@@ -2116,8 +2417,10 @@ fn read_pe_version_info(exe_path: &str) -> PeMetadata {
         .as_bool()
             && !trans_ptr.is_null()
             && trans_len >= 4
+            && (trans_ptr as usize) >= buf_start
+            && (trans_ptr as usize).saturating_add(4) <= buf_end
         {
-            let pair = std::slice::from_raw_parts(trans_ptr.cast::<u16>(), 2);
+            let pair = std::ptr::read_unaligned(trans_ptr.cast::<[u16; 2]>());
             (pair[0], pair[1])
         } else {
             (0x0409, 0x04B0)
@@ -2138,10 +2441,20 @@ fn read_pe_version_info(exe_path: &str) -> PeMetadata {
                     && !val_ptr.is_null()
                     && val_len > 1
                 {
-                    let slice = std::slice::from_raw_parts(val_ptr.cast::<u16>(), val_len as usize);
-                    let s = from_wide_slice(slice).trim().to_string();
-                    if !s.is_empty() {
-                        return Some(s);
+                    let byte_len = (val_len as usize).saturating_mul(2);
+                    let addr = val_ptr as usize;
+                    if addr >= buf_start && addr.saturating_add(byte_len) <= buf_end {
+                        let raw_bytes = std::slice::from_raw_parts(val_ptr.cast::<u8>(), byte_len);
+                        let wide: Vec<u16> = raw_bytes
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|c| u16::from_le_bytes(*c))
+                            .collect();
+                        let s = from_wide_slice(&wide).trim().to_string();
+                        if !s.is_empty() {
+                            return Some(s);
+                        }
                     }
                 }
             }
@@ -2185,16 +2498,18 @@ fn read_authenticode_publisher(exe_path: &str) -> (Option<String>, bool) {
         let mut signer_len = 0u32;
         let _ = CryptMsgGetParam(msg, CMSG_SIGNER_INFO_PARAM, 0, None, &mut signer_len);
         let mut publisher = None;
-        if signer_len > 0 {
-            let mut signer_buf = vec![0u8; signer_len as usize];
+        if signer_len as usize >= std::mem::size_of::<CMSG_SIGNER_INFO>() {
+            let mut signer_buf = aligned_byte_buffer(signer_len as usize);
+            let mut signer_cap = aligned_buffer_capacity_bytes(&signer_buf) as u32;
             if CryptMsgGetParam(
                 msg,
                 CMSG_SIGNER_INFO_PARAM,
                 0,
                 Some(signer_buf.as_mut_ptr().cast()),
-                &mut signer_len,
+                &mut signer_cap,
             )
             .is_ok()
+                && (signer_cap as usize) >= std::mem::size_of::<CMSG_SIGNER_INFO>()
             {
                 let signer = &*(signer_buf.as_ptr().cast::<CMSG_SIGNER_INFO>());
                 let search_info = CERT_INFO {
@@ -2368,7 +2683,6 @@ pub fn extract_exe_icon_png_base64(exe_path: &str) -> Option<String> {
             let _ = DeleteObject(icon_info.hbmMask.into());
         }
         let _ = DestroyIcon(hicon);
-        let _ = MAX_PATH;
         encoded
     }
 }
@@ -2452,6 +2766,28 @@ mod tests {
         // Adversarial non-UTF8 bytes right before `:\` + `.exe` must never panic
         let garbage = [0xFFu8, 0xFE, 0x80, b':', b'\\', b'a', b'.', b'e', b'x', b'e'];
         assert!(extract_lnk_exe_target(&garbage).is_none());
+
+        // `.exe` appearing inside a directory name must not truncate the real executable path
+        let nested = br"C:\Tools.exe.dir\real.exe";
+        assert_eq!(
+            extract_lnk_exe_target(nested).as_deref(),
+            Some(r"C:\Tools.exe.dir\real.exe")
+        );
+        assert_eq!(
+            find_exe_end_boundary(r"C:\Tools.exe.dir\real.exe --flag"),
+            Some(r"C:\Tools.exe.dir\real.exe".len())
+        );
+
+        // AppxManifest path traversal rejection & case-insensitive env var expansion
+        assert!(is_safe_relative_package_path(r"Assets\Square44x44Logo.png"));
+        assert!(!is_safe_relative_package_path(r"..\secret.png"));
+        assert!(!is_safe_relative_package_path(r"C:\Windows\System32\cmd.exe"));
+        assert!(!is_safe_install_location_dir(Path::new(r"C:\")));
+        assert!(!is_safe_install_location_dir(Path::new(r"C:\Program Files")));
+        assert!(!is_safe_install_location_dir(Path::new(r"C:\Windows")));
+        assert!(is_safe_install_location_dir(Path::new(r"C:\Program Files\DemoApp")));
+        let expanded = expand_env_vars(r"%SYSTEMROOT%\System32\cmd.exe");
+        assert!(expanded.to_ascii_lowercase().ends_with(r"\system32\cmd.exe"));
     }
 
     #[test]
@@ -2497,14 +2833,14 @@ mod tests {
     #[test]
     fn canonical_root_and_user_profile_filters_work_for_per_user_apps() {
         assert_eq!(
-            canonical_install_root(r"C:\Users\AMMAR\AppData\Local\Programs\Antigravity\resources\app\bin"),
-            r"c:\users\ammar\appdata\local\programs\antigravity"
+            canonical_install_root(r"C:\Users\User\AppData\Local\Programs\Antigravity\resources\app\bin"),
+            r"c:\users\user\appdata\local\programs\antigravity"
         );
         assert_eq!(
-            canonical_install_root(r"C:\Users\AMMAR\AppData\Local\Programs\Microsoft VS Code\bin"),
-            r"c:\users\ammar\appdata\local\programs\microsoft vs code"
+            canonical_install_root(r"C:\Users\User\AppData\Local\Programs\Microsoft VS Code\bin"),
+            r"c:\users\user\appdata\local\programs\microsoft vs code"
         );
-        assert!(is_real_user_profile_name("AMMAR"));
+        assert!(is_real_user_profile_name("User"));
         assert!(!is_real_user_profile_name("Public"));
         assert!(!is_real_user_profile_name("Default User"));
         assert!(!is_real_user_profile_name("All Users"));
@@ -2641,9 +2977,9 @@ mod tests {
                 discovery_source: DiscoverySource::RunningProcess,
             },
             DiscoveredCandidate {
-                exe_path: r"C:\Users\AMMAR\AppData\Local\Programs\Antigravity\Antigravity.exe".into(),
+                exe_path: r"C:\Users\User\AppData\Local\Programs\Antigravity\Antigravity.exe".into(),
                 display_name: "Antigravity IDE".into(),
-                install_dir: r"c:\users\ammar\appdata\local\programs\antigravity".into(),
+                install_dir: r"c:\users\user\appdata\local\programs\antigravity".into(),
                 publisher: Some("Google LLC".into()),
                 publisher_verified: true,
                 product_name: Some("Antigravity".into()),
@@ -2654,9 +2990,9 @@ mod tests {
                 discovery_source: DiscoverySource::RunningProcess,
             },
             DiscoveredCandidate {
-                exe_path: r"C:\Users\AMMAR\AppData\Local\Programs\Antigravity\resources\bin\language_server.exe".into(),
+                exe_path: r"C:\Users\User\AppData\Local\Programs\Antigravity\resources\bin\language_server.exe".into(),
                 display_name: "language_server.exe".into(),
-                install_dir: r"c:\users\ammar\appdata\local\programs\antigravity\resources\bin".into(),
+                install_dir: r"c:\users\user\appdata\local\programs\antigravity\resources\bin".into(),
                 publisher: None,
                 publisher_verified: false,
                 product_name: None,
@@ -2667,9 +3003,9 @@ mod tests {
                 discovery_source: DiscoverySource::RunningProcess,
             },
             DiscoveredCandidate {
-                exe_path: r"C:\Users\AMMAR\AppData\Local\Programs\Antigravity\Elevate.exe".into(),
+                exe_path: r"C:\Users\User\AppData\Local\Programs\Antigravity\Elevate.exe".into(),
                 display_name: "Elevate".into(),
-                install_dir: r"c:\users\ammar\appdata\local\programs\antigravity".into(),
+                install_dir: r"c:\users\user\appdata\local\programs\antigravity".into(),
                 publisher: None,
                 publisher_verified: false,
                 product_name: None,
@@ -2701,7 +3037,7 @@ mod tests {
             .find(|f| f.name == "Antigravity")
             .expect("unified Antigravity family");
         assert_eq!(ag.executables.len(), 3);
-        assert_eq!(ag.executables[0].exe_path, r"C:\Users\AMMAR\AppData\Local\Programs\Antigravity\Antigravity.exe");
+        assert_eq!(ag.executables[0].exe_path, r"C:\Users\User\AppData\Local\Programs\Antigravity\Antigravity.exe");
         assert_eq!(ag.executables[0].process_role, ProcessRole::Application);
         assert_eq!(ag.scoped_runtimes.len(), 2); // cmd.exe + node.exe linked under Antigravity!
 
@@ -2713,7 +3049,7 @@ mod tests {
             assert!(ag_mut.executables.iter().any(|e| e.exe_path.ends_with("Elevate.exe") && e.process_role == ProcessRole::Helper));
         }
         let procs = vec![
-            (3500, 400, r"C:\Users\AMMAR\AppData\Local\Programs\Antigravity\Antigravity.exe".to_string()),
+            (3500, 400, r"C:\Users\User\AppData\Local\Programs\Antigravity\Antigravity.exe".to_string()),
             (3560, 3500, r"C:\Windows\System32\cmd.exe".to_string()),
             (25416, 3560, r"C:\Program Files\nodejs\node.exe".to_string()),
         ];
@@ -2766,12 +3102,16 @@ mod tests {
             is_system_group: false,
         });
         let conflict_procs = vec![
-            (3500, 400, r"C:\Users\AMMAR\AppData\Local\Programs\Antigravity\Antigravity.exe".to_string()),
+            (3500, 400, r"C:\Users\User\AppData\Local\Programs\Antigravity\Antigravity.exe".to_string()),
             (25416, 3500, r"C:\Program Files\nodejs\node.exe".to_string()),
             (7700, 400, blocked_app_path.to_string()),
             (25499, 7700, r"C:\Program Files\nodejs\node.exe".to_string()),
         ];
-        let _ = compute_scoped_runtimes_for_families(&mut families, &conflict_procs);
+        let conflict_scoped_allows = compute_scoped_runtimes_for_families(&mut families, &conflict_procs);
+        assert!(
+            !conflict_scoped_allows.contains(&r"c:\program files\nodejs\node.exe".to_string()),
+            "conflicting shared runtime must fail closed and NOT be added to scoped_allow_exes"
+        );
         let ag_conflict = families.iter().find(|f| f.name == "Antigravity").unwrap();
         let node_rt = ag_conflict
             .scoped_runtimes
@@ -2995,16 +3335,16 @@ mod tests {
     #[test]
     fn deduplicates_multi_path_apps_and_skips_transient_build_artifacts() {
         assert_eq!(
-            canonical_install_root(r"C:\Users\AMMAR\AppData\Local\PowerToys\WinUI3Apps"),
-            r"c:\users\ammar\appdata\local\powertoys"
+            canonical_install_root(r"C:\Users\User\AppData\Local\PowerToys\WinUI3Apps"),
+            r"c:\users\user\appdata\local\powertoys"
         );
         assert_eq!(
             canonical_install_root(r"C:\ProgramData\Battle.net\Agent\Agent.8919"),
             r"c:\programdata\battle.net"
         );
         assert_eq!(
-            canonical_install_root(r"C:\Users\AMMAR\AppData\Local\Google\Chrome\Application"),
-            r"c:\users\ammar\appdata\local\google\chrome"
+            canonical_install_root(r"C:\Users\User\AppData\Local\Google\Chrome\Application"),
+            r"c:\users\user\appdata\local\google\chrome"
         );
 
         let candidates = vec![
@@ -3022,9 +3362,9 @@ mod tests {
                 discovery_source: DiscoverySource::ProgramFiles,
             },
             DiscoveredCandidate {
-                exe_path: r"C:\Users\AMMAR\AppData\Local\PowerToys\WinUI3Apps\PowerToys.Settings.exe".into(),
+                exe_path: r"C:\Users\User\AppData\Local\PowerToys\WinUI3Apps\PowerToys.Settings.exe".into(),
                 display_name: "PowerToys Settings".into(),
-                install_dir: r"c:\users\ammar\appdata\local\powertoys\winui3apps".into(),
+                install_dir: r"c:\users\user\appdata\local\powertoys\winui3apps".into(),
                 publisher: Some("Microsoft Corporation".into()),
                 publisher_verified: true,
                 product_name: Some("PowerToys".into()),
@@ -3061,9 +3401,9 @@ mod tests {
                 discovery_source: DiscoverySource::ProgramFiles,
             },
             DiscoveredCandidate {
-                exe_path: r"C:\Users\AMMAR\AppData\Local\Programs\Gemini\Gemini.exe".into(),
+                exe_path: r"C:\Users\User\AppData\Local\Programs\Gemini\Gemini.exe".into(),
                 display_name: "Gemini".into(),
-                install_dir: r"c:\users\ammar\appdata\local\programs\gemini".into(),
+                install_dir: r"c:\users\user\appdata\local\programs\gemini".into(),
                 publisher: Some("Google LLC".into()),
                 publisher_verified: true,
                 product_name: Some("Gemini".into()),
@@ -3074,9 +3414,9 @@ mod tests {
                 discovery_source: DiscoverySource::ProgramFiles,
             },
             DiscoveredCandidate {
-                exe_path: r"C:\Users\AMMAR\AppData\Local\Gemini\app-1.0\helper.exe".into(),
+                exe_path: r"C:\Users\User\AppData\Local\Gemini\app-1.0\helper.exe".into(),
                 display_name: "Gemini Helper".into(),
-                install_dir: r"c:\users\ammar\appdata\local\gemini\app-1.0".into(),
+                install_dir: r"c:\users\user\appdata\local\gemini\app-1.0".into(),
                 publisher: Some("Google LLC".into()),
                 publisher_verified: true,
                 product_name: Some("Gemini".into()),
@@ -3098,9 +3438,9 @@ mod tests {
         let gem = families.iter().find(|f| f.name == "Gemini").expect("1 Gemini family");
         assert_eq!(gem.executables.len(), 2);
 
-        assert!(is_transient_artifact_path(r"E:\Projects\DeskTop\NetBlock\target-stage\release\build\foo\build-script-build.exe"));
+        assert!(is_transient_artifact_path(r"E:\Projects\DeskTop\NetLock\target-stage\release\build\foo\build-script-build.exe"));
         assert!(is_transient_artifact_path(r"E:\Proj\target\debug\deps\foo.exe"));
-        assert!(is_transient_artifact_path(r"C:\Users\AMMAR\AppData\Local\Temp\inst123.exe"));
+        assert!(is_transient_artifact_path(r"C:\Users\User\AppData\Local\Temp\inst123.exe"));
         assert!(!is_transient_artifact_path(r"C:\Program Files\PowerToys\PowerToys.exe"));
     }
 

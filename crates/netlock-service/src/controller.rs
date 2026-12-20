@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use chrono::{DateTime, Duration as ChronoDuration, Timelike, Utc};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, Timelike, Utc};
 use netlock_data::SqliteStore;
 use netlock_domain::{
     ActiveNetworkInfo, ActivityEventKind, ActivityLogEntry, AppDiscovery, AppExecutable,
@@ -21,18 +21,27 @@ use netlock_engine::{
     snapshot_running_processes,
 };
 use netlock_ipc::{
-    AskToConnectPrompt, FirewallStatePayload, IpcError, IpcEvent, IpcRequest, IpcResponse,
-    PROTOCOL_VERSION, PanicResetReport, QuotaAlertPayload, SpeedLimitTarget, SystemSnapshot,
-    TrafficSnapshot,
+    AppIconEntry, AskToConnectPrompt, FirewallStatePayload, IpcError, IpcEvent, IpcRequest,
+    IpcResponse, PROTOCOL_VERSION, PanicResetReport, QuotaAlertPayload, SpeedLimitTarget,
+    SystemSnapshot, TrafficSnapshot,
 };
 use parking_lot::Mutex;
 use tokio::sync::broadcast;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+const ASK_PROMPT_TTL_SECS: i64 = 10 * 60;
+const ASK_PROMPT_MAX_PENDING: usize = 64;
+const ACTIVITY_LOG_KEEP_LATEST: usize = 10_000;
+const NEW_INSTALL_CHECK_INTERVAL_TICKS: u64 = 20;
+
+pub type NewInstallScannerFn =
+    Arc<dyn Fn(&HashSet<String>, bool) -> Vec<AppFamily> + Send + Sync>;
+
 #[derive(Debug, Clone)]
 struct PendingAskPrompt {
     prompt: AskToConnectPrompt,
+    created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +55,17 @@ struct ActiveRuntimeState {
     last_scoped_allow_exes: Vec<String>,
     last_running_app_ids: HashSet<String>,
     promoted_network_capable_ids: HashSet<String>,
+    baseline_ready: bool,
+    known_installed_app_ids: HashSet<String>,
+    notified_new_install_ids: HashSet<String>,
+    usage_day_key: String,
+    usage_month_key: String,
+    session_upload_bytes: u64,
+    session_download_bytes: u64,
+    today_upload_bytes: u64,
+    today_download_bytes: u64,
+    month_upload_bytes: u64,
+    month_download_bytes: u64,
     tick_counter: u64,
     last_minute_prune: DateTime<Utc>,
     service_installed: bool,
@@ -58,6 +78,80 @@ impl Drop for LiveScanGuard<'_> {
     }
 }
 
+fn utc_day_key(now: DateTime<Utc>) -> String {
+    now.format("%Y-%m-%d").to_string()
+}
+
+fn utc_month_key(now: DateTime<Utc>) -> String {
+    now.format("%Y-%m").to_string()
+}
+
+fn start_of_utc_day(now: DateTime<Utc>) -> DateTime<Utc> {
+    now.with_hour(0)
+        .and_then(|d| d.with_minute(0))
+        .and_then(|d| d.with_second(0))
+        .and_then(|d| d.with_nanosecond(0))
+        .unwrap_or(now)
+}
+
+fn start_of_utc_month(now: DateTime<Utc>) -> DateTime<Utc> {
+    start_of_utc_day(now).with_day(1).unwrap_or_else(|| start_of_utc_day(now))
+}
+
+fn ensure_usage_period_rollover(rt: &mut ActiveRuntimeState, now: DateTime<Utc>) {
+    let day = utc_day_key(now);
+    let month = utc_month_key(now);
+    if rt.usage_day_key != day {
+        rt.usage_day_key = day;
+        rt.today_upload_bytes = 0;
+        rt.today_download_bytes = 0;
+    }
+    if rt.usage_month_key != month {
+        rt.usage_month_key = month;
+        rt.month_upload_bytes = 0;
+        rt.month_download_bytes = 0;
+    }
+}
+
+fn strip_family_icons(families: &mut [AppFamily]) {
+    for fam in families.iter_mut() {
+        fam.icon_base64 = None;
+        for exe in &mut fam.executables {
+            exe.icon_base64 = None;
+        }
+    }
+}
+
+fn prune_pending_prompts(map: &mut HashMap<String, PendingAskPrompt>, now: DateTime<Utc>) {
+    let ttl = ChronoDuration::seconds(ASK_PROMPT_TTL_SECS);
+    map.retain(|_, p| now.signed_duration_since(p.created_at) < ttl);
+    if map.len() > ASK_PROMPT_MAX_PENDING {
+        let mut by_age: Vec<(String, DateTime<Utc>)> = map
+            .iter()
+            .map(|(k, v)| (k.clone(), v.created_at))
+            .collect();
+        by_age.sort_by_key(|(_, ts)| *ts);
+        let to_remove = by_age.len().saturating_sub(ASK_PROMPT_MAX_PENDING);
+        for (key, _) in by_age.into_iter().take(to_remove) {
+            map.remove(&key);
+        }
+    }
+}
+
+fn normalize_widget_metric(metric: &str) -> String {
+    match metric {
+        "today" | "session" | "month" => metric.to_string(),
+        _ => "today".to_string(),
+    }
+}
+
+fn is_notifiable_new_install(exe: &AppExecutable) -> bool {
+    !exe.is_system_critical
+        && !exe.is_windows_update_component
+        && exe.process_role != ProcessRole::OsInfrastructure
+        && exe.process_role != ProcessRole::SharedRuntime
+}
+
 /// Core application service coordinating domain rules, SQLite persistence, WFP/ETW/WinDivert engines, and IPC events.
 pub struct NetLockCoordinator {
     store: Arc<SqliteStore>,
@@ -66,11 +160,13 @@ pub struct NetLockCoordinator {
     limiter: Arc<dyn SpeedLimiter>,
     discovery: Arc<dyn AppDiscovery>,
     update_blocker: Arc<dyn UpdateBlocker>,
+    new_install_scanner: Option<NewInstallScannerFn>,
     event_tx: broadcast::Sender<IpcEvent>,
     runtime: Mutex<ActiveRuntimeState>,
     /// Serializes state-mutating RPCs so settings/rules/WFP never race out of order.
     op_lock: Mutex<()>,
     live_scan_in_flight: AtomicBool,
+    shutting_down: AtomicBool,
 }
 
 impl NetLockCoordinator {
@@ -83,6 +179,7 @@ impl NetLockCoordinator {
         update_blocker: Arc<dyn UpdateBlocker>,
         service_installed: bool,
     ) -> Self {
+        let now = Utc::now();
         let (event_tx, _) = broadcast::channel(512);
         Self {
             store,
@@ -91,6 +188,7 @@ impl NetLockCoordinator {
             limiter,
             discovery,
             update_blocker,
+            new_install_scanner: None,
             event_tx,
             runtime: Mutex::new(ActiveRuntimeState {
                 session_allow_exes: HashSet::new(),
@@ -102,17 +200,54 @@ impl NetLockCoordinator {
                 last_scoped_allow_exes: Vec::new(),
                 last_running_app_ids: HashSet::new(),
                 promoted_network_capable_ids: HashSet::new(),
+                baseline_ready: false,
+                known_installed_app_ids: HashSet::new(),
+                notified_new_install_ids: HashSet::new(),
+                usage_day_key: utc_day_key(now),
+                usage_month_key: utc_month_key(now),
+                session_upload_bytes: 0,
+                session_download_bytes: 0,
+                today_upload_bytes: 0,
+                today_download_bytes: 0,
+                month_upload_bytes: 0,
+                month_download_bytes: 0,
                 tick_counter: 0,
-                last_minute_prune: Utc::now(),
+                last_minute_prune: now,
                 service_installed,
             }),
             op_lock: Mutex::new(()),
             live_scan_in_flight: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
         }
+    }
+
+    pub fn with_new_install_scanner(mut self, scanner: NewInstallScannerFn) -> Self {
+        self.new_install_scanner = Some(scanner);
+        self
+    }
+
+    pub fn request_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<IpcEvent> {
         self.event_tx.subscribe()
+    }
+
+    /// Records all currently tracked executable IDs as the baseline so existing apps
+    /// never trigger "New App Installed" notifications after startup.
+    pub fn mark_initial_scan_baseline(&self) {
+        let Ok(families) = self.store.list_families() else {
+            return;
+        };
+        let mut rt = self.runtime.lock();
+        for fam in families {
+            for exe in fam.executables {
+                rt.known_installed_app_ids.insert(exe.id.clone());
+                rt.notified_new_install_ids.insert(exe.id);
+            }
+        }
+        rt.baseline_ready = true;
     }
 
     /// Applies persisted policy at service startup, restoring Windows Update if configured mode is `Paused`,
@@ -121,16 +256,23 @@ impl NetLockCoordinator {
         let _guard = self.op_lock.lock();
         let settings = self.store.load_settings()?;
         if settings.firewall_mode == FirewallMode::Paused {
-            let report = self.update_blocker.restore_update_services(self.store.as_ref())?;
-            {
-                let mut rt = self.runtime.lock();
-                rt.last_update_report = report;
-                rt.last_scoped_allow_exes.clear();
+            match self.update_blocker.restore_update_services(self.store.as_ref()) {
+                Ok(report) => {
+                    self.runtime.lock().last_update_report = report;
+                }
+                Err(err) => {
+                    warn!("Bootstrap restore_update_services warning: {err}");
+                }
             }
+            self.runtime.lock().last_scoped_allow_exes.clear();
             self.traffic
                 .sync_enforcement_state(FirewallMode::Paused, HashSet::new(), HashSet::new());
-            self.firewall.remove_all_filters()?;
-            self.limiter.clear_rules()?;
+            if let Err(err) = self.firewall.remove_all_filters() {
+                warn!("Bootstrap remove_all_filters warning: {err}");
+            }
+            if let Err(err) = self.limiter.clear_rules() {
+                warn!("Bootstrap clear_rules warning: {err}");
+            }
             if let Ok(all) = self.store.list_families() {
                 self.traffic.sync_known_families(&all);
             }
@@ -139,13 +281,24 @@ impl NetLockCoordinator {
         }
 
         if settings.windows_update_block_enabled {
-            let report = self.update_blocker.enable_update_block(self.store.as_ref())?;
-            self.runtime.lock().last_update_report = report;
-        } else {
-            let snapshots = self.store.load_wu_snapshots()?;
+            match self.update_blocker.enable_update_block(self.store.as_ref()) {
+                Ok(report) => {
+                    self.runtime.lock().last_update_report = report;
+                }
+                Err(err) => {
+                    warn!("Bootstrap enable_update_block warning (continuing WFP & usage seed): {err}");
+                }
+            }
+        } else if let Ok(snapshots) = self.store.load_wu_snapshots() {
             if snapshots.iter().any(|s| s.blocked_by_netlock) {
-                let report = self.update_blocker.restore_update_services(self.store.as_ref())?;
-                self.runtime.lock().last_update_report = report;
+                match self.update_blocker.restore_update_services(self.store.as_ref()) {
+                    Ok(report) => {
+                        self.runtime.lock().last_update_report = report;
+                    }
+                    Err(err) => {
+                        warn!("Bootstrap restore_update_services warning: {err}");
+                    }
+                }
             }
         }
 
@@ -170,7 +323,9 @@ impl NetLockCoordinator {
             if let Ok(all) = self.store.list_families() {
                 self.traffic.sync_known_families(&all);
             }
-            self.reapply_enforcement_locked(&settings)?;
+            if let Err(err) = self.reapply_enforcement_locked(&settings) {
+                warn!("Bootstrap WFP enforcement warning: {err}");
+            }
         }
 
         self.seed_persisted_usage_locked();
@@ -191,12 +346,29 @@ impl NetLockCoordinator {
             .map(|p| p.id.clone());
 
         let now = Utc::now();
-        let today_start_utc = now
-            .with_hour(0)
-            .and_then(|d| d.with_minute(0))
-            .and_then(|d| d.with_second(0))
-            .and_then(|d| d.with_nanosecond(0))
-            .unwrap_or(now);
+        let today_start_utc = start_of_utc_day(now);
+        let month_start_utc = start_of_utc_month(now);
+
+        match self
+            .store
+            .load_profile_period_totals(today_start_utc, month_start_utc)
+        {
+            Ok((today_dl, today_ul, month_dl, month_ul)) => {
+                let mut rt = self.runtime.lock();
+                rt.usage_day_key = utc_day_key(now);
+                rt.usage_month_key = utc_month_key(now);
+                rt.today_download_bytes = today_dl;
+                rt.today_upload_bytes = today_ul;
+                rt.month_download_bytes = month_dl;
+                rt.month_upload_bytes = month_ul;
+            }
+            Err(err) => {
+                warn!("Failed loading persisted period totals for usage seeding: {err}");
+                let mut rt = self.runtime.lock();
+                rt.usage_day_key = utc_day_key(now);
+                rt.usage_month_key = utc_month_key(now);
+            }
+        }
 
         match self
             .store
@@ -231,7 +403,22 @@ impl NetLockCoordinator {
                 protocol_version: PROTOCOL_VERSION,
             }),
             IpcRequest::SubscribeEvents => Ok(IpcResponse::Subscribed),
-            IpcRequest::GetSnapshot => self.build_snapshot().map(IpcResponse::Snapshot).map_err(map_err),
+            IpcRequest::GetSnapshot => self
+                .build_snapshot()
+                .map(IpcResponse::Snapshot)
+                .map_err(map_err),
+            IpcRequest::GetSnapshotLite => self
+                .build_snapshot_lite()
+                .map(IpcResponse::Snapshot)
+                .map_err(map_err),
+            IpcRequest::GetAppIcons { app_ids } => self
+                .load_app_icons(&app_ids)
+                .map(IpcResponse::AppIcons)
+                .map_err(map_err),
+            IpcRequest::DismissAskToConnect { prompt_id } => {
+                self.dismiss_ask_to_connect(&prompt_id);
+                Ok(IpcResponse::Ok)
+            }
             IpcRequest::SetFirewallMode { mode } => self
                 .set_firewall_mode(mode)
                 .map(IpcResponse::FirewallState)
@@ -268,7 +455,9 @@ impl NetLockCoordinator {
                 .scan_and_merge_apps(include_icons)
                 .map(IpcResponse::AppTree)
                 .map_err(map_err),
-            IpcRequest::GetTrafficStats => Ok(IpcResponse::TrafficStats(self.build_traffic_snapshot())),
+            IpcRequest::GetTrafficStats => {
+                Ok(IpcResponse::TrafficStats(self.build_traffic_snapshot()))
+            }
             IpcRequest::GetTrafficHistory {
                 app_id,
                 network_profile_id,
@@ -308,15 +497,10 @@ impl NetLockCoordinator {
                 .upsert_network_profile(profile)
                 .map(IpcResponse::NetworkProfile)
                 .map_err(map_err),
-            IpcRequest::DeleteNetworkProfile { profile_id } => {
-                self.store
-                    .delete_network_profile(&profile_id)
-                    .map_err(map_err)?;
-                if let Ok(profiles) = self.store.list_network_profiles() {
-                    self.traffic.update_profiles(profiles);
-                }
-                Ok(IpcResponse::Ok)
-            }
+            IpcRequest::DeleteNetworkProfile { profile_id } => self
+                .delete_network_profile(&profile_id)
+                .map(|()| IpcResponse::Ok)
+                .map_err(map_err),
             IpcRequest::ListActivityLogs {
                 limit,
                 offset,
@@ -331,7 +515,10 @@ impl NetLockCoordinator {
                 .clear_activities()
                 .map(|()| IpcResponse::Ok)
                 .map_err(map_err),
-            IpcRequest::RespondAskToConnect { prompt_id, decision } => self
+            IpcRequest::RespondAskToConnect {
+                prompt_id,
+                decision,
+            } => self
                 .respond_ask_to_connect(&prompt_id, decision)
                 .map(IpcResponse::OptionalAppFamily)
                 .map_err(map_err),
@@ -358,7 +545,9 @@ impl NetLockCoordinator {
                     settings.warp_dns_guard_enabled,
                 )))
             }
-            IpcRequest::GetServiceStatus => Ok(IpcResponse::EngineStatus(self.current_engine_status())),
+            IpcRequest::GetServiceStatus => {
+                Ok(IpcResponse::EngineStatus(self.current_engine_status()))
+            }
         }
     }
 
@@ -370,10 +559,28 @@ impl NetLockCoordinator {
         status
     }
 
+    pub fn load_app_icons(&self, app_ids: &[String]) -> DomainResult<Vec<AppIconEntry>> {
+        let pairs = self.store.load_icons_by_ids(app_ids)?;
+        Ok(pairs
+            .into_iter()
+            .map(|(id, icon_base64)| AppIconEntry { id, icon_base64 })
+            .collect())
+    }
+
+    pub fn dismiss_ask_to_connect(&self, prompt_id: &str) -> bool {
+        self.runtime
+            .lock()
+            .pending_prompts
+            .remove(prompt_id)
+            .is_some()
+    }
+
     pub fn build_traffic_snapshot(&self) -> TrafficSnapshot {
+        let now = Utc::now();
         let apps = self.traffic.snapshot_apps();
         let active_networks = self.traffic.snapshot_networks();
-        let primary_physical = pick_primary_adapter(&active_networks).filter(|n| !is_virtual_adapter(n));
+        let primary_physical =
+            pick_primary_adapter(&active_networks).filter(|n| !is_virtual_adapter(n));
         let (total_upload_bps, total_download_bps) = if let Some(primary) = primary_physical {
             (primary.upload_bps, primary.download_bps)
         } else {
@@ -382,12 +589,37 @@ impl NetLockCoordinator {
                 apps.iter().map(|a| a.download_bps).sum(),
             )
         };
+        let (
+            total_session_download_bytes,
+            total_session_upload_bytes,
+            total_today_download_bytes,
+            total_today_upload_bytes,
+            total_month_download_bytes,
+            total_month_upload_bytes,
+        ) = {
+            let mut rt = self.runtime.lock();
+            ensure_usage_period_rollover(&mut rt, now);
+            (
+                rt.session_download_bytes,
+                rt.session_upload_bytes,
+                rt.today_download_bytes,
+                rt.today_upload_bytes,
+                rt.month_download_bytes,
+                rt.month_upload_bytes,
+            )
+        };
         TrafficSnapshot {
-            timestamp: Utc::now(),
+            timestamp: now,
             total_upload_bps,
             total_download_bps,
             active_networks,
             apps,
+            total_session_download_bytes,
+            total_session_upload_bytes,
+            total_today_download_bytes,
+            total_today_upload_bytes,
+            total_month_download_bytes,
+            total_month_upload_bytes,
         }
     }
 
@@ -421,8 +653,18 @@ impl NetLockCoordinator {
         })
     }
 
+    pub fn build_snapshot_lite(&self) -> DomainResult<SystemSnapshot> {
+        let mut snap = self.build_snapshot()?;
+        strip_family_icons(&mut snap.families);
+        Ok(snap)
+    }
+
     pub fn set_firewall_mode(&self, mode: FirewallMode) -> DomainResult<FirewallStatePayload> {
         let _guard = self.op_lock.lock();
+        self.set_firewall_mode_locked(mode)
+    }
+
+    fn set_firewall_mode_locked(&self, mode: FirewallMode) -> DomainResult<FirewallStatePayload> {
         let mut settings = self.store.load_settings()?;
         let prev_mode = settings.firewall_mode;
         settings.firewall_mode = mode;
@@ -472,6 +714,10 @@ impl NetLockCoordinator {
 
     pub fn set_update_block(&self, enabled: bool) -> DomainResult<WindowsUpdateBlockReport> {
         let _guard = self.op_lock.lock();
+        self.set_update_block_locked(enabled)
+    }
+
+    fn set_update_block_locked(&self, enabled: bool) -> DomainResult<WindowsUpdateBlockReport> {
         let mut settings = self.store.load_settings()?;
         settings.windows_update_block_enabled = enabled;
 
@@ -486,7 +732,9 @@ impl NetLockCoordinator {
 
         self.runtime.lock().last_update_report = report.clone();
         self.store.save_settings(&settings)?;
-        let _ = self.reapply_enforcement_locked(&settings);
+        if let Err(err) = self.reapply_enforcement_locked(&settings) {
+            warn!("WFP reapply after update block toggle warning: {err}");
+        }
 
         self.log_and_emit(
             if enabled {
@@ -543,11 +791,18 @@ impl NetLockCoordinator {
         };
 
         // Clear any active quota cuts so user regains clean default network state
+        let mut cleared_any_profile = false;
         for mut profile in self.store.list_network_profiles()? {
             if profile.quota_cut_active || profile.quota_continued_until.is_some() {
                 profile.quota_cut_active = false;
                 profile.quota_continued_until = None;
                 self.store.upsert_network_profile(&profile)?;
+                cleared_any_profile = true;
+            }
+        }
+        if cleared_any_profile {
+            if let Ok(profiles) = self.store.list_network_profiles() {
+                self.traffic.update_profiles(profiles);
             }
         }
 
@@ -577,6 +832,14 @@ impl NetLockCoordinator {
 
     pub fn set_family_rule(&self, family_id: &str, action: RuleAction) -> DomainResult<AppFamily> {
         let _guard = self.op_lock.lock();
+        self.set_family_rule_locked(family_id, action)
+    }
+
+    fn set_family_rule_locked(
+        &self,
+        family_id: &str,
+        action: RuleAction,
+    ) -> DomainResult<AppFamily> {
         if action == RuleAction::Inherit {
             return Err(DomainError::Validation(
                 "AppFamily root action must be Allow or Block".into(),
@@ -586,6 +849,11 @@ impl NetLockCoordinator {
             .store
             .get_family(family_id)?
             .ok_or_else(|| DomainError::NotFound(format!("family {family_id}")))?;
+        if action == RuleAction::Block {
+            if let Some(critical) = family.executables.iter().find(|e| e.is_system_critical) {
+                return Err(DomainError::ImmutableGuardrail(critical.name.clone()));
+            }
+        }
         family.action = action;
         let mut updated_root = false;
         for exe in &mut family.executables {
@@ -607,7 +875,9 @@ impl NetLockCoordinator {
         }
         self.store.upsert_family(&family)?;
         let settings = self.store.load_settings()?;
-        let _ = self.reapply_enforcement_locked(&settings);
+        if let Err(err) = self.reapply_enforcement_locked(&settings) {
+            warn!("WFP reapply after set_family_rule warning: {err}");
+        }
         self.hydrate_family_runtime(&mut family);
         self.log_and_emit(
             if action == RuleAction::Allow {
@@ -625,28 +895,47 @@ impl NetLockCoordinator {
 
     pub fn set_executable_rule(&self, exe_id: &str, action: RuleAction) -> DomainResult<AppFamily> {
         let _guard = self.op_lock.lock();
+        self.set_executable_rule_locked(exe_id, action)
+    }
+
+    fn set_executable_rule_locked(
+        &self,
+        exe_id: &str,
+        action: RuleAction,
+    ) -> DomainResult<AppFamily> {
         let families = self.store.list_families()?;
         let mut target = families
             .into_iter()
             .find(|f| f.executables.iter().any(|e| e.id == exe_id))
             .ok_or_else(|| DomainError::NotFound(format!("executable {exe_id}")))?;
 
-        let mut exe_name = String::new();
-        for exe in &mut target.executables {
-            if exe.id == exe_id {
-                if exe.is_system_critical && action == RuleAction::Block {
-                    return Err(DomainError::ImmutableGuardrail(exe.name.clone()));
-                }
-                exe.action = action;
-                if action == RuleAction::Allow {
-                    exe.network_capable = true;
-                }
-                exe_name = exe.name.clone();
+        let (is_critical, exe_name) = {
+            let exe = target
+                .executables
+                .iter()
+                .find(|e| e.id == exe_id)
+                .ok_or_else(|| DomainError::NotFound(format!("executable {exe_id}")))?;
+            (exe.is_system_critical, exe.name.clone())
+        };
+
+        if let Some(exe) = target.executables.iter_mut().find(|e| e.id == exe_id) {
+            exe.action = action;
+        }
+        // Guard both direct Block AND Inherit resolving to Block via family/parent!
+        if is_critical && target.effective_action_for(exe_id) == RuleAction::Block {
+            return Err(DomainError::ImmutableGuardrail(exe_name));
+        }
+        if action == RuleAction::Allow {
+            if let Some(exe) = target.executables.iter_mut().find(|e| e.id == exe_id) {
+                exe.network_capable = true;
             }
         }
+
         self.store.upsert_family(&target)?;
         let settings = self.store.load_settings()?;
-        let _ = self.reapply_enforcement_locked(&settings);
+        if let Err(err) = self.reapply_enforcement_locked(&settings) {
+            warn!("WFP reapply after set_executable_rule warning: {err}");
+        }
         self.hydrate_family_runtime(&mut target);
         self.log_and_emit(
             if action == RuleAction::Allow {
@@ -701,7 +990,9 @@ impl NetLockCoordinator {
         }
         self.store.upsert_family(&family)?;
         let settings = self.store.load_settings()?;
-        let _ = self.reapply_enforcement_locked(&settings);
+        if let Err(err) = self.reapply_enforcement_locked(&settings) {
+            warn!("WFP reapply after set_speed_limit warning: {err}");
+        }
         self.hydrate_family_runtime(&mut family);
         Ok(family)
     }
@@ -710,16 +1001,28 @@ impl NetLockCoordinator {
         let _guard = self.op_lock.lock();
         let norm = normalize_windows_path(exe_path);
         if norm.is_empty() || !norm.ends_with(".exe") {
-            return Err(DomainError::InvalidPath(format!("expected .exe path, got '{exe_path}'")));
+            return Err(DomainError::InvalidPath(format!(
+                "expected .exe path, got '{exe_path}'"
+            )));
         }
+        let path_obj = Path::new(&norm);
+        if !path_obj.is_absolute() || !path_obj.is_file() {
+            return Err(DomainError::InvalidPath(format!(
+                "executable file does not exist: '{norm}'"
+            )));
+        }
+        self.upsert_app_rule_locked(&norm, action)
+    }
+
+    fn upsert_app_rule_locked(&self, norm: &str, action: RuleAction) -> DomainResult<AppFamily> {
         let now = Utc::now();
-        let folder = parent_folder(&norm);
+        let folder = parent_folder(norm);
         let fam_id = stable_family_id(None, &folder);
-        let exe_id = stable_app_id(&norm);
-        let name = Path::new(&norm)
+        let exe_id = stable_app_id(norm);
+        let name = Path::new(norm)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| norm.clone());
+            .unwrap_or_else(|| norm.to_string());
 
         let mut family = match self.store.get_family(&fam_id)? {
             Some(existing) => existing,
@@ -743,15 +1046,20 @@ impl NetLockCoordinator {
         };
 
         if let Some(existing_exe) = family.executables.iter_mut().find(|e| e.id == exe_id) {
+            let is_critical = existing_exe.is_system_critical;
+            let exe_name = existing_exe.name.clone();
             existing_exe.action = action;
             existing_exe.network_capable = true;
             existing_exe.last_seen_at = now;
+            if is_critical && family.effective_action_for(&exe_id) == RuleAction::Block {
+                return Err(DomainError::ImmutableGuardrail(exe_name));
+            }
         } else {
             family.executables.push(AppExecutable {
                 id: exe_id,
                 family_id: fam_id,
                 name,
-                exe_path: norm,
+                exe_path: norm.to_string(),
                 install_dir: folder,
                 publisher: None,
                 publisher_verified: false,
@@ -780,7 +1088,9 @@ impl NetLockCoordinator {
             self.traffic.sync_known_families(&all);
         }
         let settings = self.store.load_settings()?;
-        let _ = self.reapply_enforcement_locked(&settings);
+        if let Err(err) = self.reapply_enforcement_locked(&settings) {
+            warn!("WFP reapply after upsert_app_rule warning: {err}");
+        }
         self.hydrate_family_runtime(&mut family);
         Ok(family)
     }
@@ -849,6 +1159,12 @@ impl NetLockCoordinator {
         let _ = compute_scoped_runtimes_for_families(std::slice::from_mut(family), &procs);
         let traffic_stats = self.traffic.snapshot_apps();
         Self::apply_effective_network_capability(std::slice::from_mut(family), &traffic_stats);
+    }
+
+    fn emit_app_tree_updated(&self, mut families: Vec<AppFamily>) {
+        // Keep IPC broadcasts lightweight; UI fetches & caches icons lazily via GetAppIcons.
+        strip_family_icons(&mut families);
+        self.emit(IpcEvent::AppTreeUpdated(families));
     }
 
     fn merge_discovered_families_locked(
@@ -948,20 +1264,42 @@ impl NetLockCoordinator {
         }
         self.traffic.sync_known_families(&all);
         let settings = self.store.load_settings()?;
-        let _ = self.reapply_enforcement_locked(&settings);
-        self.emit(IpcEvent::AppTreeUpdated(all.clone()));
+        if let Err(err) = self.reapply_enforcement_locked(&settings) {
+            warn!("WFP reapply after app merge warning: {err}");
+        }
+        self.emit_app_tree_updated(all.clone());
         Ok(all)
     }
 
     /// Scans apps via `AppDiscovery` and merges persisted user decisions (Allow/Block/SpeedLimit) safely!
     pub fn scan_and_merge_apps(&self, include_icons: bool) -> DomainResult<Vec<AppFamily>> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return self.store.list_families();
+        }
         let scanned = self.discovery.scan(include_icons)?;
+        if self.shutting_down.load(Ordering::Acquire) {
+            return self.store.list_families();
+        }
         let _guard = self.op_lock.lock();
-        self.merge_discovered_families_locked(scanned, false)
+        let all = self.merge_discovered_families_locked(scanned, false)?;
+        let mut rt = self.runtime.lock();
+        if !rt.baseline_ready {
+            for fam in &all {
+                for exe in &fam.executables {
+                    rt.known_installed_app_ids.insert(exe.id.clone());
+                    rt.notified_new_install_ids.insert(exe.id.clone());
+                }
+            }
+            rt.baseline_ready = true;
+        }
+        Ok(all)
     }
 
     /// Checks live running processes for executables not yet in DB, registers them safely, and reapplies WFP.
     pub fn discover_new_running_apps(&self) -> DomainResult<bool> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Ok(false);
+        }
         if self
             .live_scan_in_flight
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -980,13 +1318,178 @@ impl NetLockCoordinator {
         }
 
         let missing = self.discovery.scan_running_missing(&known_ids, true)?;
-        if missing.is_empty() {
+        if missing.is_empty() || self.shutting_down.load(Ordering::Acquire) {
             return Ok(false);
         }
 
         let _guard = self.op_lock.lock();
         let _ = self.merge_discovered_families_locked(missing, true)?;
         Ok(true)
+    }
+
+    /// Runs the fast installed-app delta scan and emits `AskToConnect` (`reason = "new_install"`)
+    /// plus `ActivityEventKind::NewAppInstalled` for genuinely newly installed apps after baseline capture.
+    pub fn discover_newly_installed_apps(
+        &self,
+        active_net: Option<&ActiveNetworkInfo>,
+        active_profile: &NetworkProfile,
+        now: DateTime<Utc>,
+    ) -> DomainResult<usize> {
+        let Some(scanner) = self.new_install_scanner.as_ref() else {
+            return Ok(0);
+        };
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        if self
+            .live_scan_in_flight
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return Ok(0);
+        }
+        let _scan_guard = LiveScanGuard(&self.live_scan_in_flight);
+
+        let existing = self.store.list_families()?;
+        let mut existing_db_ids = HashSet::new();
+        for fam in existing {
+            for exe in fam.executables {
+                existing_db_ids.insert(exe.id);
+            }
+        }
+
+        let (baseline_ready, mut known_ids) = {
+            let rt = self.runtime.lock();
+            (rt.baseline_ready, rt.known_installed_app_ids.clone())
+        };
+        known_ids.extend(existing_db_ids.iter().cloned());
+
+        if !baseline_ready {
+            let initial_candidates = scanner(&HashSet::new(), false);
+            let mut rt = self.runtime.lock();
+            rt.known_installed_app_ids.extend(existing_db_ids);
+            let known_snapshot = rt.known_installed_app_ids.clone();
+            rt.notified_new_install_ids.extend(known_snapshot);
+            for fam in initial_candidates {
+                for exe in fam.executables {
+                    rt.known_installed_app_ids.insert(exe.id.clone());
+                    rt.notified_new_install_ids.insert(exe.id);
+                }
+            }
+            rt.baseline_ready = true;
+            return Ok(0);
+        }
+
+        let new_families = scanner(&known_ids, true);
+        if new_families.is_empty() || self.shutting_down.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+
+        let notified_snapshot = self.runtime.lock().notified_new_install_ids.clone();
+        let mut to_notify: Vec<(AppFamily, AppExecutable)> = Vec::new();
+        let mut all_seen_ids = Vec::new();
+        for fam in &new_families {
+            for exe in &fam.executables {
+                all_seen_ids.push(exe.id.clone());
+                if !existing_db_ids.contains(&exe.id)
+                    && !notified_snapshot.contains(&exe.id)
+                    && is_notifiable_new_install(exe)
+                {
+                    to_notify.push((fam.clone(), exe.clone()));
+                }
+            }
+        }
+
+        let merged_all = {
+            let _guard = self.op_lock.lock();
+            if self.shutting_down.load(Ordering::Acquire) {
+                return Ok(0);
+            }
+            self.merge_discovered_families_locked(new_families, true)?
+        };
+
+        {
+            let mut rt = self.runtime.lock();
+            rt.known_installed_app_ids.extend(all_seen_ids);
+        }
+
+        let net_name = active_net
+            .map(|n| n.ssid.clone().unwrap_or_else(|| n.friendly_name.clone()))
+            .unwrap_or_else(|| active_profile.name.clone());
+
+        let mut emitted = 0usize;
+        for (fam, exe) in to_notify {
+            let prompt_id = Uuid::new_v4().to_string();
+            let norm_exe = normalize_windows_path(&exe.exe_path);
+            let app_name = if exe.name.trim().is_empty() {
+                fam.name.clone()
+            } else {
+                exe.name.clone()
+            };
+            let member_count = merged_all
+                .iter()
+                .find(|f| f.id == fam.id)
+                .map(|f| f.executables.len())
+                .unwrap_or_else(|| fam.executables.len().max(1));
+
+            let prompt = AskToConnectPrompt {
+                prompt_id: prompt_id.clone(),
+                timestamp: now,
+                app_id: exe.id.clone(),
+                family_id: fam.id.clone(),
+                app_name: app_name.clone(),
+                exe_path: norm_exe.clone(),
+                publisher: exe.publisher.clone().or_else(|| fam.publisher.clone()),
+                icon_base64: exe.icon_base64.clone().or_else(|| fam.icon_base64.clone()),
+                remote_addr: String::new(),
+                remote_port: 0,
+                protocol: "INSTALL".to_string(),
+                network_profile_id: active_profile.id.clone(),
+                network_name: net_name.clone(),
+                family_member_count: member_count,
+                install_dir: Some(exe.install_dir.clone()),
+                reason: "new_install".to_string(),
+                is_new_install: true,
+                network_capable: exe.network_capable,
+            };
+
+            let should_emit = {
+                let mut rt = self.runtime.lock();
+                prune_pending_prompts(&mut rt.pending_prompts, now);
+                if rt.notified_new_install_ids.insert(exe.id.clone()) {
+                    rt.pending_prompts.insert(
+                        prompt_id,
+                        PendingAskPrompt {
+                            prompt: prompt.clone(),
+                            created_at: now,
+                        },
+                    );
+                    true
+                } else {
+                    false
+                }
+            };
+            if !should_emit {
+                continue;
+            }
+
+            self.log_entry_and_emit(ActivityLogEntry {
+                id: 0,
+                timestamp: now,
+                event_kind: ActivityEventKind::NewAppInstalled,
+                app_id: Some(exe.id),
+                app_name: Some(app_name.clone()),
+                exe_path: Some(norm_exe),
+                network_profile_id: Some(active_profile.id.clone()),
+                remote_addr: None,
+                remote_port: None,
+                protocol: Some("INSTALL".to_string()),
+                details: format!("New application installed: '{app_name}' ({})", exe.install_dir),
+            });
+            self.emit(IpcEvent::AskToConnect(prompt));
+            emitted += 1;
+        }
+        Ok(emitted)
     }
 
     pub fn upsert_network_profile(&self, profile: NetworkProfile) -> DomainResult<NetworkProfile> {
@@ -999,13 +1502,18 @@ impl NetLockCoordinator {
             let is_active = pick_primary_adapter(&active_nets)
                 .and_then(|n| resolve_profile_for_adapter(n, &profiles))
                 .is_some_and(|p| p.id == profile.id);
-            let settings = self.store.load_settings()?;
-            let _ = self.reapply_enforcement_locked(&settings);
+            if is_active {
+                self.sync_active_profile_enforcement_locked(&profile, false);
+            } else {
+                let settings = self.store.load_settings()?;
+                if let Err(err) = self.reapply_enforcement_locked(&settings) {
+                    warn!("WFP reapply after upsert_network_profile warning: {err}");
+                }
+            }
             (is_active, active_nets)
         };
 
         if is_active_primary {
-            self.sync_active_profile_enforcement(&profile);
             self.emit(IpcEvent::NetworkChanged {
                 active_networks: active_nets,
                 applied_profile: profile.clone(),
@@ -1014,22 +1522,66 @@ impl NetLockCoordinator {
         Ok(profile)
     }
 
-    fn sync_active_profile_enforcement(&self, active_profile: &NetworkProfile) {
+    pub fn delete_network_profile(&self, profile_id: &str) -> DomainResult<()> {
+        let _guard = self.op_lock.lock();
+        let prev_profiles = self.store.list_network_profiles()?;
+        let active_nets = self.traffic.snapshot_networks();
+        let active_before = pick_primary_adapter(&active_nets)
+            .and_then(|n| resolve_profile_for_adapter(n, &prev_profiles))
+            .map(|p| p.id.clone());
+        let was_active = active_before.as_deref() == Some(profile_id)
+            || self.runtime.lock().last_active_profile_id.as_deref() == Some(profile_id);
+
+        self.store.delete_network_profile(profile_id)?;
+        let remaining = self.store.list_network_profiles()?;
+        self.traffic.update_profiles(remaining);
+        if was_active {
+            let settings = self.store.load_settings()?;
+            if let Err(err) = self.reapply_enforcement_locked(&settings) {
+                warn!("WFP reapply after delete_network_profile warning: {err}");
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_active_profile_enforcement_locked(
+        &self,
+        active_profile: &NetworkProfile,
+        is_first_observation: bool,
+    ) {
         let Ok(cur_settings) = self.store.load_settings() else {
             return;
         };
+
+        if is_first_observation {
+            // Avoid clobbering user's persisted global Paused mode or Windows Update block toggle on boot.
+            // Only apply explicit non-default profile auto_switch_mode when currently active (not Paused).
+            if active_profile.is_default_unknown_policy
+                || active_profile.id == DEFAULT_UNKNOWN_NETWORK_PROFILE_ID
+                || cur_settings.firewall_mode == FirewallMode::Paused
+            {
+                return;
+            }
+            if let Some(auto_mode) = active_profile.auto_switch_mode {
+                if cur_settings.firewall_mode != auto_mode {
+                    let _ = self.set_firewall_mode_locked(auto_mode);
+                }
+            }
+            return;
+        }
+
         let desired_mode = active_profile
             .auto_switch_mode
             .unwrap_or(cur_settings.firewall_mode);
         if desired_mode != FirewallMode::Paused
             && active_profile.update_block_enabled != cur_settings.windows_update_block_enabled
         {
-            let _ = self.set_update_block(active_profile.update_block_enabled);
+            let _ = self.set_update_block_locked(active_profile.update_block_enabled);
         }
         if let Some(auto_mode) = active_profile.auto_switch_mode {
             if let Ok(latest) = self.store.load_settings() {
                 if latest.firewall_mode != auto_mode {
-                    let _ = self.set_firewall_mode(auto_mode);
+                    let _ = self.set_firewall_mode_locked(auto_mode);
                 }
             }
         }
@@ -1040,42 +1592,59 @@ impl NetLockCoordinator {
         prompt_id: &str,
         decision: AskToConnectDecision,
     ) -> DomainResult<Option<AppFamily>> {
-        let pending = self
-            .runtime
-            .lock()
-            .pending_prompts
-            .remove(prompt_id)
-            .ok_or_else(|| DomainError::NotFound(format!("ask prompt {prompt_id}")))?;
+        let _guard = self.op_lock.lock();
+        let now = Utc::now();
+        let p = {
+            let mut rt = self.runtime.lock();
+            prune_pending_prompts(&mut rt.pending_prompts, now);
+            rt.pending_prompts
+                .get(prompt_id)
+                .map(|pending| pending.prompt.clone())
+                .ok_or_else(|| DomainError::NotFound(format!("ask prompt {prompt_id}")))?
+        };
 
-        let p = pending.prompt;
         let result_family = match decision {
             AskToConnectDecision::AllowWithFamily => {
                 if self.store.get_family(&p.family_id)?.is_some() {
-                    let fam = self.set_family_rule(&p.family_id, RuleAction::Allow)?;
-                    Some(fam)
+                    Some(self.set_family_rule_locked(&p.family_id, RuleAction::Allow)?)
                 } else {
-                    let fam = self.add_manual_app(&p.exe_path, RuleAction::Allow)?;
-                    Some(fam)
+                    Some(self.upsert_app_rule_locked(&normalize_windows_path(&p.exe_path), RuleAction::Allow)?)
                 }
             }
             AskToConnectDecision::AllowOnceSession => {
-                let _guard = self.op_lock.lock();
-                self.runtime
-                    .lock()
-                    .session_allow_exes
-                    .insert(normalize_windows_path(&p.exe_path));
+                let norm = normalize_windows_path(&p.exe_path);
+                let prev_present = self.runtime.lock().session_allow_exes.contains(&norm);
+                self.runtime.lock().session_allow_exes.insert(norm.clone());
                 let settings = self.store.load_settings()?;
-                let _ = self.reapply_enforcement_locked(&settings);
+                if let Err(err) = self.reapply_enforcement_locked(&settings) {
+                    if !prev_present {
+                        self.runtime.lock().session_allow_exes.remove(&norm);
+                    }
+                    return Err(err);
+                }
                 self.store.get_family(&p.family_id)?
             }
             AskToConnectDecision::Block => {
-                if self.store.get_family(&p.family_id)?.is_some() {
-                    Some(self.set_executable_rule(&p.app_id, RuleAction::Block)?)
+                if let Some(fam) = self.store.get_family(&p.family_id)? {
+                    if fam.executables.iter().any(|e| e.id == p.app_id) {
+                        Some(self.set_executable_rule_locked(&p.app_id, RuleAction::Block)?)
+                    } else {
+                        Some(self.upsert_app_rule_locked(
+                            &normalize_windows_path(&p.exe_path),
+                            RuleAction::Block,
+                        )?)
+                    }
                 } else {
-                    Some(self.add_manual_app(&p.exe_path, RuleAction::Block)?)
+                    Some(self.upsert_app_rule_locked(
+                        &normalize_windows_path(&p.exe_path),
+                        RuleAction::Block,
+                    )?)
                 }
             }
         };
+
+        // Remove only after persistence/enforcement succeeded.
+        self.runtime.lock().pending_prompts.remove(prompt_id);
 
         let app_id = p.app_id.clone();
         let app_name = p.app_name.clone();
@@ -1114,6 +1683,23 @@ impl NetLockCoordinator {
             QuotaDecision::Cut => {
                 profile.quota_cut_active = true;
                 profile.quota_continued_until = None;
+            }
+            QuotaDecision::Continue => {
+                profile.quota_cut_active = false;
+                profile.quota_continued_until = Some(Utc::now() + ChronoDuration::hours(24));
+            }
+        }
+        self.store.upsert_network_profile(&profile)?;
+        if let Ok(profiles) = self.store.list_network_profiles() {
+            self.traffic.update_profiles(profiles);
+        }
+        let settings = self.store.load_settings()?;
+        if let Err(err) = self.reapply_enforcement_locked(&settings) {
+            warn!("WFP reapply after respond_quota_alert warning: {err}");
+        }
+
+        match decision {
+            QuotaDecision::Cut => {
                 self.log_and_emit(
                     ActivityEventKind::QuotaCut,
                     None,
@@ -1123,8 +1709,6 @@ impl NetLockCoordinator {
                 );
             }
             QuotaDecision::Continue => {
-                profile.quota_cut_active = false;
-                profile.quota_continued_until = Some(Utc::now() + ChronoDuration::hours(24));
                 self.log_and_emit(
                     ActivityEventKind::QuotaContinue,
                     None,
@@ -1134,44 +1718,103 @@ impl NetLockCoordinator {
                 );
             }
         }
-        self.store.upsert_network_profile(&profile)?;
-        let settings = self.store.load_settings()?;
-        let _ = self.reapply_enforcement_locked(&settings);
         Ok(profile)
     }
 
     pub fn update_settings(&self, mut next: AppSettings) -> DomainResult<AppSettings> {
-        let prev = {
-            let _guard = self.op_lock.lock();
-            let prev = self.store.load_settings()?;
-            // Persist UI/display preferences while preserving enforcement fields until transitions run
-            // so `set_firewall_mode` / `set_update_block` observe accurate previous state.
-            let ui_only = AppSettings {
-                locale: next.locale.clone(),
-                theme_mode: next.theme_mode.clone(),
-                primary_color: next.primary_color.clone(),
-                autostart_enabled: next.autostart_enabled,
-                warp_dns_guard_enabled: prev.warp_dns_guard_enabled,
-                windows_update_block_enabled: prev.windows_update_block_enabled,
-                firewall_mode: prev.firewall_mode,
-            };
-            self.store.save_settings(&ui_only)?;
-            prev
-        };
+        let _guard = self.op_lock.lock();
+        let prev = self.store.load_settings()?;
+        next.taskbar_widget_metric = normalize_widget_metric(&next.taskbar_widget_metric);
 
-        if prev.warp_dns_guard_enabled != next.warp_dns_guard_enabled {
-            let _ = self.set_warp_dns_guard(next.warp_dns_guard_enabled)?;
+        let prev_mode = prev.firewall_mode;
+        let prev_wu = prev.windows_update_block_enabled;
+        let mode_changed = prev_mode != next.firewall_mode;
+        let warp_changed = prev.warp_dns_guard_enabled != next.warp_dns_guard_enabled;
+
+        if next.firewall_mode == FirewallMode::Paused {
+            // Paused always wins — never enable Windows Update block only to disable it immediately.
+            next.windows_update_block_enabled = false;
+            if mode_changed || prev_wu {
+                let restored = self.update_blocker.restore_update_services(self.store.as_ref())?;
+                {
+                    let mut rt = self.runtime.lock();
+                    rt.last_update_report = restored;
+                    rt.last_scoped_allow_exes.clear();
+                }
+                self.traffic
+                    .sync_enforcement_state(FirewallMode::Paused, HashSet::new(), HashSet::new());
+                self.firewall.remove_all_filters()?;
+                self.limiter.clear_rules()?;
+            }
+            self.store.save_settings(&next)?;
+            if mode_changed {
+                self.log_and_emit(
+                    ActivityEventKind::ModeChanged,
+                    None,
+                    None,
+                    None,
+                    format!("Firewall mode switched from {prev_mode:?} to {:?}", next.firewall_mode),
+                );
+            }
+            if prev_wu {
+                self.log_and_emit(
+                    ActivityEventKind::ServiceStateChanged,
+                    None,
+                    None,
+                    None,
+                    "Windows Update blocker disabled & services restored from snapshot".into(),
+                );
+            }
+            if mode_changed || prev_wu || warp_changed {
+                self.emit(IpcEvent::EngineStatusChanged(self.current_engine_status()));
+            }
+            self.emit(IpcEvent::SettingsChanged(next.clone()));
+            return Ok(next);
         }
-        if prev.windows_update_block_enabled != next.windows_update_block_enabled {
-            let _ = self.set_update_block(next.windows_update_block_enabled)?;
+
+        let wu_changed = prev_wu != next.windows_update_block_enabled;
+        if wu_changed {
+            let report = if next.windows_update_block_enabled {
+                self.update_blocker.enable_update_block(self.store.as_ref())?
+            } else {
+                self.update_blocker.restore_update_services(self.store.as_ref())?
+            };
+            self.runtime.lock().last_update_report = report;
         }
-        if prev.firewall_mode != next.firewall_mode {
-            let st = self.set_firewall_mode(next.firewall_mode)?;
-            next.windows_update_block_enabled = st.windows_update_block_enabled;
+
+        self.store.save_settings(&next)?;
+
+        if mode_changed || warp_changed || wu_changed {
+            self.reapply_enforcement_locked(&next)?;
         }
-        let persisted = self.store.load_settings().unwrap_or(next);
-        self.emit(IpcEvent::SettingsChanged(persisted.clone()));
-        Ok(persisted)
+        if wu_changed {
+            self.log_and_emit(
+                if next.windows_update_block_enabled {
+                    ActivityEventKind::UpdateBlocked
+                } else {
+                    ActivityEventKind::ServiceStateChanged
+                },
+                None,
+                None,
+                None,
+                if next.windows_update_block_enabled {
+                    "Windows Update blocker enabled (atomic snapshot stored)".into()
+                } else {
+                    "Windows Update blocker disabled & services restored from snapshot".into()
+                },
+            );
+        }
+        if mode_changed {
+            self.log_and_emit(
+                ActivityEventKind::ModeChanged,
+                None,
+                None,
+                None,
+                format!("Firewall mode switched from {prev_mode:?} to {:?}", next.firewall_mode),
+            );
+        }
+        self.emit(IpcEvent::SettingsChanged(next.clone()));
+        Ok(next)
     }
 
     fn resolve_active_profile(
@@ -1190,8 +1833,9 @@ impl NetLockCoordinator {
             .unwrap_or(persisted_default)
     }
 
-    fn accumulate_net_deltas(&self, active_networks: &[ActiveNetworkInfo]) -> u64 {
-        let mut net_delta_total = 0u64;
+    fn accumulate_net_deltas(&self, active_networks: &[ActiveNetworkInfo]) -> (u64, u64) {
+        let mut ul_total = 0u64;
+        let mut dl_total = 0u64;
         let mut rt = self.runtime.lock();
         for net in active_networks {
             if !net.is_connected || net.is_vpn_or_warp {
@@ -1204,9 +1848,39 @@ impl NetLockCoordinator {
             let ul_d = net.upload_bytes_session.saturating_sub(prev.0);
             let dl_d = net.download_bytes_session.saturating_sub(prev.1);
             *prev = (net.upload_bytes_session, net.download_bytes_session);
-            net_delta_total = net_delta_total.saturating_add(ul_d).saturating_add(dl_d);
+            ul_total = ul_total.saturating_add(ul_d);
+            dl_total = dl_total.saturating_add(dl_d);
         }
-        net_delta_total
+        (ul_total, dl_total)
+    }
+
+    fn apply_usage_totals_delta(
+        &self,
+        net_delta: (u64, u64),
+        app_delta: (u64, u64),
+        now: DateTime<Utc>,
+    ) -> (u64, u64, u64, u64, u64, u64) {
+        let (ul_d, dl_d) = if net_delta.0 > 0 || net_delta.1 > 0 {
+            net_delta
+        } else {
+            app_delta
+        };
+        let mut rt = self.runtime.lock();
+        ensure_usage_period_rollover(&mut rt, now);
+        rt.session_upload_bytes = rt.session_upload_bytes.saturating_add(ul_d);
+        rt.session_download_bytes = rt.session_download_bytes.saturating_add(dl_d);
+        rt.today_upload_bytes = rt.today_upload_bytes.saturating_add(ul_d);
+        rt.today_download_bytes = rt.today_download_bytes.saturating_add(dl_d);
+        rt.month_upload_bytes = rt.month_upload_bytes.saturating_add(ul_d);
+        rt.month_download_bytes = rt.month_download_bytes.saturating_add(dl_d);
+        (
+            rt.session_download_bytes,
+            rt.session_upload_bytes,
+            rt.today_download_bytes,
+            rt.today_upload_bytes,
+            rt.month_download_bytes,
+            rt.month_upload_bytes,
+        )
     }
 
     /// Flushes any accumulated per-app and per-network usage deltas into SQLite prior to exit.
@@ -1219,54 +1893,78 @@ impl NetLockCoordinator {
         let active_profile =
             Self::resolve_active_profile(&traffic_snap.active_networks, &profiles);
 
-        let net_delta_total = self.accumulate_net_deltas(&traffic_snap.active_networks);
+        let net_delta = self.accumulate_net_deltas(&traffic_snap.active_networks);
+        let net_delta_total = net_delta.0.saturating_add(net_delta.1);
         if net_delta_total > 0 {
             let _ = self
                 .store
                 .record_network_bytes(&active_profile.id, net_delta_total, now);
         }
-        self.record_app_history_deltas(&traffic_snap.apps, &active_profile.id, now);
+        let app_delta = self.record_app_history_deltas(&traffic_snap.apps, &active_profile.id, now);
+        let _ = self.apply_usage_totals_delta(net_delta, app_delta, now);
         info!("Flushed final traffic usage deltas to SQLite for shutdown");
     }
 
     /// Periodic 1-second tick called by the service runtime loop:
-    /// broadcasts live traffic, tracks quota usage, switches network profiles, and flushes SQLite history buckets.
+    /// broadcasts live traffic, tracks quota usage, switches network profiles, detects newly installed apps,
+    /// and flushes SQLite history buckets.
     pub fn process_tick(&self, outbound_attempts: Vec<OutboundAttemptEvent>) {
         let now = Utc::now();
-        let traffic_snap = self.build_traffic_snapshot();
-        self.emit(IpcEvent::TrafficTick(traffic_snap.clone()));
+        let mut traffic_snap = self.build_traffic_snapshot();
 
-        let Ok(profiles) = self.store.list_network_profiles() else {
-            return;
+        let profiles = match self.store.list_network_profiles() {
+            Ok(p) => p,
+            Err(_) => {
+                self.emit(IpcEvent::TrafficTick(traffic_snap));
+                return;
+            }
         };
         let active_primary = pick_primary_adapter(&traffic_snap.active_networks);
         let active_profile =
             Self::resolve_active_profile(&traffic_snap.active_networks, &profiles);
 
         // 1. Detect active network switch & apply per-profile policies
-        let (switched, tick) = {
+        let (switched, is_first_observation, tick) = {
             let mut rt = self.runtime.lock();
             rt.tick_counter = rt.tick_counter.saturating_add(1);
-            let sw = if rt.last_active_profile_id.as_deref() != Some(active_profile.id.as_str()) {
+            prune_pending_prompts(&mut rt.pending_prompts, now);
+            let prev_id = rt.last_active_profile_id.clone();
+            let sw = if prev_id.as_deref() != Some(active_profile.id.as_str()) {
                 rt.last_active_profile_id = Some(active_profile.id.clone());
                 true
             } else {
                 false
             };
-            (sw, rt.tick_counter)
+            (sw, prev_id.is_none(), rt.tick_counter)
         };
+
+        // 2. Accumulate interface bytes, update TrafficSnapshot totals, & check Data Quota thresholds
+        let net_delta = self.accumulate_net_deltas(&traffic_snap.active_networks);
+        let net_delta_total = net_delta.0.saturating_add(net_delta.1);
+        let app_delta = self.record_app_history_deltas(&traffic_snap.apps, &active_profile.id, now);
+        let (s_dl, s_ul, t_dl, t_ul, m_dl, m_ul) =
+            self.apply_usage_totals_delta(net_delta, app_delta, now);
+        traffic_snap.total_session_download_bytes = s_dl;
+        traffic_snap.total_session_upload_bytes = s_ul;
+        traffic_snap.total_today_download_bytes = t_dl;
+        traffic_snap.total_today_upload_bytes = t_ul;
+        traffic_snap.total_month_download_bytes = m_dl;
+        traffic_snap.total_month_upload_bytes = m_ul;
+        self.emit(IpcEvent::TrafficTick(traffic_snap.clone()));
+
         if switched {
             // Sync enforcement before NetworkChanged so SettingsChanged & EngineStatusChanged
             // reach IPC subscribers (Tauri tray / UI) in causal order with profile switch.
-            self.sync_active_profile_enforcement(&active_profile);
+            {
+                let _guard = self.op_lock.lock();
+                self.sync_active_profile_enforcement_locked(&active_profile, is_first_observation);
+            }
             self.emit(IpcEvent::NetworkChanged {
                 active_networks: traffic_snap.active_networks.clone(),
                 applied_profile: active_profile.clone(),
             });
         }
 
-        // 2. Accumulate interface bytes & check Data Quota thresholds
-        let net_delta_total = self.accumulate_net_deltas(&traffic_snap.active_networks);
         if net_delta_total > 0 {
             if let Ok(Some(updated_profile)) =
                 self.store
@@ -1278,10 +1976,7 @@ impl NetLockCoordinator {
             }
         }
 
-        // 3. Record 5-minute, hourly, and daily traffic history deltas per app
-        self.record_app_history_deltas(&traffic_snap.apps, &active_profile.id, now);
-
-        // 4. Every 4 ticks, discover newly launched executables and refresh live ScopedRuntime permits
+        // 3. Every 4 ticks, discover newly launched executables and refresh live ScopedRuntime permits
         if tick % 4 == 0 {
             let discovered_new = match self.discover_new_running_apps() {
                 Ok(changed) => changed,
@@ -1294,7 +1989,8 @@ impl NetLockCoordinator {
                 if let Ok(mut families) = self.store.list_families() {
                     if !families.is_empty() {
                         let procs = snapshot_running_processes();
-                        let current_scoped = compute_scoped_runtimes_for_families(&mut families, &procs);
+                        let current_scoped =
+                            compute_scoped_runtimes_for_families(&mut families, &procs);
                         let current_running = Self::collect_running_app_ids(&families);
                         let (scoped_changed, running_changed) = {
                             let mut rt = self.runtime.lock();
@@ -1308,12 +2004,30 @@ impl NetLockCoordinator {
                         if scoped_changed {
                             if let Ok(settings) = self.store.load_settings() {
                                 let _guard = self.op_lock.lock();
-                                let _ = self.reapply_enforcement_locked(&settings);
+                                if let Err(err) = self.reapply_enforcement_locked(&settings) {
+                                    warn!("WFP reapply on scoped runtime change warning: {err}");
+                                }
                             }
-                            self.emit(IpcEvent::AppTreeUpdated(families));
+                            self.emit_app_tree_updated(families);
                         } else if running_changed {
-                            self.emit(IpcEvent::AppTreeUpdated(families));
+                            self.emit_app_tree_updated(families);
                         }
+                    }
+                }
+            }
+        }
+
+        // 4. Every ~20 ticks, check for newly installed applications (Registry/Start Menu/WindowsApps)
+        if tick % NEW_INSTALL_CHECK_INTERVAL_TICKS == 0 {
+            if let Ok(settings) = self.store.load_settings() {
+                if settings.notify_on_new_app_install
+                    && settings.firewall_mode != FirewallMode::Paused
+                    && !self.live_scan_in_flight.load(Ordering::Acquire)
+                {
+                    if let Err(err) =
+                        self.discover_newly_installed_apps(active_primary, &active_profile, now)
+                    {
+                        warn!("Fast new-install discovery warning: {err}");
                     }
                 }
             }
@@ -1326,6 +2040,7 @@ impl NetLockCoordinator {
     }
 
     fn handle_quota_breach(&self, profile: &NetworkProfile, now: DateTime<Utc>) {
+        let _guard = self.op_lock.lock();
         let alert = QuotaAlertPayload {
             alert_id: Uuid::new_v4().to_string(),
             timestamp: now,
@@ -1340,17 +2055,27 @@ impl NetLockCoordinator {
             netlock_domain::QuotaAction::AutoCut => {
                 let mut p = profile.clone();
                 p.quota_cut_active = true;
-                let _ = self.store.upsert_network_profile(&p);
+                if let Err(err) = self.store.upsert_network_profile(&p) {
+                    warn!("Failed persisting quota Auto-Cut for '{}': {err}", p.name);
+                    return;
+                }
+                if let Ok(profiles) = self.store.list_network_profiles() {
+                    self.traffic.update_profiles(profiles);
+                }
                 if let Ok(settings) = self.store.load_settings() {
-                    let _guard = self.op_lock.lock();
-                    let _ = self.reapply_enforcement_locked(&settings);
+                    if let Err(err) = self.reapply_enforcement_locked(&settings) {
+                        warn!("WFP reapply after quota Auto-Cut warning: {err}");
+                    }
                 }
                 self.log_and_emit(
                     ActivityEventKind::QuotaCut,
                     None,
                     None,
                     Some(p.id.clone()),
-                    format!("Auto-Cut triggered on '{}' ({} bytes used)", p.name, alert.bytes_used),
+                    format!(
+                        "Auto-Cut triggered on '{}' ({} bytes used)",
+                        p.name, alert.bytes_used
+                    ),
                 );
                 self.emit(IpcEvent::QuotaAutoCutApplied(alert));
             }
@@ -1358,7 +2083,13 @@ impl NetLockCoordinator {
                 // Snooze temporarily for 2 minutes while waiting for Cut/Continue response so UI doesn't get spammed every 1s
                 let mut p = profile.clone();
                 p.quota_continued_until = Some(now + ChronoDuration::minutes(2));
-                let _ = self.store.upsert_network_profile(&p);
+                if let Err(err) = self.store.upsert_network_profile(&p) {
+                    warn!("Failed persisting quota snooze for '{}': {err}", p.name);
+                    return;
+                }
+                if let Ok(profiles) = self.store.list_network_profiles() {
+                    self.traffic.update_profiles(profiles);
+                }
                 self.log_and_emit(
                     ActivityEventKind::QuotaWarning,
                     None,
@@ -1376,7 +2107,7 @@ impl NetLockCoordinator {
         apps: &[AppTrafficStats],
         profile_id: &str,
         now: DateTime<Utc>,
-    ) {
+    ) -> (u64, u64) {
         let aligned_minute = (now.minute() / 5) * 5;
         let minute_bucket = now
             .with_minute(aligned_minute)
@@ -1388,13 +2119,13 @@ impl NetLockCoordinator {
             .and_then(|d| d.with_second(0))
             .and_then(|d| d.with_nanosecond(0))
             .unwrap_or(now);
-        let day_bucket = hour_bucket
-            .with_hour(0)
-            .unwrap_or(hour_bucket);
+        let day_bucket = hour_bucket.with_hour(0).unwrap_or(hour_bucket);
 
         let mut deltas = Vec::new();
         let mut active_net_apps = Vec::new();
-        let should_prune_minute = {
+        let mut total_ul = 0u64;
+        let mut total_dl = 0u64;
+        let should_prune_hourly = {
             let mut rt = self.runtime.lock();
             for app in apps {
                 let prev = rt
@@ -1405,6 +2136,8 @@ impl NetLockCoordinator {
                 let dl = app.download_bytes_total.saturating_sub(prev.1);
                 *prev = (app.upload_bytes_total, app.download_bytes_total);
                 if ul > 0 || dl > 0 {
+                    total_ul = total_ul.saturating_add(ul);
+                    total_dl = total_dl.saturating_add(dl);
                     deltas.push((app.app_id.clone(), ul, dl));
                 }
                 if ul > 0 || dl > 0 || app.active_connections > 0 || app.blocked_attempt_bytes > 0 {
@@ -1447,11 +2180,14 @@ impl NetLockCoordinator {
             });
         }
 
-        if should_prune_minute {
+        if should_prune_hourly {
             let _ = self
                 .store
                 .prune_traffic_history(HistoryGranularity::Minute, now - ChronoDuration::days(7));
+            let _ = self.store.prune_activity_logs(ACTIVITY_LOG_KEEP_LATEST);
         }
+
+        (total_ul, total_dl)
     }
 
     fn handle_outbound_attempts(
@@ -1498,12 +2234,16 @@ impl NetLockCoordinator {
             let fam_opt = families
                 .iter()
                 .find(|f| f.executables.iter().any(|e| e.id == app_id));
+            let exe_opt = fam_opt.and_then(|f| f.executables.iter().find(|e| e.id == app_id));
 
             let prompt_id = Uuid::new_v4().to_string();
             let app_name = Path::new(&norm)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| norm.clone());
+            let install_dir = exe_opt
+                .map(|e| e.install_dir.clone())
+                .unwrap_or_else(|| parent_folder(&norm));
 
             let prompt = AskToConnectPrompt {
                 prompt_id: prompt_id.clone(),
@@ -1524,15 +2264,29 @@ impl NetLockCoordinator {
                     .map(|n| n.ssid.clone().unwrap_or_else(|| n.friendly_name.clone()))
                     .unwrap_or_else(|| active_profile.name.clone()),
                 family_member_count: fam_opt.map(|f| f.executables.len()).unwrap_or(1),
+                install_dir: Some(install_dir),
+                reason: "outbound_attempt".to_string(),
+                is_new_install: false,
+                network_capable: true,
             };
 
             {
                 let mut rt = self.runtime.lock();
-                if rt.pending_prompts.values().any(|p| p.prompt.app_id == app_id) {
+                prune_pending_prompts(&mut rt.pending_prompts, now);
+                if rt
+                    .pending_prompts
+                    .values()
+                    .any(|p| p.prompt.app_id == app_id && !p.prompt.is_new_install)
+                {
                     continue;
                 }
-                rt.pending_prompts
-                    .insert(prompt_id, PendingAskPrompt { prompt: prompt.clone() });
+                rt.pending_prompts.insert(
+                    prompt_id,
+                    PendingAskPrompt {
+                        prompt: prompt.clone(),
+                        created_at: now,
+                    },
+                );
             }
 
             self.log_and_emit(
@@ -1557,9 +2311,11 @@ impl NetLockCoordinator {
             .and_then(|n| resolve_profile_for_adapter(n, &profiles));
 
         let quota_cut_active = active_profile.map(|p| p.quota_cut_active).unwrap_or(false)
-            || profiles
-                .iter()
-                .any(|p| p.id == DEFAULT_UNKNOWN_NETWORK_PROFILE_ID && p.quota_cut_active && active_profile.is_none());
+            || profiles.iter().any(|p| {
+                p.id == DEFAULT_UNKNOWN_NETWORK_PROFILE_ID
+                    && p.quota_cut_active
+                    && active_profile.is_none()
+            });
 
         let session_allows: Vec<String> = self
             .runtime
@@ -1623,15 +2379,17 @@ impl NetLockCoordinator {
             &scoped_allows,
         ) {
             Ok(count) => {
-                info!("WFP policy applied: {} filters (mode={:?})", count, settings.firewall_mode);
+                info!(
+                    "WFP policy applied: {} filters (mode={:?})",
+                    count, settings.firewall_mode
+                );
                 self.emit(IpcEvent::EngineStatusChanged(self.current_engine_status()));
                 Ok(count)
             }
             Err(err) => {
-                // Keep service responsive in unprivileged dev mode while recording EngineStatus error
-                warn!("WFP policy enforcement deferred ({err})");
+                warn!("WFP policy enforcement failed: {err}");
                 self.emit(IpcEvent::EngineStatusChanged(self.current_engine_status()));
-                Ok(0)
+                Err(err)
             }
         }
     }
@@ -1682,4 +2440,65 @@ fn map_err(err: DomainError) -> IpcError {
         DomainError::Engine(_) => "engine_error",
     };
     IpcError::new(code, err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_prompt(id: &str, app_id: &str, ts: DateTime<Utc>) -> AskToConnectPrompt {
+        AskToConnectPrompt {
+            prompt_id: id.to_string(),
+            timestamp: ts,
+            app_id: app_id.to_string(),
+            family_id: "fam_test".to_string(),
+            app_name: "demo.exe".to_string(),
+            exe_path: r"c:\tools\demo.exe".to_string(),
+            publisher: None,
+            icon_base64: None,
+            remote_addr: "1.1.1.1".to_string(),
+            remote_port: 443,
+            protocol: "TCP".to_string(),
+            network_profile_id: DEFAULT_UNKNOWN_NETWORK_PROFILE_ID.to_string(),
+            network_name: "Default".to_string(),
+            family_member_count: 1,
+            install_dir: Some(r"c:\tools".to_string()),
+            reason: "outbound_attempt".to_string(),
+            is_new_install: false,
+            network_capable: true,
+        }
+    }
+
+    #[test]
+    fn prune_pending_prompts_enforces_ttl_and_max_cap() {
+        let now = Utc::now();
+        let mut map = HashMap::new();
+        map.insert(
+            "expired".to_string(),
+            PendingAskPrompt {
+                prompt: dummy_prompt("expired", "app_old", now - ChronoDuration::minutes(11)),
+                created_at: now - ChronoDuration::minutes(11),
+            },
+        );
+        for i in 0..(ASK_PROMPT_MAX_PENDING + 5) {
+            let ts = now - ChronoDuration::seconds((ASK_PROMPT_MAX_PENDING + 10 - i) as i64);
+            let id = format!("p-{i}");
+            map.insert(
+                id.clone(),
+                PendingAskPrompt {
+                    prompt: dummy_prompt(&id, &format!("app_{i}"), ts),
+                    created_at: ts,
+                },
+            );
+        }
+
+        prune_pending_prompts(&mut map, now);
+        assert!(!map.contains_key("expired"));
+        assert_eq!(map.len(), ASK_PROMPT_MAX_PENDING);
+        // Oldest 5 fresh entries (p-0..p-4) should have been evicted
+        assert!(!map.contains_key("p-0"));
+        assert!(!map.contains_key("p-4"));
+        assert!(map.contains_key("p-5"));
+        assert!(map.contains_key(&format!("p-{}", ASK_PROMPT_MAX_PENDING + 4)));
+    }
 }

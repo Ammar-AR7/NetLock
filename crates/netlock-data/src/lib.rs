@@ -569,4 +569,421 @@ mod tests {
         assert_eq!(st.upload_bytes_active_network, 300);
         assert_eq!(st.download_bytes_active_network, 3000);
     }
+
+    #[test]
+    fn monthly_and_daily_quota_rollover_resets_cut_and_snooze_including_zero_delta_and_reads() {
+        let store = SqliteStore::open_in_memory().expect("open memory sqlite");
+        let dec_15 = chrono::DateTime::parse_from_rfc3339("2026-12-15T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let dec_16 = chrono::DateTime::parse_from_rfc3339("2026-12-16T00:05:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let jan_01 = chrono::DateTime::parse_from_rfc3339("2027-01-01T00:05:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let monthly = NetworkProfile {
+            id: "wifi_monthly".into(),
+            name: "Monthly Plan".into(),
+            is_default_unknown_policy: false,
+            adapter_guid: Some("{aaaa-bbbb}".into()),
+            ssid: Some("Metered".into()),
+            adapter_kind: NetworkAdapterKind::Mobile,
+            auto_switch_mode: None,
+            ask_to_connect_enabled: true,
+            update_block_enabled: false,
+            quota_enabled: true,
+            quota_period: QuotaPeriod::Monthly,
+            quota_limit_bytes: 1_000,
+            quota_action: QuotaAction::AutoCut,
+            quota_cut_active: true,
+            quota_continued_until: Some(dec_15 + chrono::Duration::hours(2)),
+            bytes_used_today: 0,
+            bytes_used_month: 0,
+            last_connected_at: Some(dec_15),
+        };
+        store.upsert_network_profile(&monthly).expect("save monthly profile");
+        let seeded = store
+            .record_network_bytes("wifi_monthly", 1_500, dec_15)
+            .expect("seed dec_15 bytes")
+            .expect("profile exists");
+        assert_eq!(seeded.bytes_used_today, 1_500);
+        assert_eq!(seeded.bytes_used_month, 1_500);
+        assert!(seeded.quota_cut_active);
+
+        // Next day in the same month: daily counter resets, monthly counter & cut stay active.
+        let next_day = store
+            .record_network_bytes("wifi_monthly", 0, dec_16)
+            .expect("zero delta next day")
+            .expect("profile exists");
+        assert_eq!(next_day.bytes_used_today, 0);
+        assert_eq!(next_day.bytes_used_month, 1_500);
+        assert!(next_day.quota_cut_active);
+        assert!(next_day.quota_continued_until.is_some());
+
+        // Read-time rollover into the next month clears monthly counter, quota_cut_active, and snooze.
+        let next_month_read = store
+            .get_network_profile_at("wifi_monthly", jan_01)
+            .expect("read rollover")
+            .expect("profile exists");
+        assert_eq!(next_month_read.bytes_used_today, 0);
+        assert_eq!(next_month_read.bytes_used_month, 0);
+        assert!(!next_month_read.quota_cut_active);
+        assert_eq!(next_month_read.quota_continued_until, None);
+
+        // Re-seed monthly cut and verify zero-delta record_network_bytes resets on month rollover too.
+        let mut recut = next_month_read.clone();
+        recut.quota_cut_active = true;
+        recut.quota_continued_until = Some(jan_01 + chrono::Duration::hours(1));
+        store.upsert_network_profile(&recut).expect("recut");
+        let _ = store.record_network_bytes("wifi_monthly", 2_000, jan_01).unwrap();
+        let feb_01 = chrono::DateTime::parse_from_rfc3339("2027-02-01T00:01:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let rolled = store
+            .record_network_bytes("wifi_monthly", 0, feb_01)
+            .expect("zero delta month rollover")
+            .expect("profile exists");
+        assert_eq!(rolled.bytes_used_today, 0);
+        assert_eq!(rolled.bytes_used_month, 0);
+        assert!(!rolled.quota_cut_active);
+        assert_eq!(rolled.quota_continued_until, None);
+    }
+
+    #[test]
+    fn upsert_network_profile_preserves_live_counters_and_allows_explicit_cut_clear() {
+        let store = SqliteStore::open_in_memory().expect("open memory sqlite");
+        let now = Utc::now();
+        let profile = NetworkProfile {
+            id: "wifi_edit".into(),
+            name: "Office".into(),
+            is_default_unknown_policy: false,
+            adapter_guid: None,
+            ssid: Some("OfficeNet".into()),
+            adapter_kind: NetworkAdapterKind::Wifi,
+            auto_switch_mode: None,
+            ask_to_connect_enabled: true,
+            update_block_enabled: false,
+            quota_enabled: true,
+            quota_period: QuotaPeriod::Daily,
+            quota_limit_bytes: 10_000,
+            quota_action: QuotaAction::AskCutContinue,
+            quota_cut_active: false,
+            quota_continued_until: None,
+            bytes_used_today: 0,
+            bytes_used_month: 0,
+            last_connected_at: Some(now),
+        };
+        store.upsert_network_profile(&profile).expect("insert profile");
+        store
+            .record_network_bytes("wifi_edit", 4_200, now)
+            .expect("add live bytes");
+
+        // Stale UI edit with lower byte counts must NOT clobber live counters.
+        let mut stale_edit = profile.clone();
+        stale_edit.name = "Office Renamed".into();
+        stale_edit.bytes_used_today = 500;
+        stale_edit.bytes_used_month = 500;
+        stale_edit.quota_cut_active = true;
+        store.upsert_network_profile(&stale_edit).expect("stale edit");
+
+        let after_edit = store
+            .get_network_profile("wifi_edit")
+            .expect("get after edit")
+            .expect("exists");
+        assert_eq!(after_edit.name, "Office Renamed");
+        assert_eq!(after_edit.bytes_used_today, 4_200);
+        assert_eq!(after_edit.bytes_used_month, 4_200);
+        assert!(after_edit.quota_cut_active);
+
+        // Explicit Continue/Reset clearing quota_cut_active true -> false is respected.
+        let mut cleared = after_edit.clone();
+        cleared.quota_cut_active = false;
+        store.upsert_network_profile(&cleared).expect("clear cut");
+        let after_clear = store
+            .get_network_profile("wifi_edit")
+            .expect("get after clear")
+            .expect("exists");
+        assert!(!after_clear.quota_cut_active);
+        assert_eq!(after_clear.bytes_used_today, 4_200);
+    }
+
+    #[test]
+    fn prune_traffic_history_returns_actual_deleted_row_count() {
+        let store = SqliteStore::open_in_memory().expect("open memory sqlite");
+        let now = Utc::now();
+        let old_ts = now - chrono::Duration::days(10);
+
+        // Insert 3 rows sharing the exact same expired bucket_start + 1 fresh row.
+        for (ts, app, net) in [
+            (old_ts, "app_1", "wifi_1"),
+            (old_ts, "app_2", "wifi_1"),
+            (old_ts, "app_1", "wifi_2"),
+            (now, "app_1", "wifi_1"),
+        ] {
+            store
+                .record_traffic_bucket(&TrafficHistoryBucket {
+                    bucket_start: ts,
+                    granularity: HistoryGranularity::Minute,
+                    app_id: Some(app.into()),
+                    network_profile_id: Some(net.into()),
+                    upload_bytes: 10,
+                    download_bytes: 20,
+                })
+                .expect("record bucket");
+        }
+
+        let deleted = store
+            .prune_traffic_history(HistoryGranularity::Minute, now - chrono::Duration::days(7))
+            .expect("prune minute history");
+        assert_eq!(deleted, 3);
+        let remaining = store
+            .query_traffic_history(None, None, HistoryGranularity::Minute, 20)
+            .expect("remaining buckets");
+        assert_eq!(remaining.len(), 1);
+    }
+
+    #[test]
+    fn prune_activity_logs_keeps_only_latest_n_rows() {
+        let store = SqliteStore::open_in_memory().expect("open memory sqlite");
+        let now = Utc::now();
+        for i in 1..=5 {
+            store
+                .append_activity(&ActivityLogEntry {
+                    id: 0,
+                    timestamp: now,
+                    event_kind: ActivityEventKind::NewAppInstalled,
+                    app_id: Some(format!("app_{i}")),
+                    app_name: Some(format!("app_{i}.exe")),
+                    exe_path: None,
+                    network_profile_id: None,
+                    remote_addr: None,
+                    remote_port: None,
+                    protocol: None,
+                    details: format!("entry {i}"),
+                })
+                .expect("append log");
+        }
+
+        let pruned = store.prune_activity_logs(2).expect("prune to latest 2");
+        assert_eq!(pruned, 3);
+        let kept = store.list_activities(10, 0, None).expect("list kept");
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].details, "entry 5");
+        assert_eq!(kept[1].details, "entry 4");
+
+        let pruned_all = store.prune_activity_logs(0).expect("prune all");
+        assert_eq!(pruned_all, 2);
+        assert!(store.list_activities(10, 0, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn load_icons_by_ids_fetches_families_and_executables_in_batches() {
+        let store = SqliteStore::open_in_memory().expect("open memory sqlite");
+        let now = Utc::now();
+        let exe_with_icon = AppExecutable {
+            id: "app_with_icon".into(),
+            family_id: "fam_icon".into(),
+            name: "iconed.exe".into(),
+            exe_path: r"C:\Apps\Icon\iconed.exe".into(),
+            install_dir: r"c:\apps\icon".into(),
+            publisher: None,
+            publisher_verified: false,
+            product_name: None,
+            version: None,
+            icon_base64: Some("data:image/png;base64,EXE_ICON".into()),
+            action: RuleAction::Allow,
+            speed_limit: SpeedLimitRule::default(),
+            grouping_reason: AppGroupingReason::Root,
+            parent_exe_id: None,
+            active_pids: vec![],
+            is_running: false,
+            is_system_critical: false,
+            is_windows_update_component: false,
+            discovery_source: DiscoverySource::ProgramFiles,
+            process_role: ProcessRole::Application,
+            partial_guardrail_note: None,
+            network_capable: true,
+            first_seen_at: now,
+            last_seen_at: now,
+        };
+        let exe_empty_icon = AppExecutable {
+            id: "app_empty_icon".into(),
+            exe_path: r"C:\Apps\Icon\empty.exe".into(),
+            icon_base64: Some(String::new()),
+            ..exe_with_icon.clone()
+        };
+        let fam = AppFamily {
+            id: "fam_icon".into(),
+            name: "Icon Family".into(),
+            publisher: None,
+            publisher_verified: false,
+            install_root: r"c:\apps\icon".into(),
+            icon_base64: Some("data:image/png;base64,FAM_ICON".into()),
+            action: RuleAction::Allow,
+            speed_limit: SpeedLimitRule::default(),
+            executables: vec![exe_with_icon, exe_empty_icon],
+            scoped_runtimes: vec![],
+            is_system_group: false,
+        };
+        store.upsert_family(&fam).expect("upsert family");
+
+        // Request >200 IDs to exercise batching + deduplication + skipping empty/missing icons.
+        let mut req_ids: Vec<String> = (0..220).map(|i| format!("missing_{i}")).collect();
+        req_ids.push("fam_icon".into());
+        req_ids.push("app_with_icon".into());
+        req_ids.push("app_with_icon".into());
+        req_ids.push("app_empty_icon".into());
+
+        let icons = store.load_icons_by_ids(&req_ids).expect("load icons");
+        assert_eq!(icons.len(), 2);
+        assert!(icons.contains(&("fam_icon".into(), "data:image/png;base64,FAM_ICON".into())));
+        assert!(icons.contains(&("app_with_icon".into(), "data:image/png;base64,EXE_ICON".into())));
+    }
+
+    #[test]
+    fn loads_profile_period_totals_and_groups_list_families() {
+        let store = SqliteStore::open_in_memory().expect("open memory sqlite");
+        let month_start = chrono::DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mid_month = chrono::DateTime::parse_from_rfc3339("2026-12-10T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let today_start = chrono::DateTime::parse_from_rfc3339("2026-12-20T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let prev_month = chrono::DateTime::parse_from_rfc3339("2026-11-30T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        for (ts, gran, app, ul, dl) in [
+            (prev_month, HistoryGranularity::Daily, "app_a", 999, 9999),
+            (mid_month, HistoryGranularity::Daily, "app_a", 100, 200),
+            (today_start, HistoryGranularity::Daily, "app_b", 50, 75),
+            (today_start, HistoryGranularity::Minute, "app_b", 50, 75),
+        ] {
+            store
+                .record_traffic_bucket(&TrafficHistoryBucket {
+                    bucket_start: ts,
+                    granularity: gran,
+                    app_id: Some(app.into()),
+                    network_profile_id: Some("wifi_1".into()),
+                    upload_bytes: ul,
+                    download_bytes: dl,
+                })
+                .expect("record bucket");
+        }
+
+        let (today_dl, today_ul, month_dl, month_ul) = store
+            .load_profile_period_totals(today_start, month_start)
+            .expect("load period totals");
+        assert_eq!((today_dl, today_ul, month_dl, month_ul), (75, 50, 275, 150));
+
+        // Verify list_families single-query grouping across multiple families
+        let now = Utc::now();
+        for idx in 0..2 {
+            let fam_id = format!("fam_{idx}");
+            let exe_id = format!("exe_{idx}");
+            store
+                .upsert_family(&AppFamily {
+                    id: fam_id.clone(),
+                    name: format!("Family {idx}"),
+                    publisher: None,
+                    publisher_verified: false,
+                    install_root: format!(r"c:\apps\f{idx}"),
+                    icon_base64: None,
+                    action: RuleAction::Allow,
+                    speed_limit: SpeedLimitRule::default(),
+                    executables: vec![AppExecutable {
+                        id: exe_id,
+                        family_id: fam_id,
+                        name: format!("f{idx}.exe"),
+                        exe_path: format!(r"C:\Apps\F{idx}\f{idx}.exe"),
+                        install_dir: format!(r"c:\apps\f{idx}"),
+                        publisher: None,
+                        publisher_verified: false,
+                        product_name: None,
+                        version: None,
+                        icon_base64: None,
+                        action: RuleAction::Allow,
+                        speed_limit: SpeedLimitRule::default(),
+                        grouping_reason: AppGroupingReason::Root,
+                        parent_exe_id: None,
+                        active_pids: vec![],
+                        is_running: false,
+                        is_system_critical: false,
+                        is_windows_update_component: false,
+                        discovery_source: DiscoverySource::ProgramFiles,
+                        process_role: ProcessRole::Application,
+                        partial_guardrail_note: None,
+                        network_capable: true,
+                        first_seen_at: now,
+                        last_seen_at: now,
+                    }],
+                    scoped_runtimes: vec![],
+                    is_system_group: false,
+                })
+                .expect("upsert family");
+        }
+        let families = store.list_families().expect("list families");
+        assert_eq!(families.len(), 2);
+        assert_eq!(families[0].executables.len(), 1);
+        assert_eq!(families[1].executables.len(), 1);
+    }
+
+    #[test]
+    fn v4_migration_preserves_user_rules_and_normalizes_preserved_override_paths() {
+        let db = crate::sqlite::SqliteDb::open_in_memory().expect("open raw sqlite");
+        db.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+             INSERT INTO schema_migrations VALUES (1, datetime('now'));
+             INSERT INTO schema_migrations VALUES (2, datetime('now'));
+             INSERT INTO schema_migrations VALUES (3, datetime('now'));
+             CREATE TABLE app_families (
+                 id TEXT PRIMARY KEY, name TEXT NOT NULL, publisher TEXT,
+                 publisher_verified INTEGER NOT NULL DEFAULT 0, install_root TEXT NOT NULL,
+                 icon_base64 TEXT, action TEXT NOT NULL, download_kbps INTEGER,
+                 upload_kbps INTEGER, priority TEXT NOT NULL DEFAULT 'normal',
+                 is_system_group INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE app_executables (
+                 id TEXT PRIMARY KEY, family_id TEXT NOT NULL, name TEXT NOT NULL,
+                 exe_path TEXT NOT NULL UNIQUE, install_dir TEXT NOT NULL, publisher TEXT,
+                 publisher_verified INTEGER NOT NULL DEFAULT 0, product_name TEXT,
+                 version TEXT, icon_base64 TEXT, action TEXT NOT NULL,
+                 download_kbps INTEGER, upload_kbps INTEGER, priority TEXT NOT NULL DEFAULT 'normal',
+                 grouping_reason_json TEXT NOT NULL, parent_exe_id TEXT,
+                 is_system_critical INTEGER NOT NULL DEFAULT 0,
+                 is_windows_update_component INTEGER NOT NULL DEFAULT 0,
+                 discovery_source TEXT NOT NULL, process_role TEXT NOT NULL DEFAULT 'application',
+                 partial_guardrail_note TEXT, network_capable INTEGER NOT NULL DEFAULT 1,
+                 first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL
+             );
+             CREATE TABLE preserved_rule_overrides (
+                 exe_path TEXT PRIMARY KEY, action TEXT NOT NULL,
+                 download_kbps INTEGER, upload_kbps INTEGER, priority TEXT NOT NULL DEFAULT 'normal'
+             );
+             INSERT INTO app_families VALUES ('fam_keep', 'KeepMe', 'Corp', 1, 'c:\\apps\\keep', NULL, 'allow', NULL, NULL, 'normal', 0);
+             INSERT INTO app_executables VALUES ('app_keep', 'fam_keep', 'keep.exe', 'C:\\Apps\\Keep\\keep.exe', 'c:\\apps\\keep', 'Corp', 1, NULL, NULL, NULL, 'allow', NULL, NULL, 'normal', '{\"kind\":\"root\"}', NULL, 0, 0, 'program_files', 'application', NULL, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+             INSERT INTO preserved_rule_overrides VALUES ('  \"\\\\?\\C:/Apps/Old/Old.exe\"  ', 'allow', 256, NULL, 'high');",
+        )
+        .expect("seed v3 db");
+
+        let store = SqliteStore::from_db(db).expect("migrate v3 -> v4");
+        assert!(!store.take_v2_rescan_needed());
+        // Must NOT wipe user rules!
+        let fams = store.list_families().expect("list preserved families");
+        assert_eq!(fams.len(), 1);
+        assert_eq!(fams[0].id, "fam_keep");
+
+        // Legacy unnormalized override key is normalized cleanly and deletable via normalized lookup.
+        let overrides = store.load_preserved_overrides().expect("load overrides");
+        assert!(overrides.contains_key(r"c:\apps\old\old.exe"));
+        store
+            .delete_preserved_overrides(&[r"C:\Apps\Old\Old.exe".into()])
+            .expect("delete normalized override");
+        assert!(store.load_preserved_overrides().unwrap().is_empty());
+    }
 }

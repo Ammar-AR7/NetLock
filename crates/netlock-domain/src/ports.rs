@@ -14,6 +14,10 @@ pub trait RuleRepository: Send + Sync {
     fn upsert_family(&self, family: &AppFamily) -> DomainResult<()>;
     fn upsert_families(&self, families: &[AppFamily]) -> DomainResult<()>;
     fn clear_non_pinned_rules(&self) -> DomainResult<()>;
+
+    fn load_icons_by_ids(&self, _ids: &[String]) -> DomainResult<Vec<(String, String)>> {
+        Ok(Vec::new())
+    }
 }
 
 /// Persistence abstraction for network profiles, traffic history, and activity logs.
@@ -62,6 +66,10 @@ pub trait TrafficRepository: Send + Sync {
         kind: Option<ActivityEventKind>,
     ) -> DomainResult<Vec<ActivityLogEntry>>;
     fn clear_activities(&self) -> DomainResult<()>;
+
+    fn prune_activity_logs(&self, _keep_latest: usize) -> DomainResult<usize> {
+        Ok(0)
+    }
 }
 
 /// Persistence abstraction for global UI/engine settings.

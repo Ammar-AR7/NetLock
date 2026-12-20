@@ -4,7 +4,7 @@ use std::ffi::{CString, c_char, c_void};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -16,21 +16,28 @@ use parking_lot::{Condvar, Mutex, RwLock};
 use tracing::{info, warn};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE, INVALID_HANDLE_VALUE};
 use windows::Win32::NetworkManagement::IpHelper::{
-    GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6TABLE_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
-    MIB_UDP6TABLE_OWNER_PID, MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
-    UDP_TABLE_OWNER_PID,
+    MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+    MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_PID, MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID,
 };
 use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::core::{PCSTR, PCWSTR};
 
-use crate::etw_traffic::lookup_pid_exe_path;
-use crate::win_utils::to_wide_null;
+use crate::etw_traffic::{
+    lookup_pid_exe_path, mib_table_rows, query_extended_tcp_table, query_extended_udp_table,
+};
+use crate::win_utils::{aligned_buffer_capacity_bytes, to_wide_null};
 
 const WINDIVERT_SHUTDOWN_BOTH: i32 = 3;
 const MAX_QUEUED_PACKETS: usize = 2048;
+const TOKEN_BUCKET_MIN_BURST: f64 = 2_048.0;
+const TOKEN_BUCKET_MAX_BURST: f64 = 262_144.0;
 
-/// Pure token bucket rate limiter in bytes/sec with burst ceiling.
+fn token_bucket_capacity(rate_bps: f64) -> f64 {
+    (rate_bps * 0.25).clamp(TOKEN_BUCKET_MIN_BURST, TOKEN_BUCKET_MAX_BURST)
+}
+
+/// Pure token bucket rate limiter in bytes/sec with bounded burst and exact virtual-time pacing.
 #[derive(Debug, Clone)]
 pub struct TokenBucket {
     rate_bps: f64,
@@ -42,7 +49,7 @@ pub struct TokenBucket {
 impl TokenBucket {
     pub fn new(rate_bps: u64, now: Instant) -> Self {
         let rate = rate_bps.max(1024) as f64;
-        let capacity = (rate * 0.25).max(16_384.0);
+        let capacity = token_bucket_capacity(rate);
         Self {
             rate_bps: rate,
             capacity_bytes: capacity,
@@ -55,21 +62,21 @@ impl TokenBucket {
         self.refill(now);
         let rate = rate_bps.max(1024) as f64;
         self.rate_bps = rate;
-        self.capacity_bytes = (rate * 0.25).max(16_384.0);
+        self.capacity_bytes = token_bucket_capacity(rate);
         if self.tokens > self.capacity_bytes {
             self.tokens = self.capacity_bytes;
         }
     }
 
     fn refill(&mut self, now: Instant) {
-        let elapsed = now.saturating_duration_since(self.last_refill).as_secs_f64();
-        if elapsed > 0.0 {
+        if now > self.last_refill {
+            let elapsed = now.duration_since(self.last_refill).as_secs_f64();
             self.tokens = (self.tokens + elapsed * self.rate_bps).min(self.capacity_bytes);
             self.last_refill = now;
         }
     }
 
-    /// Consumes `bytes` immediately if available, or returns the pacing delay required before sending.
+    /// Consumes `bytes` immediately if available, or advances virtual time and returns the pacing delay.
     pub fn try_consume(&mut self, bytes: usize, now: Instant) -> Option<Duration> {
         self.refill(now);
         let needed = bytes as f64;
@@ -78,9 +85,12 @@ impl TokenBucket {
             None
         } else {
             let deficit = needed - self.tokens;
+            let wait_secs = deficit / self.rate_bps;
+            let base_time = now.max(self.last_refill);
+            let release_at = base_time + Duration::from_secs_f64(wait_secs);
             self.tokens = 0.0;
-            let wait_secs = (deficit / self.rate_bps).min(0.25);
-            Some(Duration::from_secs_f64(wait_secs))
+            self.last_refill = release_at;
+            Some(release_at.saturating_duration_since(now))
         }
     }
 }
@@ -168,8 +178,153 @@ impl PacerQueue {
         true
     }
 
-    fn wake(&self) {
+    fn clear(&self) {
+        self.heap.lock().clear();
         self.cv.notify_all();
+    }
+}
+
+struct HandleSlotState {
+    handle: isize,
+    in_flight: usize,
+    shutdown_called: bool,
+    closing: bool,
+}
+
+/// Refcounted WinDivert handle slot guaranteeing no use-after-close or double-close across recv/send/close.
+struct ActiveHandleSlot {
+    inner: Mutex<HandleSlotState>,
+    cv: Condvar,
+}
+
+struct HandleGuard {
+    slot: Arc<ActiveHandleSlot>,
+    handle: isize,
+}
+
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        let mut st = self.slot.inner.lock();
+        st.in_flight = st.in_flight.saturating_sub(1);
+        if st.in_flight == 0 {
+            self.slot.cv.notify_all();
+        }
+    }
+}
+
+impl ActiveHandleSlot {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(HandleSlotState {
+                handle: INVALID_HANDLE_VALUE.0 as isize,
+                in_flight: 0,
+                shutdown_called: false,
+                closing: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn is_closing(&self) -> bool {
+        self.inner.lock().closing
+    }
+
+    fn acquire(self: &Arc<Self>) -> Option<HandleGuard> {
+        let mut st = self.inner.lock();
+        let inv = INVALID_HANDLE_VALUE.0 as isize;
+        if st.handle == inv || st.handle == 0 || st.closing {
+            return None;
+        }
+        st.in_flight += 1;
+        Some(HandleGuard {
+            slot: Arc::clone(self),
+            handle: st.handle,
+        })
+    }
+
+    /// Opens the WinDivert handle while holding the slot lock so `stop_flag` flips cannot race past Drop.
+    fn open_or_acquire(
+        self: &Arc<Self>,
+        lib: &WinDivertLibrary,
+        filter_c: &CString,
+        stop_flag: &AtomicBool,
+    ) -> Result<Option<(HandleGuard, bool)>, String> {
+        let mut st = self.inner.lock();
+        let inv = INVALID_HANDLE_VALUE.0 as isize;
+        if stop_flag.load(Ordering::SeqCst) || st.closing {
+            return Ok(None);
+        }
+        if st.handle != inv && st.handle != 0 {
+            st.in_flight += 1;
+            return Ok(Some((
+                HandleGuard {
+                    slot: Arc::clone(self),
+                    handle: st.handle,
+                },
+                false,
+            )));
+        }
+        let h = unsafe { (lib.open)(filter_c.as_ptr(), 0, 0, 0) };
+        if h == inv || h == 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(format!(
+                "WinDivertOpen failed ({err}); driver requires Administrator/LocalSystem"
+            ));
+        }
+        st.handle = h;
+        st.shutdown_called = false;
+        st.closing = false;
+        st.in_flight = 1;
+        Ok(Some((
+            HandleGuard {
+                slot: Arc::clone(self),
+                handle: h,
+            },
+            true,
+        )))
+    }
+
+    /// Calls WinDivertShutdown first, waits for all in-flight recv/send guards to exit, then closes once.
+    fn shutdown_and_close(&self, lib: &WinDivertLibrary) {
+        let inv = INVALID_HANDLE_VALUE.0 as isize;
+        let to_close = {
+            let mut st = self.inner.lock();
+            if st.handle == inv || st.handle == 0 {
+                st.closing = false;
+                st.shutdown_called = false;
+                return;
+            }
+            let h = st.handle;
+            st.closing = true;
+            if !st.shutdown_called {
+                st.shutdown_called = true;
+                if let Some(shutdown_fn) = lib.shutdown {
+                    unsafe {
+                        let _ = shutdown_fn(h, WINDIVERT_SHUTDOWN_BOTH);
+                    }
+                }
+            }
+            if lib.shutdown.is_some() {
+                while st.in_flight > 0 {
+                    self.cv.wait(&mut st);
+                }
+            } else if st.in_flight > 0 {
+                let _ = self.cv.wait_for(&mut st, Duration::from_millis(250));
+            }
+            if st.handle == h {
+                st.handle = inv;
+                st.closing = false;
+                st.shutdown_called = false;
+                Some(h)
+            } else {
+                None
+            }
+        };
+        if let Some(h) = to_close {
+            unsafe {
+                let _ = (lib.close)(h);
+            }
+        }
     }
 }
 
@@ -208,9 +363,11 @@ impl WinDivertLibrary {
             if let Some(dir) = exe.parent() {
                 candidates.push(dir.join("WinDivert.dll"));
                 candidates.push(dir.join("resources").join("WinDivert.dll"));
+                #[cfg(debug_assertions)]
                 candidates.push(dir.join("scripts").join("WinDivert.dll"));
             }
         }
+        #[cfg(debug_assertions)]
         if let Ok(cwd) = std::env::current_dir() {
             candidates.push(cwd.join("scripts").join("WinDivert.dll"));
             candidates.push(cwd.join("WinDivert.dll"));
@@ -226,15 +383,9 @@ impl WinDivertLibrary {
                 }
             }
         }
-        if loaded.is_none() {
-            let wide = to_wide_null("WinDivert.dll");
-            if let Ok(m) = unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) } {
-                loaded = Some(m);
-            }
-        }
 
         let module = loaded.ok_or_else(|| {
-            "WinDivert.dll not found next to executable, scripts/, or PATH (run scripts/setup-windivert.ps1)".to_string()
+            "WinDivert.dll not found next to executable or resources/ (run scripts/setup-windivert.ps1)".to_string()
         })?;
 
         unsafe {
@@ -292,9 +443,11 @@ pub fn resolve_socket_owner<'a>(
 /// Dynamic WinDivert Token Bucket packet rate shaper with fail-safe degradation and non-blocking pacer queue.
 pub struct WinDivertSpeedLimiter {
     rules: Arc<RwLock<HashMap<String, AppRateConfig>>>,
+    rules_version: Arc<AtomicU64>,
     status: Arc<RwLock<WinDivertStatus>>,
     stop_flag: Arc<AtomicBool>,
-    active_handle: Arc<AtomicIsize>,
+    shaper_wake: Arc<(Mutex<u64>, Condvar)>,
+    handle_slot: Arc<ActiveHandleSlot>,
     lib: Option<Arc<WinDivertLibrary>>,
     pacer: Arc<PacerQueue>,
     recv_worker: Option<JoinHandle<()>>,
@@ -310,7 +463,8 @@ impl Default for WinDivertSpeedLimiter {
 impl Drop for WinDivertSpeedLimiter {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
-        self.pacer.wake();
+        self.wake_shaper();
+        self.pacer.clear();
         self.shutdown_active_handle();
         if let Some(handle) = self.recv_worker.take() {
             let _ = handle.join();
@@ -322,24 +476,35 @@ impl Drop for WinDivertSpeedLimiter {
 }
 
 impl WinDivertSpeedLimiter {
+    fn wake_shaper(&self) {
+        let mut seq = self.shaper_wake.0.lock();
+        *seq = seq.wrapping_add(1);
+        self.shaper_wake.1.notify_all();
+    }
+
     fn shutdown_active_handle(&self) {
+        self.pacer.clear();
         if let Some(lib) = &self.lib {
-            let h = self.active_handle.swap(INVALID_HANDLE_VALUE.0 as isize, Ordering::SeqCst);
-            if h != INVALID_HANDLE_VALUE.0 as isize && h != 0 {
-                unsafe {
-                    if let Some(shutdown_fn) = lib.shutdown {
-                        let _ = shutdown_fn(h, WINDIVERT_SHUTDOWN_BOTH);
-                    }
-                    let _ = (lib.close)(h);
-                }
+            self.handle_slot.shutdown_and_close(lib);
+        }
+    }
+
+    fn set_standby_if_available(&self) {
+        if self.lib.is_some() {
+            let mut st = self.status.write();
+            if !matches!(*st, WinDivertStatus::Unavailable { .. }) {
+                *st = WinDivertStatus::StandbyNoRules;
             }
         }
     }
+
     pub fn new() -> Self {
         let rules = Arc::new(RwLock::new(HashMap::new()));
+        let rules_version = Arc::new(AtomicU64::new(0));
         let status = Arc::new(RwLock::new(WinDivertStatus::StandbyNoRules));
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let active_handle = Arc::new(AtomicIsize::new(INVALID_HANDLE_VALUE.0 as isize));
+        let shaper_wake = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let handle_slot = Arc::new(ActiveHandleSlot::new());
         let pacer = Arc::new(PacerQueue::new());
 
         let (lib, recv_worker, pacer_worker) = match WinDivertLibrary::try_load() {
@@ -353,21 +518,25 @@ impl WinDivertSpeedLimiter {
                 let recv_h = {
                     let lib_c = Arc::clone(&lib);
                     let rules_c = Arc::clone(&rules);
+                    let ver_c = Arc::clone(&rules_version);
                     let status_c = Arc::clone(&status);
                     let stop_c = Arc::clone(&stop_flag);
-                    let handle_c = Arc::clone(&active_handle);
+                    let wake_c = Arc::clone(&shaper_wake);
+                    let slot_c = Arc::clone(&handle_slot);
                     let pacer_c = Arc::clone(&pacer);
                     thread::spawn(move || {
-                        Self::run_shaper_loop(lib_c, rules_c, status_c, stop_c, handle_c, pacer_c);
+                        Self::run_shaper_loop(
+                            lib_c, rules_c, ver_c, status_c, stop_c, wake_c, slot_c, pacer_c,
+                        );
                     })
                 };
                 let pacer_h = {
                     let lib_c = Arc::clone(&lib);
                     let stop_c = Arc::clone(&stop_flag);
-                    let handle_c = Arc::clone(&active_handle);
+                    let slot_c = Arc::clone(&handle_slot);
                     let pacer_c = Arc::clone(&pacer);
                     thread::spawn(move || {
-                        Self::run_pacer_loop(lib_c, stop_c, handle_c, pacer_c);
+                        Self::run_pacer_loop(lib_c, stop_c, slot_c, pacer_c);
                     })
                 };
                 (Some(lib), Some(recv_h), Some(pacer_h))
@@ -376,9 +545,11 @@ impl WinDivertSpeedLimiter {
 
         Self {
             rules,
+            rules_version,
             status,
             stop_flag,
-            active_handle,
+            shaper_wake,
+            handle_slot,
             lib,
             pacer,
             recv_worker,
@@ -390,14 +561,22 @@ impl WinDivertSpeedLimiter {
         self.status.read().clone()
     }
 
+    fn wait_shaper(wake: &(Mutex<u64>, Condvar), stop_flag: &AtomicBool, dur: Duration) {
+        let mut seq = wake.0.lock();
+        if stop_flag.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = wake.1.wait_for(&mut seq, dur);
+    }
+
     fn run_pacer_loop(
         lib: Arc<WinDivertLibrary>,
         stop_flag: Arc<AtomicBool>,
-        active_handle: Arc<AtomicIsize>,
+        handle_slot: Arc<ActiveHandleSlot>,
         pacer: Arc<PacerQueue>,
     ) {
         let mut heap = pacer.heap.lock();
-        while !stop_flag.load(Ordering::Relaxed) {
+        while !stop_flag.load(Ordering::Acquire) {
             let Some(Reverse(next)) = heap.peek() else {
                 pacer.cv.wait(&mut heap);
                 continue;
@@ -413,13 +592,12 @@ impl WinDivertSpeedLimiter {
             };
             drop(heap);
 
-            let h = active_handle.load(Ordering::Acquire);
-            if h != INVALID_HANDLE_VALUE.0 as isize && h != 0 {
+            if let Some(guard) = handle_slot.acquire() {
                 let addr = WinDivertAddress { raw: pkt.addr_raw };
                 let mut send_len = 0u32;
                 unsafe {
                     let _ = (lib.send)(
-                        h,
+                        guard.handle,
                         pkt.data.as_ptr().cast(),
                         pkt.data.len() as u32,
                         &mut send_len,
@@ -431,12 +609,15 @@ impl WinDivertSpeedLimiter {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_shaper_loop(
         lib: Arc<WinDivertLibrary>,
         rules: Arc<RwLock<HashMap<String, AppRateConfig>>>,
+        rules_version: Arc<AtomicU64>,
         status: Arc<RwLock<WinDivertStatus>>,
         stop_flag: Arc<AtomicBool>,
-        active_handle: Arc<AtomicIsize>,
+        shaper_wake: Arc<(Mutex<u64>, Condvar)>,
+        handle_slot: Arc<ActiveHandleSlot>,
         pacer: Arc<PacerQueue>,
     ) {
         let filter_c = match CString::new("!loopback and (tcp or udp)") {
@@ -446,41 +627,60 @@ impl WinDivertSpeedLimiter {
         let mut packet_buf = vec![0u8; 65_536];
         let mut dl_buckets: HashMap<String, TokenBucket> = HashMap::new();
         let mut ul_buckets: HashMap<String, TokenBucket> = HashMap::new();
+        let mut observed_rules_ver = rules_version.load(Ordering::Acquire);
         let mut socket_map: HashMap<SocketTuple, String> = HashMap::new();
         let mut last_socket_refresh = Instant::now() - Duration::from_secs(10);
         let mut seq = 0u64;
+        let mut consecutive_recv_errors = 0u32;
 
-        while !stop_flag.load(Ordering::Relaxed) {
-            let active_rules_count = rules.read().len();
+        while !stop_flag.load(Ordering::Acquire) {
+            let cur_ver = rules_version.load(Ordering::Acquire);
+            let active_rules_count = {
+                let cur_rules = rules.read();
+                if cur_ver != observed_rules_ver {
+                    dl_buckets.retain(|k, _| cur_rules.get(k).is_some_and(|c| c.download_bps.is_some()));
+                    ul_buckets.retain(|k, _| cur_rules.get(k).is_some_and(|c| c.upload_bps.is_some()));
+                    observed_rules_ver = cur_ver;
+                }
+                cur_rules.len()
+            };
+
             if active_rules_count == 0 {
-                let prev = active_handle.swap(INVALID_HANDLE_VALUE.0 as isize, Ordering::SeqCst);
-                if prev != INVALID_HANDLE_VALUE.0 as isize && prev != 0 {
-                    unsafe {
-                        let _ = (lib.close)(prev);
+                pacer.clear();
+                handle_slot.shutdown_and_close(&lib);
+                dl_buckets.clear();
+                ul_buckets.clear();
+                {
+                    let mut st = status.write();
+                    if !matches!(*st, WinDivertStatus::Unavailable { .. }) {
+                        *st = WinDivertStatus::StandbyNoRules;
                     }
                 }
-                *status.write() = WinDivertStatus::StandbyNoRules;
-                thread::sleep(Duration::from_millis(250));
+                Self::wait_shaper(&shaper_wake, &stop_flag, Duration::from_millis(250));
                 continue;
             }
 
-            let mut handle = active_handle.load(Ordering::Acquire);
-            if handle == INVALID_HANDLE_VALUE.0 as isize || handle == 0 {
-                let h = unsafe { (lib.open)(filter_c.as_ptr(), 0, 0, 0) };
-                if h == INVALID_HANDLE_VALUE.0 as isize || h == 0 {
-                    let err = std::io::Error::last_os_error();
-                    let reason = format!(
-                        "WinDivertOpen failed ({err}); driver requires Administrator/LocalSystem"
-                    );
-                    warn!("{reason}");
-                    *status.write() = WinDivertStatus::Unavailable { reason };
-                    thread::sleep(Duration::from_secs(2));
+            let guard = match handle_slot.open_or_acquire(&lib, &filter_c, &stop_flag) {
+                Ok(Some((g, opened_new))) => {
+                    if opened_new {
+                        info!("WinDivert packet shaper active for {active_rules_count} app rules");
+                    }
+                    g
+                }
+                Ok(None) => {
+                    if stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    Self::wait_shaper(&shaper_wake, &stop_flag, Duration::from_millis(25));
                     continue;
                 }
-                active_handle.store(h, Ordering::Release);
-                handle = h;
-                info!("WinDivert packet shaper active for {active_rules_count} app rules");
-            }
+                Err(reason) => {
+                    warn!("{reason}");
+                    *status.write() = WinDivertStatus::Unavailable { reason };
+                    Self::wait_shaper(&shaper_wake, &stop_flag, Duration::from_secs(2));
+                    continue;
+                }
+            };
 
             *status.write() = WinDivertStatus::Active {
                 shaped_apps: active_rules_count,
@@ -496,7 +696,7 @@ impl WinDivertSpeedLimiter {
             let mut addr = WinDivertAddress::default();
             let ok = unsafe {
                 (lib.recv)(
-                    handle,
+                    guard.handle,
                     packet_buf.as_mut_ptr().cast(),
                     packet_buf.len() as u32,
                     &mut recv_len,
@@ -504,11 +704,24 @@ impl WinDivertSpeedLimiter {
                 )
             };
             if ok == 0 || recv_len == 0 {
-                if stop_flag.load(Ordering::Relaxed) {
+                let closing = handle_slot.is_closing();
+                drop(guard);
+                if stop_flag.load(Ordering::Acquire) {
                     break;
+                }
+                if !closing {
+                    consecutive_recv_errors = consecutive_recv_errors.saturating_add(1);
+                    if consecutive_recv_errors == 1 || consecutive_recv_errors % 100 == 0 {
+                        warn!(
+                            "WinDivertRecv failed/empty (count={consecutive_recv_errors}, os_err={})",
+                            std::io::Error::last_os_error()
+                        );
+                    }
+                    Self::wait_shaper(&shaper_wake, &stop_flag, Duration::from_millis(20));
                 }
                 continue;
             }
+            consecutive_recv_errors = 0;
 
             let pkt = &packet_buf[..recv_len as usize];
             let outbound = addr.is_outbound();
@@ -550,18 +763,16 @@ impl WinDivertSpeedLimiter {
                 }
             }
 
-            let mut send_len = 0u32;
-            unsafe {
-                let _ = (lib.send)(handle, pkt.as_ptr().cast(), recv_len, &mut send_len, &addr);
+            if !stop_flag.load(Ordering::Acquire) {
+                let mut send_len = 0u32;
+                unsafe {
+                    let _ = (lib.send)(guard.handle, pkt.as_ptr().cast(), recv_len, &mut send_len, &addr);
+                }
             }
         }
 
-        let prev = active_handle.swap(INVALID_HANDLE_VALUE.0 as isize, Ordering::SeqCst);
-        if prev != INVALID_HANDLE_VALUE.0 as isize && prev != 0 {
-            unsafe {
-                let _ = (lib.close)(prev);
-            }
-        }
+        pacer.clear();
+        handle_slot.shutdown_and_close(&lib);
     }
 }
 
@@ -588,26 +799,26 @@ impl SpeedLimiter for WinDivertSpeedLimiter {
         }
         let empty = next.is_empty();
         *self.rules.write() = next;
+        self.rules_version.fetch_add(1, Ordering::Release);
         if empty {
             self.shutdown_active_handle();
-            if self.lib.is_some() {
-                *self.status.write() = WinDivertStatus::StandbyNoRules;
-            }
+            self.set_standby_if_available();
         }
+        self.wake_shaper();
         Ok(())
     }
 
     fn clear_rules(&self) -> DomainResult<()> {
         self.rules.write().clear();
+        self.rules_version.fetch_add(1, Ordering::Release);
         self.shutdown_active_handle();
-        if self.lib.is_some() {
-            *self.status.write() = WinDivertStatus::StandbyNoRules;
-        }
+        self.set_standby_if_available();
+        self.wake_shaper();
         Ok(())
     }
 }
 
-/// Parses IPv4/IPv6 TCP/UDP local endpoint tuple from raw IP packet bytes.
+/// Parses IPv4/IPv6 TCP/UDP local endpoint tuple from raw IP packet bytes, skipping non-first fragments and walking IPv6 extension headers.
 pub fn parse_packet_local_tuple(pkt: &[u8], outbound: bool) -> Option<SocketTuple> {
     if pkt.is_empty() {
         return None;
@@ -620,6 +831,11 @@ pub fn parse_packet_local_tuple(pkt: &[u8], outbound: bool) -> Option<SocketTupl
             }
             let ihl = ((pkt[0] & 0x0F) as usize) * 4;
             if ihl < 20 || pkt.len() < ihl + 4 {
+                return None;
+            }
+            // Non-first IPv4 fragment carries no TCP/UDP ports; skip/passthrough gracefully.
+            let flags_frag = u16::from_be_bytes([pkt[6], pkt[7]]);
+            if (flags_frag & 0x1FFF) != 0 {
                 return None;
             }
             let proto = pkt[9];
@@ -646,8 +862,44 @@ pub fn parse_packet_local_tuple(pkt: &[u8], outbound: bool) -> Option<SocketTupl
             if pkt.len() < 44 {
                 return None;
             }
-            let proto = pkt[6];
-            if proto != 6 && proto != 17 {
+            let mut next_hdr = pkt[6];
+            let mut offset = 40usize;
+            for _ in 0..8 {
+                match next_hdr {
+                    6 | 17 => break,
+                    0 | 43 | 60 | 135 | 139 | 140 => {
+                        if pkt.len() < offset + 2 {
+                            return None;
+                        }
+                        next_hdr = pkt[offset];
+                        let hdr_len = (pkt[offset + 1] as usize + 1) * 8;
+                        offset = offset.checked_add(hdr_len)?;
+                    }
+                    44 => {
+                        // IPv6 Fragment header: skip non-first fragments gracefully
+                        if pkt.len() < offset + 8 {
+                            return None;
+                        }
+                        let frag_field = u16::from_be_bytes([pkt[offset + 2], pkt[offset + 3]]);
+                        if (frag_field >> 3) != 0 {
+                            return None;
+                        }
+                        next_hdr = pkt[offset];
+                        offset = offset.checked_add(8)?;
+                    }
+                    51 => {
+                        // Authentication Header (AH)
+                        if pkt.len() < offset + 2 {
+                            return None;
+                        }
+                        next_hdr = pkt[offset];
+                        let hdr_len = (pkt[offset + 1] as usize + 2) * 4;
+                        offset = offset.checked_add(hdr_len)?;
+                    }
+                    _ => return None,
+                }
+            }
+            if (next_hdr != 6 && next_hdr != 17) || pkt.len() < offset + 4 {
                 return None;
             }
             let ip_bytes: [u8; 16] = if outbound {
@@ -656,12 +908,12 @@ pub fn parse_packet_local_tuple(pkt: &[u8], outbound: bool) -> Option<SocketTupl
                 pkt[24..40].try_into().ok()?
             };
             let local_port = if outbound {
-                u16::from_be_bytes([pkt[40], pkt[41]])
+                u16::from_be_bytes([pkt[offset], pkt[offset + 1]])
             } else {
-                u16::from_be_bytes([pkt[42], pkt[43]])
+                u16::from_be_bytes([pkt[offset + 2], pkt[offset + 3]])
             };
             Some(SocketTuple {
-                proto,
+                proto: next_hdr,
                 local_ip: IpAddr::V6(Ipv6Addr::from(ip_bytes)),
                 local_port,
             })
@@ -675,23 +927,11 @@ fn snapshot_socket_owner_exes() -> HashMap<SocketTuple, String> {
     let mut pid_paths: HashMap<u32, String> = HashMap::new();
 
     unsafe {
-        // TCP v4
-        let mut sz = 0u32;
-        let _ = GetExtendedTcpTable(None, &mut sz, false, AF_INET.0 as u32, TCP_TABLE_OWNER_PID_ALL, 0);
-        if sz > 0 {
-            let mut buf = vec![0u8; sz as usize];
-            if GetExtendedTcpTable(
-                Some(buf.as_mut_ptr().cast()),
-                &mut sz,
-                false,
-                AF_INET.0 as u32,
-                TCP_TABLE_OWNER_PID_ALL,
-                0,
-            ) == 0
-            {
+        if let Some(buf) = query_extended_tcp_table(AF_INET.0 as u32) {
+            if aligned_buffer_capacity_bytes(&buf) >= std::mem::size_of::<MIB_TCPTABLE_OWNER_PID>() {
                 let table = &*(buf.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>());
-                let count = table.dwNumEntries as usize;
-                let rows = std::slice::from_raw_parts(table.table.as_ptr(), count);
+                let rows: &[MIB_TCPROW_OWNER_PID] =
+                    mib_table_rows(&buf, table.dwNumEntries, table.table.as_ptr());
                 for row in rows {
                     let exe = pid_paths
                         .entry(row.dwOwningPid)
@@ -712,23 +952,11 @@ fn snapshot_socket_owner_exes() -> HashMap<SocketTuple, String> {
             }
         }
 
-        // UDP v4
-        let mut sz = 0u32;
-        let _ = GetExtendedUdpTable(None, &mut sz, false, AF_INET.0 as u32, UDP_TABLE_OWNER_PID, 0);
-        if sz > 0 {
-            let mut buf = vec![0u8; sz as usize];
-            if GetExtendedUdpTable(
-                Some(buf.as_mut_ptr().cast()),
-                &mut sz,
-                false,
-                AF_INET.0 as u32,
-                UDP_TABLE_OWNER_PID,
-                0,
-            ) == 0
-            {
+        if let Some(buf) = query_extended_udp_table(AF_INET.0 as u32) {
+            if aligned_buffer_capacity_bytes(&buf) >= std::mem::size_of::<MIB_UDPTABLE_OWNER_PID>() {
                 let table = &*(buf.as_ptr().cast::<MIB_UDPTABLE_OWNER_PID>());
-                let count = table.dwNumEntries as usize;
-                let rows = std::slice::from_raw_parts(table.table.as_ptr(), count);
+                let rows: &[MIB_UDPROW_OWNER_PID] =
+                    mib_table_rows(&buf, table.dwNumEntries, table.table.as_ptr());
                 for row in rows {
                     let exe = pid_paths
                         .entry(row.dwOwningPid)
@@ -749,23 +977,11 @@ fn snapshot_socket_owner_exes() -> HashMap<SocketTuple, String> {
             }
         }
 
-        // TCP v6
-        let mut sz = 0u32;
-        let _ = GetExtendedTcpTable(None, &mut sz, false, AF_INET6.0 as u32, TCP_TABLE_OWNER_PID_ALL, 0);
-        if sz > 0 {
-            let mut buf = vec![0u8; sz as usize];
-            if GetExtendedTcpTable(
-                Some(buf.as_mut_ptr().cast()),
-                &mut sz,
-                false,
-                AF_INET6.0 as u32,
-                TCP_TABLE_OWNER_PID_ALL,
-                0,
-            ) == 0
-            {
+        if let Some(buf) = query_extended_tcp_table(AF_INET6.0 as u32) {
+            if aligned_buffer_capacity_bytes(&buf) >= std::mem::size_of::<MIB_TCP6TABLE_OWNER_PID>() {
                 let table = &*(buf.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>());
-                let count = table.dwNumEntries as usize;
-                let rows = std::slice::from_raw_parts(table.table.as_ptr(), count);
+                let rows: &[MIB_TCP6ROW_OWNER_PID] =
+                    mib_table_rows(&buf, table.dwNumEntries, table.table.as_ptr());
                 for row in rows {
                     let exe = pid_paths
                         .entry(row.dwOwningPid)
@@ -786,23 +1002,11 @@ fn snapshot_socket_owner_exes() -> HashMap<SocketTuple, String> {
             }
         }
 
-        // UDP v6
-        let mut sz = 0u32;
-        let _ = GetExtendedUdpTable(None, &mut sz, false, AF_INET6.0 as u32, UDP_TABLE_OWNER_PID, 0);
-        if sz > 0 {
-            let mut buf = vec![0u8; sz as usize];
-            if GetExtendedUdpTable(
-                Some(buf.as_mut_ptr().cast()),
-                &mut sz,
-                false,
-                AF_INET6.0 as u32,
-                UDP_TABLE_OWNER_PID,
-                0,
-            ) == 0
-            {
+        if let Some(buf) = query_extended_udp_table(AF_INET6.0 as u32) {
+            if aligned_buffer_capacity_bytes(&buf) >= std::mem::size_of::<MIB_UDP6TABLE_OWNER_PID>() {
                 let table = &*(buf.as_ptr().cast::<MIB_UDP6TABLE_OWNER_PID>());
-                let count = table.dwNumEntries as usize;
-                let rows = std::slice::from_raw_parts(table.table.as_ptr(), count);
+                let rows: &[MIB_UDP6ROW_OWNER_PID] =
+                    mib_table_rows(&buf, table.dwNumEntries, table.table.as_ptr());
                 for row in rows {
                     let exe = pid_paths
                         .entry(row.dwOwningPid)
@@ -838,10 +1042,51 @@ mod tests {
         assert!(bucket.try_consume(10_000, t0).is_none());
         assert!(bucket.try_consume(15_000, t0).is_none());
         let delay = bucket.try_consume(5_000, t0).expect("must delay once bucket empty");
-        assert!(delay > Duration::ZERO);
+        assert_eq!(delay, Duration::from_millis(50));
 
+        // Virtual time advanced to t0+50ms, so at t0+100ms only 5_000 bytes are newly available
         let t1 = t0 + Duration::from_millis(100);
-        assert!(bucket.try_consume(8_000, t1).is_none());
+        let delay2 = bucket.try_consume(8_000, t1).expect("deficit must advance virtual time");
+        assert_eq!(delay2, Duration::from_millis(30));
+
+        // Low-rate deficit must not be clamped to 0.25s
+        let mut slow = TokenBucket::new(2_000, t0);
+        assert!(slow.try_consume(2_048, t0).is_none());
+        let slow_delay = slow.try_consume(1_500, t0).expect("slow delay");
+        assert_eq!(slow_delay, Duration::from_millis(750));
+    }
+
+    #[test]
+    fn skips_ipv4_non_first_fragments_and_parses_ipv6_extension_headers() {
+        let mut frag = vec![0u8; 24];
+        frag[0] = 0x45;
+        frag[6] = 0x00;
+        frag[7] = 0x08; // frag offset != 0
+        frag[9] = 6;
+        assert!(parse_packet_local_tuple(&frag, true).is_none());
+
+        // IPv6 + Hop-by-Hop (8 bytes) + TCP header (4 bytes)
+        let mut v6 = vec![0u8; 40 + 8 + 4];
+        v6[0] = 0x60;
+        v6[6] = 0; // Hop-by-Hop
+        v6[8..24].copy_from_slice(&"2001:db8::1".parse::<Ipv6Addr>().unwrap().octets());
+        v6[24..40].copy_from_slice(&"2606:4700:4700::1111".parse::<Ipv6Addr>().unwrap().octets());
+        v6[40] = 6; // next header TCP
+        v6[41] = 0; // (0+1)*8 = 8 bytes
+        v6[48..50].copy_from_slice(&55000u16.to_be_bytes());
+        v6[50..52].copy_from_slice(&443u16.to_be_bytes());
+        let parsed = parse_packet_local_tuple(&v6, true).expect("parse ipv6 hop-by-hop");
+        assert_eq!(parsed.proto, 6);
+        assert_eq!(parsed.local_port, 55000);
+
+        // IPv6 non-first fragment must be skipped
+        let mut v6_frag = vec![0u8; 40 + 8 + 4];
+        v6_frag[0] = 0x60;
+        v6_frag[6] = 44; // Fragment header
+        v6_frag[40] = 17; // UDP
+        v6_frag[42] = 0x00;
+        v6_frag[43] = 0x08; // offset 1
+        assert!(parse_packet_local_tuple(&v6_frag, true).is_none());
     }
 
     #[test]

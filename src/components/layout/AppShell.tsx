@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Link, useRouterState } from '@tanstack/react-router';
+import { Link, useNavigate, useRouterState } from '@tanstack/react-router';
 import { useQueryClient } from '@tanstack/react-query';
 import {
   Activity,
@@ -13,6 +13,8 @@ import {
   Moon,
   PanelLeft,
   PanelLeftClose,
+  PanelRight,
+  PanelRightClose,
   Settings,
   Shield,
   Sparkles,
@@ -29,19 +31,24 @@ import {
   checkForAppUpdate,
   downloadAndInstallUpdate,
   isTauriRuntime,
+  listenOpenAnalytics,
   listenShortcutTriggered,
+  listenTaskbarWidgetChanged,
   listenUpdateProgress,
+  syncTaskbarWidgetSettings,
 } from '@/core/ipc/client';
 import {
   QUERY_KEYS,
   useHostStatusQuery,
   useLiveTelemetrySync,
+  useNetLockMutations,
   useSnapshotQuery,
 } from '@/core/query/useNetLockData';
 import { useTourStore } from '@/core/store/useTourStore';
 import { useUIStore } from '@/core/store/useUIStore';
 import { useUpdaterStore } from '@/core/store/useUpdaterStore';
 import { isDarkTheme } from '@/core/theme/palette';
+import type { SystemSnapshot } from '@/types/ipc';
 import { GlobalControlBar } from './GlobalControlBar';
 import { ServiceStatusBanner } from './ServiceStatusBanner';
 
@@ -52,8 +59,13 @@ interface AppShellProps {
 export const AppShell: React.FC<AppShellProps> = ({ children }) => {
   const { t, language, isRtl } = useTranslation();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const navigate = useNavigate();
   const queryClient = useQueryClient();
   const startTour = useTourStore((s) => s.startTour);
+  const { updateSettings } = useNetLockMutations();
+
+  const updateSettingsRef = useRef(updateSettings);
+  updateSettingsRef.current = updateSettings;
 
   const {
     theme,
@@ -90,84 +102,164 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
   const snapshotQuery = useSnapshotQuery(connected);
   useLiveTelemetrySync();
 
+  const snapSettings = snapshotQuery.data?.settings;
+  const hasSnapSettings = Boolean(snapSettings);
+  const widgetEnabled = snapSettings?.taskbar_widget_enabled ?? true;
+  const widgetMetric =
+    snapSettings?.taskbar_widget_metric === 'session' ||
+    snapSettings?.taskbar_widget_metric === 'month'
+      ? snapSettings.taskbar_widget_metric
+      : 'today';
+  const widgetShowTotal = snapSettings?.taskbar_widget_show_total ?? true;
+  const widgetOffsetX = snapSettings?.taskbar_widget_offset_x ?? 0;
+  const widgetOffsetY = snapSettings?.taskbar_widget_offset_y ?? 0;
+  const widgetTheme = dark ? 'dark' : 'light';
+
+  // Keep native Win32 taskbar widget synchronized with persisted settings, language, and theme.
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    if (connected && !hasSnapSettings) return;
+    void syncTaskbarWidgetSettings({
+      enabled: widgetEnabled,
+      metric: widgetMetric,
+      show_total: widgetShowTotal,
+      offset_x: widgetOffsetX,
+      offset_y: widgetOffsetY,
+      locale: language,
+      theme: widgetTheme,
+    }).catch(() => {});
+  }, [
+    connected,
+    hasSnapSettings,
+    widgetEnabled,
+    widgetMetric,
+    widgetShowTotal,
+    widgetOffsetX,
+    widgetOffsetY,
+    language,
+    widgetTheme,
+  ]);
+
   // Apply persisted global hotkeys cleanly on startup & whenever edited in Settings
   useEffect(() => {
     if (!isTauriRuntime()) return;
     void applyGlobalShortcuts(shortcuts).catch(() => {});
   }, [shortcuts]);
 
-  // Listen to global hotkey actions + updater download progress
+  // Listen to global hotkey actions, updater download progress, taskbar widget changes, and analytics jump.
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    let unlistenShortcut: (() => void) | null = null;
-    let unlistenProgress: (() => void) | null = null;
+    let active = true;
+    const unlisteners: Array<() => void> = [];
 
-    void listenShortcutTriggered((ev) => {
-      void queryClient.invalidateQueries({ queryKey: QUERY_KEYS.snapshot });
-      void queryClient.invalidateQueries({ queryKey: QUERY_KEYS.hostStatus });
-
-      const isAr = useUIStore.getState().language === 'ar';
-      let msg = '';
-      if (ev.action === 'toggle_unblock_all') {
-        msg =
-          ev.value === 'paused'
-            ? isAr
-              ? 'الاختصار: تم إيقاف الحظر (فتح الاتصال للكل)'
-              : 'Hotkey: Blocking Paused (All apps unblocked)'
-            : isAr
-              ? 'الاختصار: تم إعادة تفعيل الحظر الفوري'
-              : 'Hotkey: Whitelist Guard Re-enabled';
-      } else if (ev.action === 'toggle_update_block') {
-        msg =
-          ev.value === 'enabled'
-            ? isAr
-              ? 'الاختصار: تم تفعيل حظر تحديثات ويندوز'
-              : 'Hotkey: Windows Update Block Enabled'
-            : isAr
-              ? 'الاختصار: تم إيقاف حظر تحديثات ويندوز'
-              : 'Hotkey: Windows Update Block Disabled';
-      }
-      if (msg) {
-        setShortcutToast(msg);
-        if (toastTimerRef.current !== null) {
-          window.clearTimeout(toastTimerRef.current);
-        }
-        toastTimerRef.current = window.setTimeout(() => {
-          setShortcutToast(null);
-          toastTimerRef.current = null;
-        }, 3200);
-      }
-    }).then((fn) => {
-      unlistenShortcut = fn;
-    });
-
-    void listenUpdateProgress((prog) => {
-      setProgress(prog);
-      if (prog.stage === 'error') {
-        setInstalling(false);
-        if (prog.message) setLastError(prog.message);
-      }
-    }).then((fn) => {
-      unlistenProgress = fn;
-    });
-
-    return () => {
-      unlistenShortcut?.();
-      unlistenProgress?.();
-      if (toastTimerRef.current !== null) {
-        window.clearTimeout(toastTimerRef.current);
+    const registerUnlisten = (fn: () => void) => {
+      if (!active) {
+        fn();
+      } else {
+        unlisteners.push(fn);
       }
     };
-  }, [queryClient, setInstalling, setLastError, setProgress]);
+
+    const setup = async () => {
+      const unlistenShortcut = await listenShortcutTriggered((ev) => {
+        if (!active) return;
+        void queryClient.invalidateQueries({ queryKey: QUERY_KEYS.snapshot });
+        void queryClient.invalidateQueries({ queryKey: QUERY_KEYS.hostStatus });
+
+        const isAr = useUIStore.getState().language === 'ar';
+        let msg = '';
+        if (ev.action === 'toggle_unblock_all') {
+          msg =
+            ev.value === 'paused'
+              ? isAr
+                ? 'الاختصار: تم إيقاف الحظر (فتح الاتصال للكل)'
+                : 'Hotkey: Blocking Paused (All apps unblocked)'
+              : isAr
+                ? 'الاختصار: تم إعادة تفعيل الحظر الفوري'
+                : 'Hotkey: Whitelist Guard Re-enabled';
+        } else if (ev.action === 'toggle_update_block') {
+          msg =
+            ev.value === 'enabled'
+              ? isAr
+                ? 'الاختصار: تم تفعيل حظر تحديثات ويندوز'
+                : 'Hotkey: Windows Update Block Enabled'
+              : isAr
+                ? 'الاختصار: تم إيقاف حظر تحديثات ويندوز'
+                : 'Hotkey: Windows Update Block Disabled';
+        }
+        if (msg) {
+          setShortcutToast(msg);
+          if (toastTimerRef.current !== null) {
+            window.clearTimeout(toastTimerRef.current);
+          }
+          toastTimerRef.current = window.setTimeout(() => {
+            if (active) setShortcutToast(null);
+            toastTimerRef.current = null;
+          }, 3200);
+        }
+      });
+      registerUnlisten(unlistenShortcut);
+      if (!active) return;
+
+      const unlistenProgress = await listenUpdateProgress((prog) => {
+        if (!active) return;
+        setProgress(prog);
+        if (prog.stage === 'error') {
+          setInstalling(false);
+          if (prog.message) setLastError(prog.message);
+        }
+      });
+      registerUnlisten(unlistenProgress);
+      if (!active) return;
+
+      const unlistenWidget = await listenTaskbarWidgetChanged((cfg) => {
+        if (!active) return;
+        const currentSnap = queryClient.getQueryData<SystemSnapshot | null>(QUERY_KEYS.snapshot);
+        if (!currentSnap?.settings) return;
+        updateSettingsRef.current.mutate({
+          ...currentSnap.settings,
+          taskbar_widget_enabled: cfg.enabled,
+          taskbar_widget_metric: cfg.metric,
+          taskbar_widget_show_total: cfg.show_total,
+          taskbar_widget_offset_x: cfg.offset_x,
+          taskbar_widget_offset_y: cfg.offset_y,
+        });
+      });
+      registerUnlisten(unlistenWidget);
+      if (!active) return;
+
+      const unlistenAnalytics = await listenOpenAnalytics(() => {
+        if (!active) return;
+        void navigate({ to: '/analytics' });
+      });
+      registerUnlisten(unlistenAnalytics);
+    };
+
+    void setup();
+
+    return () => {
+      active = false;
+      for (const fn of unlisteners) {
+        fn();
+      }
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+    };
+  }, [queryClient, navigate, setInstalling, setLastError, setProgress]);
 
   // Silent background check for new GitHub releases shortly after boot
   useEffect(() => {
     if (!isTauriRuntime() || !autoCheckUpdates || startupCheckDoneRef.current) return;
-    startupCheckDoneRef.current = true;
+    let active = true;
     const timer = window.setTimeout(async () => {
+      if (!active || startupCheckDoneRef.current) return;
+      startupCheckDoneRef.current = true;
       try {
         setChecking(true);
         const res = await checkForAppUpdate();
+        if (!active) return;
         setLatestRelease(res);
         setLastError(null);
         if (
@@ -187,10 +279,13 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
       } catch {
         // Silent background failure when offline; manual check displays errors cleanly
       } finally {
-        setChecking(false);
+        if (active) setChecking(false);
       }
     }, 6000);
-    return () => window.clearTimeout(timer);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
   }, [autoCheckUpdates, autoInstallUpdates, setChecking, setInstalling, setLastError, setLatestRelease]);
 
   const handleInstallBannerUpdate = async () => {
@@ -221,6 +316,14 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
 
   const activeNav = navItems.find((n) => n.to === pathname) ?? navItems[0];
   const ActiveIcon = activeNav.icon;
+
+  const CollapseIcon = isRtl
+    ? sidebarCollapsed
+      ? PanelRight
+      : PanelRightClose
+    : sidebarCollapsed
+      ? PanelLeft
+      : PanelLeftClose;
 
   const showUpdateBanner =
     Boolean(latestRelease?.update_available) &&
@@ -295,6 +398,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
             type="button"
             onClick={toggleLanguage}
             title={t.languageLabel}
+            aria-label={t.languageLabel}
             className="inline-flex items-center gap-1 h-8 px-2.5 rounded-xl border border-[var(--surface-border)] text-xs font-bold text-[var(--foreground)] hover:bg-slate-500/10 transition-colors"
           >
             <Globe className="w-3.5 h-3.5 text-[var(--primary-color)]" />
@@ -305,6 +409,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
             type="button"
             onClick={toggleTheme}
             title={t.themeModeLabel}
+            aria-label={t.themeModeLabel}
             className="w-8 h-8 rounded-xl border border-[var(--surface-border)] flex items-center justify-center text-[var(--foreground)] hover:bg-slate-500/10 transition-colors"
           >
             {dark ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4" />}
@@ -332,7 +437,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* Docked Desktop Sidebar */}
         <aside
-          aria-label="Sidebar Navigation"
+          aria-label={isRtl ? 'التنقل الجانبي' : 'Sidebar Navigation'}
           className={`hidden md:flex shrink-0 h-full z-30 flex-col justify-between p-3 border-e transition-all duration-300 overflow-y-auto ${
             sidebarCollapsed ? 'w-16 items-center' : 'w-64'
           }`}
@@ -349,19 +454,33 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
             >
               {!sidebarCollapsed && (
                 <span className="text-[10px] font-bold uppercase tracking-wider text-[var(--muted-text)]">
-                  NETLOCK CORE
+                  {t.coreSectionLabel}
                 </span>
               )}
               <button
                 type="button"
                 onClick={toggleSidebarCollapsed}
+                title={
+                  isRtl
+                    ? sidebarCollapsed
+                      ? 'توسيع القائمة الجانبية'
+                      : 'طي القائمة الجانبية'
+                    : sidebarCollapsed
+                      ? 'Expand sidebar'
+                      : 'Collapse sidebar'
+                }
+                aria-label={
+                  isRtl
+                    ? sidebarCollapsed
+                      ? 'توسيع القائمة الجانبية'
+                      : 'طي القائمة الجانبية'
+                    : sidebarCollapsed
+                      ? 'Expand sidebar'
+                      : 'Collapse sidebar'
+                }
                 className="p-1.5 rounded-lg text-[var(--muted-text)] hover:text-[var(--foreground)] hover:bg-slate-500/10 transition-colors"
               >
-                {sidebarCollapsed ? (
-                  <PanelLeft className="w-4 h-4" />
-                ) : (
-                  <PanelLeftClose className="w-4 h-4" />
-                )}
+                <CollapseIcon className="w-4 h-4" />
               </button>
             </div>
 
@@ -403,21 +522,21 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
           <div className="pt-3 border-t border-[var(--surface-border)] w-full">
             {!sidebarCollapsed ? (
               <div className="rounded-xl bg-slate-500/5 border border-[var(--surface-border)] p-2.5 space-y-1.5 text-[11px]">
-                <div className="flex items-center justify-between">
-                  <span className="text-[var(--muted-text)]">WFP Filters</span>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[var(--muted-text)] truncate">{t.wfpFiltersLabel}</span>
                   <span dir="ltr" className="font-mono font-bold">
                     {snapshotQuery.data?.engine_status.wfp_filter_count ?? 0}
                   </span>
                 </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-[var(--muted-text)]">WinDivert</span>
-                  <span className="font-semibold">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[var(--muted-text)] truncate">{t.windivertShortLabel}</span>
+                  <span className="font-semibold shrink-0">
                     {snapshotQuery.data?.engine_status.windivert_status.state === 'active'
-                      ? 'Active'
+                      ? t.statusActive
                       : snapshotQuery.data?.engine_status.windivert_status.state ===
                           'standby_no_rules'
-                        ? 'Standby'
-                        : 'Fallback'}
+                        ? t.statusStandby
+                        : t.statusFallback}
                   </span>
                 </div>
               </div>
@@ -495,7 +614,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
 
       {/* Narrow Screen Bottom Nav (< 768px) */}
       <nav
-        aria-label="Mobile Navigation"
+        aria-label={isRtl ? 'التنقل السفلي' : 'Mobile Navigation'}
         className="md:hidden fixed bottom-0 left-0 right-0 z-50 border-t px-1.5 py-2 flex items-center justify-between gap-1 overflow-x-auto"
         style={{
           borderColor: customColors.cardBorder,
@@ -523,7 +642,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
 
       {/* Shortcut Action Notification Toast */}
       {shortcutToast && (
-        <div className="fixed bottom-4 end-4 z-[90] flex items-center gap-2 rounded-xl border border-[var(--primary-color)]/45 bg-[var(--surface-card)] px-3.5 py-2.5 text-xs font-bold text-[var(--foreground)] shadow-xl">
+        <div className="fixed bottom-20 md:bottom-4 end-4 z-[90] flex items-center gap-2 rounded-xl border border-[var(--primary-color)]/45 bg-[var(--surface-card)] px-3.5 py-2.5 text-xs font-bold text-[var(--foreground)] shadow-xl">
           <Keyboard className="w-4 h-4 text-[var(--primary-color)] shrink-0" />
           <span>{shortcutToast}</span>
         </div>

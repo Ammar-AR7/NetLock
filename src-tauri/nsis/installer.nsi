@@ -240,8 +240,13 @@ Function PageReinstall
     !insertmacro MUI_HEADER_TEXT "$(alreadyInstalled)" "$(chooseMaintenanceOption)"
   ; Upgrading — default to direct in-place upgrade so user settings/DB are preserved without manual uninstall
   ${ElseIf} $R0 = 1
-    StrCpy $R1 "An existing version of ${PRODUCTNAME} was found. Setup will upgrade directly in place while keeping your rules, profiles, and traffic history."
-    StrCpy $R2 "Upgrade ${PRODUCTNAME} directly in place (Recommended)"
+    ${If} $LANGUAGE = 1025
+      StrCpy $R1 "تم العثور على إصدار سابق من ${PRODUCTNAME}. سيقوم المثبّت بالترقية مباشرة في نفس المكان مع الحفاظ على القواعد والملفات الشخصية وسجل الاستهلاك."
+      StrCpy $R2 "ترقية ${PRODUCTNAME} مباشرة في نفس المكان (موصى به)"
+    ${Else}
+      StrCpy $R1 "An existing version of ${PRODUCTNAME} was found. Setup will upgrade directly in place while keeping your rules, profiles, and traffic history."
+      StrCpy $R2 "Upgrade ${PRODUCTNAME} directly in place (Recommended)"
+    ${EndIf}
     StrCpy $R3 "$(uninstallBeforeInstalling)"
     !insertmacro MUI_HEADER_TEXT "$(alreadyInstalled)" "$(choowHowToInstall)"
   ; Downgrading

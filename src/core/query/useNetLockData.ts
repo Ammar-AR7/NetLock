@@ -1,8 +1,11 @@
-import { useEffect } from 'react';
+import { useEffect, useSyncExternalStore } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  fetchAppIcons,
+  fetchAppVersion,
   fetchHostStatus,
   invokeIpc,
+  isTauriRuntime,
   listenConnectionState,
   listenIpcEvents,
   listenSnapshotSync,
@@ -27,6 +30,7 @@ import type {
 } from '@/types/ipc';
 
 export const QUERY_KEYS = {
+  appVersion: ['netlock', 'app-version'] as const,
   hostStatus: ['netlock', 'host-status'] as const,
   snapshot: ['netlock', 'snapshot'] as const,
   trafficHistory: (
@@ -49,6 +53,161 @@ export interface ThroughputPoint {
   downloadBps: number;
 }
 
+// ---------------------------------------------------------------------------
+// Module-level lazy icon cache with 50ms micro-batching queue
+// ---------------------------------------------------------------------------
+
+const ICON_BATCH_DELAY_MS = 50;
+const ICON_BATCH_MAX_SIZE = 64;
+
+const iconCache = new Map<string, string | null>();
+const iconInFlight = new Set<string>();
+const iconPendingQueue = new Set<string>();
+const iconSubscribers = new Map<string, Set<() => void>>();
+let iconFlushTimer: number | null = null;
+
+function notifyIconSubscribers(id: string): void {
+  const subs = iconSubscribers.get(id);
+  if (!subs) return;
+  for (const cb of subs) {
+    cb();
+  }
+}
+
+function flushIconQueue(): void {
+  iconFlushTimer = null;
+  if (iconPendingQueue.size === 0) return;
+
+  const batch: string[] = [];
+  for (const id of iconPendingQueue) {
+    batch.push(id);
+    if (batch.length >= ICON_BATCH_MAX_SIZE) break;
+  }
+  for (const id of batch) {
+    iconPendingQueue.delete(id);
+    iconInFlight.add(id);
+  }
+
+  if (iconPendingQueue.size > 0 && iconFlushTimer === null && typeof window !== 'undefined') {
+    iconFlushTimer = window.setTimeout(flushIconQueue, ICON_BATCH_DELAY_MS);
+  }
+
+  if (!isTauriRuntime()) {
+    for (const id of batch) {
+      iconInFlight.delete(id);
+    }
+    return;
+  }
+
+  void fetchAppIcons(batch)
+    .then((entries) => {
+      const received = new Set<string>();
+      for (const entry of entries) {
+        if (!entry.id) continue;
+        received.add(entry.id);
+        iconInFlight.delete(entry.id);
+        if (entry.icon_base64 && entry.icon_base64.trim()) {
+          iconCache.set(entry.id, entry.icon_base64);
+          notifyIconSubscribers(entry.id);
+        } else {
+          iconCache.set(entry.id, null);
+        }
+      }
+      for (const id of batch) {
+        iconInFlight.delete(id);
+        if (!received.has(id) && !iconCache.has(id)) {
+          // Cache miss so we never re-query apps without an icon.
+          iconCache.set(id, null);
+        }
+      }
+    })
+    .catch(() => {
+      // Transient IPC failure: drop in-flight flag so future scroll/mount can retry.
+      for (const id of batch) {
+        iconInFlight.delete(id);
+      }
+    });
+}
+
+export function requestLazyIcons(ids: string[]): void {
+  if (typeof window === 'undefined' || !isTauriRuntime() || ids.length === 0) return;
+  let queued = false;
+  for (const rawId of ids) {
+    const id = rawId?.trim();
+    if (!id || iconCache.has(id) || iconInFlight.has(id) || iconPendingQueue.has(id)) {
+      continue;
+    }
+    iconPendingQueue.add(id);
+    queued = true;
+  }
+  if (queued && iconFlushTimer === null) {
+    iconFlushTimer = window.setTimeout(flushIconQueue, ICON_BATCH_DELAY_MS);
+  }
+}
+
+export function useLazyIconBatch(ids: string[]): void {
+  const key = ids.join('|');
+  useEffect(() => {
+    if (!key) return;
+    requestLazyIcons(ids);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key]);
+}
+
+function subscribeToIcon(id: string | null | undefined, onStoreChange: () => void): () => void {
+  if (!id) return () => {};
+  let subs = iconSubscribers.get(id);
+  if (!subs) {
+    subs = new Set();
+    iconSubscribers.set(id, subs);
+  }
+  subs.add(onStoreChange);
+  return () => {
+    const current = iconSubscribers.get(id);
+    if (!current) return;
+    current.delete(onStoreChange);
+    if (current.size === 0) {
+      iconSubscribers.delete(id);
+    }
+  };
+}
+
+export function useLazyAppIcon(
+  id: string | null | undefined,
+  initialIcon?: string | null,
+  enabled = true
+): string | null {
+  const normalizedInitial = initialIcon && initialIcon.trim() ? initialIcon : null;
+  if (id && normalizedInitial && iconCache.get(id) !== normalizedInitial) {
+    iconCache.set(id, normalizedInitial);
+  }
+
+  const cachedIcon = useSyncExternalStore(
+    (onStoreChange) => subscribeToIcon(id, onStoreChange),
+    () => (id ? (iconCache.get(id) ?? null) : null),
+    () => null
+  );
+
+  useEffect(() => {
+    if (!enabled || !id || normalizedInitial || iconCache.has(id)) return;
+    requestLazyIcons([id]);
+  }, [enabled, id, normalizedInitial]);
+
+  return normalizedInitial ?? cachedIcon;
+}
+
+// ---------------------------------------------------------------------------
+// Queries
+// ---------------------------------------------------------------------------
+
+export function useAppVersionQuery() {
+  return useQuery<string>({
+    queryKey: QUERY_KEYS.appVersion,
+    queryFn: fetchAppVersion,
+    staleTime: Infinity,
+  });
+}
+
 export function useHostStatusQuery() {
   return useQuery<HostStatusResponse>({
     queryKey: QUERY_KEYS.hostStatus,
@@ -62,7 +221,7 @@ export function useSnapshotQuery(connected: boolean) {
     queryKey: QUERY_KEYS.snapshot,
     enabled: connected,
     queryFn: async () => {
-      const res = await invokeIpc({ method: 'get_snapshot' }, 'snapshot');
+      const res = await invokeIpc({ method: 'get_snapshot_lite' }, 'snapshot');
       if (res.data) {
         useTelemetryStore.getState().seedFromSnapshot(res.data);
       }
@@ -158,6 +317,25 @@ export function useLiveTelemetrySync(): void {
   useEffect(() => {
     let active = true;
     const unlisteners: Array<() => void> = [];
+    let activityInvalidateTimer: number | null = null;
+
+    const scheduleActivityInvalidation = () => {
+      if (activityInvalidateTimer !== null) return;
+      activityInvalidateTimer = window.setTimeout(() => {
+        activityInvalidateTimer = null;
+        if (active) {
+          void queryClient.invalidateQueries({ queryKey: ['netlock', 'activity-logs'] });
+        }
+      }, 500);
+    };
+
+    const registerUnlisten = (fn: () => void) => {
+      if (!active) {
+        fn();
+      } else {
+        unlisteners.push(fn);
+      }
+    };
 
     const setup = async () => {
       const unlistenConn = await listenConnectionState((conn) => {
@@ -169,21 +347,24 @@ export function useLiveTelemetrySync(): void {
           void queryClient.invalidateQueries({ queryKey: QUERY_KEYS.snapshot });
         }
       });
-      unlisteners.push(unlistenConn);
+      registerUnlisten(unlistenConn);
+      if (!active) return;
 
       const unlistenSnap = await listenSnapshotSync((snap) => {
         if (!active) return;
         useTelemetryStore.getState().seedFromSnapshot(snap);
         queryClient.setQueryData(QUERY_KEYS.snapshot, snap);
       });
-      unlisteners.push(unlistenSnap);
+      registerUnlisten(unlistenSnap);
+      if (!active) return;
 
       const unlistenTray = await listenTrayActions(() => {
         if (!active) return;
         void queryClient.invalidateQueries({ queryKey: QUERY_KEYS.snapshot });
         void queryClient.invalidateQueries({ queryKey: QUERY_KEYS.hostStatus });
       });
-      unlisteners.push(unlistenTray);
+      registerUnlisten(unlistenTray);
+      if (!active) return;
 
       const unlistenEvents = await listenIpcEvents((ev) => {
         if (!active) return;
@@ -252,7 +433,7 @@ export function useLiveTelemetrySync(): void {
                     }
                   : prev
             );
-            void queryClient.invalidateQueries({ queryKey: ['netlock', 'activity-logs'] });
+            scheduleActivityInvalidation();
             break;
           }
           case 'quota_auto_cut_applied':
@@ -262,13 +443,17 @@ export function useLiveTelemetrySync(): void {
           }
         }
       });
-      unlisteners.push(unlistenEvents);
+      registerUnlisten(unlistenEvents);
     };
 
     void setup();
 
     return () => {
       active = false;
+      if (activityInvalidateTimer !== null) {
+        window.clearTimeout(activityInvalidateTimer);
+        activityInvalidateTimer = null;
+      }
       for (const unlisten of unlisteners) {
         unlisten();
       }
@@ -323,22 +508,33 @@ export function useNetLockMutations() {
     mutationFn: (enabled: boolean) =>
       invokeIpc({ method: 'set_update_block', params: { enabled } }, 'update_block_result'),
     onSuccess: (res) => {
+      let currentFirewallMode: FirewallMode | undefined;
       queryClient.setQueryData<SystemSnapshot | null | undefined>(
         QUERY_KEYS.snapshot,
-        (prev) =>
-          prev
-            ? {
-                ...prev,
-                settings: {
-                  ...prev.settings,
-                  windows_update_block_enabled: res.data.enabled,
-                },
-                update_block_report: res.data,
-              }
-            : prev
+        (prev) => {
+          if (!prev) return prev;
+          currentFirewallMode = prev.settings.firewall_mode;
+          const nextWfpActive =
+            res.data.enabled && res.data.wfp_rules_active
+              ? true
+              : prev.settings.firewall_mode !== 'paused' && prev.engine_status.wfp_filter_count > 0;
+          return {
+            ...prev,
+            settings: {
+              ...prev.settings,
+              windows_update_block_enabled: res.data.enabled,
+            },
+            engine_status: {
+              ...prev.engine_status,
+              wfp_active: nextWfpActive,
+            },
+            update_block_report: res.data,
+          };
+        }
       );
       void syncTrayPreferences({
         locale: language,
+        firewallMode: currentFirewallMode,
         windowsUpdateBlockEnabled: res.data.enabled,
       });
       refreshAll();
@@ -364,10 +560,16 @@ export function useNetLockMutations() {
                 engine_status: {
                   ...prev.engine_status,
                   wfp_filter_count: res.data.wfp_filter_count,
+                  wfp_active: res.data.firewall_mode !== 'paused' && res.data.wfp_filter_count > 0,
                 },
               }
             : prev
       );
+      void syncTrayPreferences({
+        locale: language,
+        firewallMode: res.data.firewall_mode,
+        windowsUpdateBlockEnabled: res.data.windows_update_block_enabled,
+      });
       refreshAll();
     },
   });

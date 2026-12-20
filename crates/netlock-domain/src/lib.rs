@@ -117,4 +117,64 @@ mod tests {
         profile.quota_cut_active = true;
         assert!(!profile.should_trigger_quota(now));
     }
+
+    #[test]
+    fn app_settings_serde_default_backwards_compat() {
+        let v1_json = r##"{
+            "locale": "en",
+            "theme_mode": "light",
+            "primary_color": "#10B981",
+            "autostart_enabled": false,
+            "warp_dns_guard_enabled": true,
+            "windows_update_block_enabled": true,
+            "firewall_mode": "monitor_only"
+        }"##;
+        let parsed: AppSettings = serde_json::from_str(v1_json).expect("deserialize v1 settings");
+        assert_eq!(parsed.locale, "en");
+        assert_eq!(parsed.theme_mode, "light");
+        assert_eq!(parsed.primary_color, "#10B981");
+        assert!(!parsed.autostart_enabled);
+        assert!(parsed.warp_dns_guard_enabled);
+        assert!(parsed.windows_update_block_enabled);
+        assert_eq!(parsed.firewall_mode, FirewallMode::MonitorOnly);
+        assert!(parsed.taskbar_widget_enabled);
+        assert_eq!(parsed.taskbar_widget_metric, "today");
+        assert!(parsed.taskbar_widget_show_total);
+        assert_eq!(parsed.taskbar_widget_offset_x, 0);
+        assert_eq!(parsed.taskbar_widget_offset_y, 0);
+        assert!(parsed.notify_on_new_app_install);
+
+        let empty: AppSettings = serde_json::from_str("{}").expect("deserialize empty settings");
+        assert_eq!(empty, AppSettings::default());
+    }
+
+    #[test]
+    fn activity_event_kind_new_app_installed_serde() {
+        let encoded = serde_json::to_string(&ActivityEventKind::NewAppInstalled)
+            .expect("serialize new_app_installed");
+        assert_eq!(encoded, r#""new_app_installed""#);
+        let decoded: ActivityEventKind =
+            serde_json::from_str(&encoded).expect("deserialize new_app_installed");
+        assert_eq!(decoded, ActivityEventKind::NewAppInstalled);
+    }
+
+    #[test]
+    fn core_guardrails_ports_match_descriptions() {
+        let guardrails = CoreGuardrail::baseline(true);
+        let enc_dns = guardrails
+            .iter()
+            .find(|g| g.id == "guard_encrypted_dns")
+            .expect("encrypted dns guardrail");
+        assert_eq!(enc_dns.ports, vec![443, 853, 5443]);
+        assert!(enc_dns.description.contains("443"));
+        assert!(enc_dns.description.contains("853"));
+        assert!(enc_dns.description.contains("5443"));
+
+        let warp = guardrails
+            .iter()
+            .find(|g| g.id == "guard_cloudflare_warp")
+            .expect("warp guardrail");
+        assert!(warp.ports.contains(&1701));
+        assert!(warp.description.contains("1701"));
+    }
 }

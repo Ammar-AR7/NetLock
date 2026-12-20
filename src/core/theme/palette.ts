@@ -32,7 +32,7 @@ export const DEFAULT_DARK_PALETTE: CustomColorPalette = {
   cardBg: '#0A1C2E',
   cardBorder: '#123452',
   titleColor: '#F0F9FF',
-  mutedColor: '#7DD3FC',
+  mutedColor: '#94A3B8',
   primaryAccent: '#0EA5E9',
 };
 
@@ -172,6 +172,13 @@ export function getContrastRatio(hex1: string, hex2: string): number {
   const lighter = Math.max(l1, l2);
   const darker = Math.min(l1, l2);
   return (lighter + 0.05) / (darker + 0.05);
+}
+
+export function deriveHoverAccent(hex: string, dark: boolean): string {
+  const { r, g, b } = parseHexRgb(hex);
+  const { h, s, l } = getHsl(r, g, b);
+  const nextL = dark ? Math.min(0.88, l + 0.1) : Math.max(0.12, l - 0.09);
+  return hslToHex(h, s, nextL);
 }
 
 export function getAccessibleTextOnBg(bgHex: string): '#FFFFFF' | '#0F172A' {

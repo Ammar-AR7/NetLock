@@ -87,21 +87,23 @@ impl PendingAlertsState {
 
 fn position_popup_bottom_right(app: &AppHandle, popup: &tauri::WebviewWindow, width: f64, height: f64) {
     if let Ok(Some(monitor)) = app.primary_monitor() {
-        let mon_pos = monitor.position();
-        let mon_size = monitor.size();
+        let work = monitor.work_area();
         let scale = monitor.scale_factor();
         let win_w = (width * scale).round() as i32;
         let win_h = (height * scale).round() as i32;
-        let margin_right = (20.0 * scale).round() as i32;
-        let margin_bottom = (58.0 * scale).round() as i32;
-        let x = mon_pos.x + (mon_size.width as i32) - win_w - margin_right;
-        let y = mon_pos.y + (mon_size.height as i32) - win_h - margin_bottom;
-        let _ = popup.set_position(tauri::PhysicalPosition::new(x, y));
+        let margin_right = (16.0 * scale).round() as i32;
+        let margin_bottom = (16.0 * scale).round() as i32;
+        let x = work.position.x + (work.size.width as i32) - win_w - margin_right;
+        let y = work.position.y + (work.size.height as i32) - win_h - margin_bottom;
+        let min_x = work.position.x;
+        let min_y = work.position.y;
+        let _ = popup.set_position(tauri::PhysicalPosition::new(x.max(min_x), y.max(min_y)));
     }
 }
 
 pub fn sync_alert_popup_window(
     app: &AppHandle,
+    state: &PendingAlertsState,
     snapshot: &PendingAlertsSnapshot,
     focus: bool,
 ) -> Result<(), String> {
@@ -115,8 +117,8 @@ pub fn sync_alert_popup_window(
         return Ok(());
     }
 
-    let win_w = 484.0;
-    let win_h = 326.0;
+    let win_w = 492.0;
+    let win_h = 368.0;
 
     if let Some(existing) = app.get_webview_window("alert-popup") {
         let _ = existing.set_size(tauri::LogicalSize::new(win_w, win_h));
@@ -158,12 +160,13 @@ pub fn sync_alert_popup_window(
         let _ = popup.set_focus();
     }
 
-    // Re-emit once after webview mounts so newly spawned alert-popup windows always hydrate.
+    // Re-emit a fresh snapshot once after webview mounts so newly spawned alert-popup windows always hydrate without stale state.
     let app_clone = app.clone();
-    let snap_clone = snapshot.clone();
+    let state_clone = state.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        let _ = app_clone.emit("netlock://alerts-updated", snap_clone);
+        let fresh = state_clone.snapshot();
+        let _ = app_clone.emit("netlock://alerts-updated", fresh);
     });
 
     Ok(())
@@ -176,7 +179,7 @@ pub fn push_ask_to_connect_with_focus(
     focus: bool,
 ) -> Result<(), String> {
     let snap = state.push_ask(prompt);
-    sync_alert_popup_window(app, &snap, focus)
+    sync_alert_popup_window(app, state, &snap, focus)
 }
 
 pub fn push_quota_alert_with_focus(
@@ -186,7 +189,7 @@ pub fn push_quota_alert_with_focus(
     focus: bool,
 ) -> Result<(), String> {
     let snap = state.push_quota(alert);
-    sync_alert_popup_window(app, &snap, focus)
+    sync_alert_popup_window(app, state, &snap, focus)
 }
 
 pub fn push_ask_to_connect(app: &AppHandle, state: &PendingAlertsState, prompt: AskToConnectPrompt) {
@@ -222,6 +225,10 @@ mod tests {
             network_profile_id: "__default_unknown__".into(),
             network_name: "Wi-Fi".into(),
             family_member_count: 1,
+            install_dir: Some(r"C:\".into()),
+            reason: "outbound_attempt".into(),
+            is_new_install: false,
+            network_capable: true,
         };
         state.push_ask(ask.clone());
         let snap = state.push_ask(ask);

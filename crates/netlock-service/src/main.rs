@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use netlock_data::SqliteStore;
-use netlock_domain::{FirewallEngine, TrafficRepository, UpdateBlocker};
+use netlock_domain::{FirewallEngine, SpeedLimiter, TrafficRepository, UpdateBlocker};
 use netlock_engine::{
     SystemTrafficMonitor, WfpFirewallEngine, WinDivertSpeedLimiter, WindowsAppDiscovery,
     WindowsUpdateBlocker,
@@ -40,7 +40,12 @@ fn resolve_data_dir(custom_db: Option<&PathBuf>) -> PathBuf {
     PathBuf::from(".netlock-data")
 }
 
-fn run_engine_runtime(db_path: PathBuf, shutdown_rx: watch::Receiver<bool>) -> Result<()> {
+fn run_engine_runtime(
+    db_path: PathBuf,
+    shutdown_rx: watch::Receiver<bool>,
+    startup: scm::ServiceStartupHandle,
+) -> Result<()> {
+    startup.report_pending(10_000);
     let store = Arc::new(SqliteStore::open_file(&db_path).map_err(|e| anyhow::anyhow!("{e}"))?);
     let profiles = store
         .list_network_profiles()
@@ -50,31 +55,53 @@ fn run_engine_runtime(db_path: PathBuf, shutdown_rx: watch::Receiver<bool>) -> R
     let (traffic, attempt_rx) = SystemTrafficMonitor::new(profiles);
     let traffic = Arc::new(traffic);
     let limiter = Arc::new(WinDivertSpeedLimiter::new());
+    let shutdown_limiter = Arc::clone(&limiter);
     let discovery = Arc::new(WindowsAppDiscovery::new());
+    let install_discovery = Arc::clone(&discovery);
     let update_blocker = Arc::new(WindowsUpdateBlocker::new());
     let scm_status = scm::query_service_status();
 
-    let coordinator = Arc::new(NetLockCoordinator::new(
-        store,
-        firewall.clone(),
-        traffic,
-        limiter,
-        discovery,
-        update_blocker,
-        scm_status.installed,
-    ));
+    let coordinator = Arc::new(
+        NetLockCoordinator::new(
+            store,
+            firewall.clone(),
+            traffic,
+            limiter,
+            discovery,
+            update_blocker,
+            scm_status.installed,
+        )
+        .with_new_install_scanner(Arc::new(move |known, include_icons| {
+            install_discovery.scan_newly_installed_candidates(known, include_icons)
+        })),
+    );
 
+    startup.report_pending(15_000);
     if let Err(err) = coordinator.bootstrap() {
         warn!("Bootstrap warning: {err}");
     }
 
-    // Background initial app scan so dashboard populates immediately
+    // Track initial app scan thread so shutdown waits for it before flushing & tearing down WFP.
     let scan_coord = Arc::clone(&coordinator);
-    std::thread::spawn(move || {
-        if let Err(err) = scan_coord.scan_and_merge_apps(true) {
-            warn!("Initial app scan failed: {err}");
-        }
-    });
+    let scan_shutdown = shutdown_rx.clone();
+    let initial_scan_handle = std::thread::Builder::new()
+        .name("netlock-initial-scan".to_string())
+        .spawn(move || {
+            if *scan_shutdown.borrow() {
+                return;
+            }
+            match scan_coord.scan_and_merge_apps(true) {
+                Ok(_) => {
+                    if !*scan_shutdown.borrow() {
+                        scan_coord.mark_initial_scan_baseline();
+                    }
+                }
+                Err(err) => {
+                    warn!("Initial app scan failed: {err}");
+                }
+            }
+        })
+        .ok();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -83,6 +110,7 @@ fn run_engine_runtime(db_path: PathBuf, shutdown_rx: watch::Receiver<bool>) -> R
         .context("build tokio runtime")?;
 
     let rt_coord = Arc::clone(&coordinator);
+    let pipe_startup = startup.clone();
     rt.block_on(async move {
         let tick_coord = Arc::clone(&rt_coord);
         let mut tick_shutdown = shutdown_rx.clone();
@@ -109,17 +137,34 @@ fn run_engine_runtime(db_path: PathBuf, shutdown_rx: watch::Receiver<bool>) -> R
             }
         });
 
-        if let Err(err) = pipe_server::run_pipe_server(PIPE_NAME.to_string(), rt_coord, shutdown_rx).await {
+        if let Err(err) = pipe_server::run_pipe_server(
+            PIPE_NAME.to_string(),
+            rt_coord,
+            shutdown_rx,
+            move || pipe_startup.mark_running(),
+        )
+        .await
+        {
             warn!("Pipe server stopped with error: {err}");
         }
         let _ = tick_handle.await;
     });
 
+    coordinator.request_shutdown();
+    if let Some(handle) = initial_scan_handle {
+        let _ = handle.join();
+    }
+
     // Flush final traffic usage deltas before releasing WFP rules and exiting
     coordinator.flush_usage_on_shutdown();
 
-    // Cleanly drop dynamic WFP filters on controlled shutdown
-    let _ = firewall.remove_all_filters();
+    // Cleanly drop dynamic WFP filters and WinDivert speed limit rules on controlled shutdown
+    if let Err(err) = shutdown_limiter.clear_rules() {
+        warn!("Shutdown speed limiter clear_rules warning: {err}");
+    }
+    if let Err(err) = firewall.remove_all_filters() {
+        warn!("Shutdown remove_all_filters warning: {err}");
+    }
     info!("NetLock service runtime stopped cleanly");
     Ok(())
 }
@@ -144,16 +189,20 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if has_flag("--uninstall") {
+        // Stop and delete the live service first so it cannot race with DB/WU restoration.
+        let uninstall_res = scm::uninstall_service();
         let data_dir = resolve_data_dir(custom_db.as_ref());
         let db_path = custom_db.unwrap_or_else(|| data_dir.join("netlock.db"));
-        if db_path.exists() {
-            if let Ok(store) = SqliteStore::open_file(&db_path) {
+        if uninstall_res.is_ok() {
+            if db_path.exists() {
+                if let Ok(store) = SqliteStore::open_file(&db_path) {
+                    let _ = WindowsUpdateBlocker::new().restore_update_services(&store);
+                }
+            } else if let Ok(store) = SqliteStore::open_in_memory() {
                 let _ = WindowsUpdateBlocker::new().restore_update_services(&store);
             }
-        } else if let Ok(store) = SqliteStore::open_in_memory() {
-            let _ = WindowsUpdateBlocker::new().restore_update_services(&store);
         }
-        scm::uninstall_service()?;
+        uninstall_res?;
         println!("Uninstalled {}", scm::SERVICE_NAME);
         return Ok(());
     }
@@ -168,7 +217,9 @@ fn main() -> Result<()> {
 
     if !console_mode {
         let svc_db = db_path.clone();
-        match scm::try_run_as_service(move |rx| run_engine_runtime(svc_db.clone(), rx))? {
+        match scm::try_run_as_service(move |rx, startup| {
+            run_engine_runtime(svc_db.clone(), rx, startup)
+        })? {
             DispatchOutcome::ExecutedAsService => return Ok(()),
             DispatchOutcome::NotStartedByScm => {
                 info!("Not launched by SCM; falling back to foreground console mode");
@@ -188,7 +239,7 @@ fn main() -> Result<()> {
         }
     });
 
-    run_engine_runtime(db_path, shutdown_rx)
+    run_engine_runtime(db_path, shutdown_rx, scm::ServiceStartupHandle::noop())
 }
 
 #[cfg(test)]
@@ -476,7 +527,7 @@ mod tests {
             let srv_pipe = test_pipe.clone();
             let srv_coord = Arc::clone(&coord);
             let srv = tokio::spawn(async move {
-                let _ = pipe_server::run_pipe_server(srv_pipe, srv_coord, rx).await;
+                let _ = pipe_server::run_pipe_server(srv_pipe, srv_coord, rx, || {}).await;
             });
 
             // Wait briefly for server instance creation
@@ -593,17 +644,17 @@ mod tests {
                 if !self.0.load(Ordering::SeqCst) {
                     return Ok(vec![]);
                 }
-                let exe_path = r"C:\Users\AMMAR\AppData\Local\Programs\Antigravity\Antigravity.exe".to_string();
+                let exe_path = r"C:\Users\User\AppData\Local\Programs\ExampleApp\ExampleApp.exe".to_string();
                 let exe_id = stable_app_id(&exe_path);
                 if known_exe_ids.contains(&exe_id) {
                     return Ok(vec![]);
                 }
-                let root = r"c:\users\ammar\appdata\local\programs\antigravity".to_string();
+                let root = r"c:\users\user\appdata\local\programs\exampleapp".to_string();
                 let fam_id = stable_family_id(None, &root);
                 let now = Utc::now();
                 Ok(vec![AppFamily {
                     id: fam_id.clone(),
-                    name: "Antigravity".into(),
+                    name: "ExampleApp".into(),
                     publisher: None,
                     publisher_verified: false,
                     install_root: root.clone(),
@@ -613,12 +664,12 @@ mod tests {
                     executables: vec![AppExecutable {
                         id: exe_id,
                         family_id: fam_id,
-                        name: "Antigravity".into(),
+                        name: "ExampleApp".into(),
                         exe_path,
                         install_dir: root,
                         publisher: None,
                         publisher_verified: false,
-                        product_name: Some("Antigravity".into()),
+                        product_name: Some("ExampleApp".into()),
                         version: None,
                         icon_base64: None,
                         action: RuleAction::Block,
@@ -660,7 +711,8 @@ mod tests {
         coord.bootstrap().expect("bootstrap");
 
         let mut rx = coord.subscribe_events();
-        let _ = coord.set_warp_dns_guard(false).expect("trigger reapply failure");
+        let err = coord.set_warp_dns_guard(false).expect_err("must surface WFP error");
+        assert!(err.to_string().contains("0x80320027"));
         let mut saw_error_status = false;
         while let Ok(ev) = rx.try_recv() {
             if let IpcEvent::EngineStatusChanged(st) = ev {
@@ -678,7 +730,7 @@ mod tests {
             coord.process_tick(vec![]);
         }
         let families = store.list_families().expect("families after auto-discovery");
-        assert!(families.iter().any(|f| f.name == "Antigravity"));
+        assert!(families.iter().any(|f| f.name == "ExampleApp"));
 
         // Verify GetUsageSummary IPC request routes through controller cleanly
         let resp = coord
@@ -1067,5 +1119,427 @@ mod tests {
         assert!(updated.executables[0].is_running);
         assert!(updated.executables[0].active_pids.contains(&my_pid));
         assert!(updated.executables[0].network_capable);
+    }
+
+    #[test]
+    fn snapshot_lite_strips_icons_and_get_app_icons_loads_them_lazily() {
+        use netlock_domain::{AppExecutable, AppGroupingReason, DiscoverySource, ProcessRole, SpeedLimitRule};
+        use netlock_ipc::IpcEvent;
+
+        let (coord, store, _fw) = build_test_coordinator();
+        let now = Utc::now();
+        let exe_path = r"C:\Program Files\Demo\demo.exe";
+        let exe_id = stable_app_id(exe_path);
+        let fam_id = stable_family_id(Some("Demo"), &parent_folder(exe_path));
+
+        store
+            .upsert_family(&AppFamily {
+                id: fam_id.clone(),
+                name: "Demo".into(),
+                publisher: Some("Demo".into()),
+                publisher_verified: true,
+                install_root: parent_folder(exe_path),
+                icon_base64: Some("FAM_ICON_DATA".into()),
+                action: RuleAction::Allow,
+                speed_limit: SpeedLimitRule::default(),
+                executables: vec![AppExecutable {
+                    id: exe_id.clone(),
+                    family_id: fam_id.clone(),
+                    name: "demo.exe".into(),
+                    exe_path: exe_path.into(),
+                    install_dir: parent_folder(exe_path),
+                    publisher: Some("Demo".into()),
+                    publisher_verified: true,
+                    product_name: None,
+                    version: None,
+                    icon_base64: Some("EXE_ICON_DATA".into()),
+                    action: RuleAction::Allow,
+                    speed_limit: SpeedLimitRule::default(),
+                    grouping_reason: AppGroupingReason::Root,
+                    parent_exe_id: None,
+                    is_running: false,
+                    active_pids: vec![],
+                    is_system_critical: false,
+                    is_windows_update_component: false,
+                    discovery_source: DiscoverySource::ProgramFiles,
+                    process_role: ProcessRole::Application,
+                    partial_guardrail_note: None,
+                    network_capable: true,
+                    first_seen_at: now,
+                    last_seen_at: now,
+                }],
+                scoped_runtimes: vec![],
+                is_system_group: false,
+            })
+            .expect("seed icon family");
+
+        let lite = match coord.handle_request(IpcRequest::GetSnapshotLite).expect("snapshot lite") {
+            IpcResponse::Snapshot(s) => s,
+            other => panic!("unexpected response: {other:?}"),
+        };
+        let fam = lite.families.iter().find(|f| f.id == fam_id).expect("fam");
+        assert!(fam.icon_base64.is_none());
+        assert!(fam.executables[0].icon_base64.is_none());
+
+        let icons = match coord
+            .handle_request(IpcRequest::GetAppIcons {
+                app_ids: vec![fam_id.clone(), exe_id.clone()],
+            })
+            .expect("get app icons")
+        {
+            IpcResponse::AppIcons(v) => v,
+            other => panic!("unexpected response: {other:?}"),
+        };
+        assert_eq!(icons.len(), 2);
+        assert!(icons.iter().any(|i| i.id == fam_id && i.icon_base64 == "FAM_ICON_DATA"));
+        assert!(icons.iter().any(|i| i.id == exe_id && i.icon_base64 == "EXE_ICON_DATA"));
+
+        // Verify AppTreeUpdated broadcasts strip icons
+        let mut rx = coord.subscribe_events();
+        let _ = coord.scan_and_merge_apps(true);
+        let _ = rx.try_recv(); // skip EngineStatusChanged if any
+        while let Ok(ev) = rx.try_recv() {
+            if let IpcEvent::AppTreeUpdated(fams) = ev {
+                assert!(fams.iter().all(|f| f.icon_base64.is_none()));
+                assert!(
+                    fams.iter()
+                        .flat_map(|f| f.executables.iter())
+                        .all(|e| e.icon_base64.is_none())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dismiss_ask_to_connect_and_new_install_baseline_dedup() {
+        use netlock_domain::{AppExecutable, AppGroupingReason, DiscoverySource, ProcessRole, SpeedLimitRule};
+        use netlock_ipc::IpcEvent;
+        use parking_lot::Mutex;
+
+        let now = Utc::now();
+        let make_fam = |name: &str, path: &str, role: ProcessRole, critical: bool, wu: bool| {
+            let root = parent_folder(path);
+            let fam_id = stable_family_id(None, &root);
+            let exe_id = stable_app_id(path);
+            AppFamily {
+                id: fam_id.clone(),
+                name: name.into(),
+                publisher: Some("Pub".into()),
+                publisher_verified: true,
+                install_root: root.clone(),
+                icon_base64: Some("ICON".into()),
+                action: RuleAction::Block,
+                speed_limit: SpeedLimitRule::default(),
+                executables: vec![AppExecutable {
+                    id: exe_id,
+                    family_id: fam_id,
+                    name: format!("{name}.exe"),
+                    exe_path: path.into(),
+                    install_dir: root,
+                    publisher: Some("Pub".into()),
+                    publisher_verified: true,
+                    product_name: None,
+                    version: None,
+                    icon_base64: Some("ICON".into()),
+                    action: RuleAction::Block,
+                    speed_limit: SpeedLimitRule::default(),
+                    grouping_reason: AppGroupingReason::Root,
+                    parent_exe_id: None,
+                    is_running: false,
+                    active_pids: vec![],
+                    is_system_critical: critical,
+                    is_windows_update_component: wu,
+                    discovery_source: DiscoverySource::RegistryUninstall,
+                    process_role: role,
+                    partial_guardrail_note: None,
+                    network_capable: true,
+                    first_seen_at: now,
+                    last_seen_at: now,
+                }],
+                scoped_runtimes: vec![],
+                is_system_group: false,
+            }
+        };
+
+        let existing_fam = make_fam(
+            "PreExisting",
+            r"C:\Program Files\PreExisting\app.exe",
+            ProcessRole::Application,
+            false,
+            false,
+        );
+        let new_app_fam = make_fam(
+            "FreshTool",
+            r"C:\Program Files\FreshTool\fresh.exe",
+            ProcessRole::Application,
+            false,
+            false,
+        );
+        let ignored_sys_fam = make_fam(
+            "SysHelper",
+            r"C:\Windows\System32\syshelper.exe",
+            ProcessRole::OsInfrastructure,
+            true,
+            false,
+        );
+        let ignored_wu_fam = make_fam(
+            "WuTool",
+            r"C:\Windows\System32\wutool.exe",
+            ProcessRole::Application,
+            false,
+            true,
+        );
+
+        let scanner_output = Arc::new(Mutex::new(vec![existing_fam.clone()]));
+        let scanner_ref = Arc::clone(&scanner_output);
+        let store = Arc::new(SqliteStore::open_in_memory().expect("open sqlite"));
+        let coord = Arc::new(
+            NetLockCoordinator::new(
+                Arc::clone(&store),
+                Arc::new(FakeFirewall::new()),
+                Arc::new(FakeTraffic),
+                Arc::new(FakeLimiter),
+                Arc::new(FakeDiscovery),
+                Arc::new(FakeUpdateBlocker),
+                true,
+            )
+            .with_new_install_scanner(Arc::new(move |known, _icons| {
+                scanner_ref
+                    .lock()
+                    .iter()
+                    .filter(|f| f.executables.iter().any(|e| !known.contains(&e.id)))
+                    .cloned()
+                    .collect()
+            })),
+        );
+        coord.bootstrap().expect("bootstrap");
+
+        // Capture baseline: existing apps MUST NEVER emit new_install notifications
+        let mut rx = coord.subscribe_events();
+        let active_profile = NetworkProfile::default_unknown_policy();
+        assert_eq!(
+            coord
+                .discover_newly_installed_apps(None, &active_profile, now)
+                .expect("baseline capture"),
+            0
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Now simulate a newly installed app + ignored OS/WU entries
+        *scanner_output.lock() = vec![existing_fam, new_app_fam.clone(), ignored_sys_fam, ignored_wu_fam];
+        assert_eq!(
+            coord
+                .discover_newly_installed_apps(None, &active_profile, now)
+                .expect("new app check"),
+            1
+        );
+
+        let mut prompt_id = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let IpcEvent::AskToConnect(p) = ev {
+                assert!(p.is_new_install);
+                assert_eq!(p.reason, "new_install");
+                assert_eq!(p.protocol, "INSTALL");
+                assert!(p.remote_addr.is_empty());
+                assert_eq!(p.remote_port, 0);
+                assert_eq!(p.install_dir.as_deref(), Some(r"c:\program files\freshtool"));
+                assert!(p.network_capable);
+                prompt_id = Some(p.prompt_id);
+            }
+        }
+        let pid = prompt_id.expect("new_install AskToConnect prompt emitted");
+
+        // Activity log recorded NewAppInstalled
+        let new_app_logs = store
+            .list_activities(10, 0, Some(netlock_domain::ActivityEventKind::NewAppInstalled))
+            .expect("list new app logs");
+        assert_eq!(new_app_logs.len(), 1);
+        assert_eq!(new_app_logs[0].app_name.as_deref(), Some("FreshTool.exe"));
+
+        // DismissAskToConnect clears it cleanly and is idempotent
+        assert!(matches!(
+            coord.handle_request(IpcRequest::DismissAskToConnect { prompt_id: pid.clone() }),
+            Ok(IpcResponse::Ok)
+        ));
+        let err = coord
+            .respond_ask_to_connect(&pid, netlock_domain::AskToConnectDecision::AllowWithFamily)
+            .expect_err("dismissed prompt must not remain pending");
+        assert!(matches!(err, netlock_domain::DomainError::NotFound(_)));
+
+        // Re-running scan must NOT re-notify FreshTool (deduped)
+        assert_eq!(
+            coord
+                .discover_newly_installed_apps(None, &active_profile, now)
+                .expect("dedup check"),
+            0
+        );
+    }
+
+    #[test]
+    fn system_critical_guards_and_update_settings_atomicity() {
+        use netlock_domain::{AppExecutable, AppGroupingReason, DiscoverySource, ProcessRole, SpeedLimitRule};
+
+        let (coord, store, _fw) = build_test_coordinator();
+        let now = Utc::now();
+        let exe_path = r"C:\Windows\System32\dnscache_helper.exe";
+        let exe_id = stable_app_id(exe_path);
+        let fam_id = stable_family_id(None, &parent_folder(exe_path));
+
+        store
+            .upsert_family(&AppFamily {
+                id: fam_id.clone(),
+                name: "CriticalFamily".into(),
+                publisher: Some("Microsoft".into()),
+                publisher_verified: true,
+                install_root: parent_folder(exe_path),
+                icon_base64: None,
+                action: RuleAction::Allow,
+                speed_limit: SpeedLimitRule::default(),
+                executables: vec![AppExecutable {
+                    id: exe_id.clone(),
+                    family_id: fam_id.clone(),
+                    name: "dnscache_helper.exe".into(),
+                    exe_path: exe_path.into(),
+                    install_dir: parent_folder(exe_path),
+                    publisher: Some("Microsoft".into()),
+                    publisher_verified: true,
+                    product_name: None,
+                    version: None,
+                    icon_base64: None,
+                    action: RuleAction::Allow,
+                    speed_limit: SpeedLimitRule::default(),
+                    grouping_reason: AppGroupingReason::Root,
+                    parent_exe_id: None,
+                    is_running: false,
+                    active_pids: vec![],
+                    is_system_critical: true,
+                    is_windows_update_component: false,
+                    discovery_source: DiscoverySource::RunningProcess,
+                    process_role: ProcessRole::OsInfrastructure,
+                    partial_guardrail_note: None,
+                    network_capable: true,
+                    first_seen_at: now,
+                    last_seen_at: now,
+                }],
+                scoped_runtimes: vec![],
+                is_system_group: true,
+            })
+            .expect("seed critical family");
+
+        // Block family containing critical exe -> rejected
+        assert!(matches!(
+            coord.set_family_rule(&fam_id, RuleAction::Block),
+            Err(netlock_domain::DomainError::ImmutableGuardrail(_))
+        ));
+        // Block critical exe directly -> rejected
+        assert!(matches!(
+            coord.set_executable_rule(&exe_id, RuleAction::Block),
+            Err(netlock_domain::DomainError::ImmutableGuardrail(_))
+        ));
+        // Inherit critical exe when parent family is Block -> rejected
+        let mut blocked_parent = store.get_family(&fam_id).unwrap().unwrap();
+        blocked_parent.action = RuleAction::Block;
+        store.upsert_family(&blocked_parent).unwrap();
+        assert!(matches!(
+            coord.set_executable_rule(&exe_id, RuleAction::Inherit),
+            Err(netlock_domain::DomainError::ImmutableGuardrail(_))
+        ));
+
+        // add_manual_app rejects non-existent exe file
+        assert!(matches!(
+            coord.add_manual_app(r"C:\DoesNotExist\nope.exe", RuleAction::Block),
+            Err(netlock_domain::DomainError::InvalidPath(_))
+        ));
+
+        // update_settings with Paused + windows_update_block_enabled=true must keep WU false atomically
+        let mut s = store.load_settings().unwrap();
+        s.firewall_mode = FirewallMode::Paused;
+        s.windows_update_block_enabled = true;
+        s.taskbar_widget_metric = "month".into();
+        let saved = coord.update_settings(s).expect("atomic update settings");
+        assert_eq!(saved.firewall_mode, FirewallMode::Paused);
+        assert!(!saved.windows_update_block_enabled);
+        assert_eq!(saved.taskbar_widget_metric, "month");
+        assert!(
+            !store
+                .load_wu_snapshots()
+                .unwrap()
+                .iter()
+                .any(|snap| snap.blocked_by_netlock)
+        );
+    }
+
+    #[test]
+    fn traffic_snapshot_reports_session_today_and_month_totals() {
+        use netlock_ipc::IpcEvent;
+        use parking_lot::Mutex;
+
+        struct NetCounterTraffic(Mutex<(u64, u64)>);
+        impl TrafficMonitor for NetCounterTraffic {
+            fn snapshot_apps(&self) -> Vec<AppTrafficStats> {
+                vec![]
+            }
+            fn snapshot_networks(&self) -> Vec<ActiveNetworkInfo> {
+                let (ul, dl) = *self.0.lock();
+                vec![ActiveNetworkInfo {
+                    adapter_guid: "{TEST-ETH}".into(),
+                    interface_name: "Ethernet".into(),
+                    friendly_name: "Ethernet".into(),
+                    ssid: None,
+                    kind: NetworkAdapterKind::Ethernet,
+                    is_connected: true,
+                    is_vpn_or_warp: false,
+                    ipv4_addresses: vec!["10.0.0.2".into()],
+                    ipv6_addresses: vec![],
+                    assigned_profile_id: "net_eth".into(),
+                    assigned_profile_name: "LAN".into(),
+                    upload_bps: 100,
+                    download_bps: 400,
+                    upload_bytes_session: ul,
+                    download_bytes_session: dl,
+                }]
+            }
+            fn is_etw_active(&self) -> bool {
+                true
+            }
+        }
+
+        let store = Arc::new(SqliteStore::open_in_memory().expect("open sqlite"));
+        let traffic = Arc::new(NetCounterTraffic(Mutex::new((1_000, 5_000))));
+        let coord = Arc::new(NetLockCoordinator::new(
+            Arc::clone(&store),
+            Arc::new(FakeFirewall::new()),
+            traffic.clone(),
+            Arc::new(FakeLimiter),
+            Arc::new(FakeDiscovery),
+            Arc::new(FakeUpdateBlocker),
+            true,
+        ));
+        coord.bootstrap().expect("bootstrap");
+
+        let mut rx = coord.subscribe_events();
+        // Tick #1 initializes baseline net counters -> 0 session bytes
+        coord.process_tick(vec![]);
+        *traffic.0.lock() = (1_250, 6_000);
+        // Tick #2 accrues +250 UL / +1000 DL
+        coord.process_tick(vec![]);
+
+        let mut last_tick = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let IpcEvent::TrafficTick(snap) = ev {
+                last_tick = Some(snap);
+            }
+        }
+        let tick = last_tick.expect("traffic tick emitted");
+        assert_eq!(tick.total_session_upload_bytes, 250);
+        assert_eq!(tick.total_session_download_bytes, 1_000);
+        assert_eq!(tick.total_today_upload_bytes, 250);
+        assert_eq!(tick.total_today_download_bytes, 1_000);
+        assert_eq!(tick.total_month_upload_bytes, 250);
+        assert_eq!(tick.total_month_download_bytes, 1_000);
+
+        let polled = coord.build_traffic_snapshot();
+        assert_eq!(polled.total_session_upload_bytes, 250);
+        assert_eq!(polled.total_session_download_bytes, 1_000);
     }
 }
