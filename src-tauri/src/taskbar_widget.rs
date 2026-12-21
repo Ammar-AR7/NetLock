@@ -66,12 +66,32 @@ pub fn normalize_locale(raw: &str) -> String {
     }
 }
 
+pub fn normalize_theme(raw: &str) -> String {
+    if raw.trim().eq_ignore_ascii_case("light") {
+        "light".to_string()
+    } else {
+        "dark".to_string()
+    }
+}
+
 pub fn sanitize_config(mut cfg: TaskbarWidgetConfig) -> TaskbarWidgetConfig {
     cfg.metric = normalize_metric(&cfg.metric);
     cfg.locale = normalize_locale(&cfg.locale);
+    cfg.theme = normalize_theme(&cfg.theme);
     cfg.offset_x = cfg.offset_x.clamp(-4000, 4000);
     cfg.offset_y = cfg.offset_y.clamp(-4000, 4000);
     cfg
+}
+
+/// Compares only fields that affect native Win32 widget layout, text, or visibility.
+/// `theme` is intentionally ignored because the widget auto-follows Windows' `SystemUsesLightTheme`.
+fn widget_layout_changed(a: &TaskbarWidgetConfig, b: &TaskbarWidgetConfig) -> bool {
+    a.enabled != b.enabled
+        || a.metric != b.metric
+        || a.show_total != b.show_total
+        || a.offset_x != b.offset_x
+        || a.offset_y != b.offset_y
+        || a.locale != b.locale
 }
 
 pub fn format_speed_rate(bps: u64) -> String {
@@ -239,7 +259,9 @@ pub fn compute_taskbar_anchor(
 #[cfg(target_os = "windows")]
 mod win_widget {
     use super::*;
+    use std::cell::RefCell;
     use std::ffi::c_void;
+    use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::{mpsc, Mutex, OnceLock};
     use std::thread::JoinHandle;
@@ -482,6 +504,7 @@ mod win_widget {
         drag_start_offset: (i32, i32),
         live_offset: (i32, i32),
         menu_open: bool,
+        destroyed: bool,
         light_taskbar: bool,
         needs_paint: bool,
         timer_active: bool,
@@ -517,6 +540,7 @@ mod win_widget {
                 drag_start_offset: (0, 0),
                 live_offset: (0, 0),
                 menu_open: false,
+                destroyed: false,
                 light_taskbar: is_light_taskbar(),
                 needs_paint: true,
                 timer_active: false,
@@ -871,15 +895,26 @@ mod win_widget {
         }
     }
 
-    fn hide_widget(hwnd: HWND, state: &mut WidgetWindowState) {
-        if state.visible || unsafe { IsWindowVisible(hwnd).as_bool() } {
+    fn hide_widget(hwnd: HWND, state_rc: &RefCell<WidgetWindowState>) {
+        let should_hide = match state_rc.try_borrow() {
+            Ok(st) => {
+                if st.destroyed {
+                    return;
+                }
+                st.visible || unsafe { IsWindowVisible(hwnd).as_bool() }
+            }
+            Err(_) => return,
+        };
+        if should_hide {
             unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
         }
-        state.visible = false;
-        state.hovered = false;
-        state.tracking_leave = false;
+        if let Ok(mut st) = state_rc.try_borrow_mut() {
+            st.visible = false;
+            st.hovered = false;
+            st.tracking_leave = false;
+        }
     }
 
     fn is_fullscreen_covering_monitor(widget_hwnd: HWND, shell_hwnd: HWND, mon: RectI32) -> bool {
@@ -1235,8 +1270,12 @@ mod win_widget {
         }
     }
 
-    fn render_and_present(hwnd: HWND, state: &mut WidgetWindowState, layout: &LayoutMetrics) {
-        let data = lock_shared().clone();
+    fn render_and_present(
+        hwnd: HWND,
+        state_rc: &RefCell<WidgetWindowState>,
+        data: &SharedWidgetData,
+        layout: &LayoutMetrics,
+    ) {
         let cfg = &data.config;
         let dpi = get_effective_dpi(hwnd);
         let scale = dpi as f32 / 96.0;
@@ -1251,21 +1290,58 @@ mod win_widget {
         let total_val = format_total_bytes(total_raw);
         let rtl = cfg.locale == "ar";
 
-        let (mut dst, mut txt) = match (state.dst_dib.take(), state.txt_dib.take()) {
-            (Some(d), Some(t)) => (d, t),
-            _ => return,
+        let (
+            mut dst,
+            mut txt,
+            font_arrow,
+            font_speed,
+            font_label,
+            font_total,
+            x,
+            y,
+            light_taskbar,
+            hovered,
+            dragging,
+        ) = {
+            let Ok(mut state) = state_rc.try_borrow_mut() else {
+                return;
+            };
+            if state.destroyed {
+                return;
+            }
+            let (Some(d), Some(t)) = (state.dst_dib.take(), state.txt_dib.take()) else {
+                return;
+            };
+            state.width = layout.win_w;
+            state.height = layout.win_h;
+            (
+                d,
+                t,
+                state.font_arrow,
+                state.font_speed,
+                state.font_label,
+                state.font_total,
+                state.x,
+                state.y,
+                state.light_taskbar,
+                state.hovered,
+                state.dragging,
+            )
         };
 
-        if !dst.ensure_size(layout.win_w, layout.win_h) || !txt.ensure_size(layout.win_w, layout.win_h) {
-            state.dst_dib = Some(dst);
-            state.txt_dib = Some(txt);
+        if !dst.ensure_size(layout.win_w, layout.win_h)
+            || !txt.ensure_size(layout.win_w, layout.win_h)
+        {
+            if let Ok(mut state) = state_rc.try_borrow_mut() {
+                if !state.destroyed {
+                    state.dst_dib = Some(dst);
+                    state.txt_dib = Some(txt);
+                }
+            }
             return;
         }
 
-        state.width = layout.win_w;
-        state.height = layout.win_h;
-
-        let (up_color, down_color, primary_color, label_color) = if state.light_taskbar {
+        let (up_color, down_color, primary_color, label_color) = if light_taskbar {
             (
                 (4u8, 120u8, 87u8),   // #047857
                 (3u8, 105u8, 161u8),  // #0369A1
@@ -1283,9 +1359,9 @@ mod win_widget {
 
         draw_pill_background(
             &mut dst,
-            state.light_taskbar,
-            state.hovered,
-            state.dragging,
+            light_taskbar,
+            hovered,
+            dragging,
             scale,
             layout.divider_x,
         );
@@ -1310,7 +1386,7 @@ mod win_widget {
         composite_text(
             &mut dst,
             &mut txt,
-            state.font_arrow,
+            font_arrow,
             "↑:",
             RECT {
                 left: speed_x,
@@ -1325,7 +1401,7 @@ mod win_widget {
         composite_text(
             &mut dst,
             &mut txt,
-            state.font_speed,
+            font_speed,
             &up_text,
             RECT {
                 left: speed_x + layout.arrow_w,
@@ -1341,7 +1417,7 @@ mod win_widget {
         composite_text(
             &mut dst,
             &mut txt,
-            state.font_arrow,
+            font_arrow,
             "↓:",
             RECT {
                 left: speed_x,
@@ -1356,7 +1432,7 @@ mod win_widget {
         composite_text(
             &mut dst,
             &mut txt,
-            state.font_speed,
+            font_speed,
             &down_text,
             RECT {
                 left: speed_x + layout.arrow_w,
@@ -1374,7 +1450,7 @@ mod win_widget {
             composite_text(
                 &mut dst,
                 &mut txt,
-                state.font_label,
+                font_label,
                 total_lbl,
                 RECT {
                     left: total_x,
@@ -1389,7 +1465,7 @@ mod win_widget {
             composite_text(
                 &mut dst,
                 &mut txt,
-                state.font_total,
+                font_total,
                 &total_val,
                 RECT {
                     left: total_x,
@@ -1403,10 +1479,7 @@ mod win_widget {
             );
         }
 
-        let pt_dst = POINT {
-            x: state.x,
-            y: state.y,
-        };
+        let pt_dst = POINT { x, y };
         let sz = SIZE {
             cx: layout.win_w,
             cy: layout.win_h,
@@ -1419,6 +1492,7 @@ mod win_widget {
             AlphaFormat: AC_SRC_ALPHA_U8,
         };
 
+        // Call UpdateLayeredWindow with no RefCell borrow held in case Windows re-enters wnd_proc.
         unsafe {
             let _ = UpdateLayeredWindow(
                 hwnd,
@@ -1433,18 +1507,40 @@ mod win_widget {
             );
         }
 
-        state.dst_dib = Some(dst);
-        state.txt_dib = Some(txt);
+        if let Ok(mut state) = state_rc.try_borrow_mut() {
+            if !state.destroyed {
+                state.dst_dib = Some(dst);
+                state.txt_dib = Some(txt);
+            }
+        }
     }
 
-    fn reanchor_and_paint(hwnd: HWND, state: &mut WidgetWindowState, force_repaint: bool) {
-        if force_repaint {
-            state.needs_paint = true;
-        }
+    fn reanchor_and_paint(
+        hwnd: HWND,
+        state_rc: &RefCell<WidgetWindowState>,
+        force_repaint: bool,
+    ) {
+        let (dragging, menu_open, needs_paint, prev_height) = {
+            let Ok(mut state) = state_rc.try_borrow_mut() else {
+                return;
+            };
+            if state.destroyed {
+                return;
+            }
+            if force_repaint {
+                state.needs_paint = true;
+            }
+            (
+                state.dragging,
+                state.menu_open,
+                state.needs_paint,
+                state.height,
+            )
+        };
 
-        if state.dragging || state.menu_open {
+        if dragging || menu_open {
             // While dragging/in-menu, only repaint in place when needed without snapping back to anchor.
-            if !state.needs_paint {
+            if !needs_paint {
                 return;
             }
             let data = lock_shared().clone();
@@ -1456,25 +1552,39 @@ mod win_widget {
                 "month" => data.total_month_bytes,
                 _ => data.total_today_bytes,
             };
-            let layout = compute_layout(
-                state,
-                &data.config,
-                state.height + ((6.0 * (dpi as f32 / 96.0)).round() as i32),
-                dpi,
-                &up_text,
-                &down_text,
-                total_label(&data.config.metric, &data.config.locale),
-                &format_total_bytes(total_raw),
-            );
-            render_and_present(hwnd, state, &layout);
-            state.needs_paint = false;
+            let layout = {
+                let Ok(mut state) = state_rc.try_borrow_mut() else {
+                    return;
+                };
+                if state.destroyed {
+                    return;
+                }
+                compute_layout(
+                    &mut state,
+                    &data.config,
+                    prev_height + ((6.0 * (dpi as f32 / 96.0)).round() as i32),
+                    dpi,
+                    &up_text,
+                    &down_text,
+                    total_label(&data.config.metric, &data.config.locale),
+                    &format_total_bytes(total_raw),
+                )
+            };
+            render_and_present(hwnd, state_rc, &data, &layout);
+            if let Ok(mut state) = state_rc.try_borrow_mut() {
+                if !state.destroyed {
+                    state.needs_paint = false;
+                }
+            }
             return;
         }
 
         let data = lock_shared().clone();
         if !data.config.enabled {
-            state.teardown_tracking(hwnd);
-            hide_widget(hwnd, state);
+            if let Ok(mut state) = state_rc.try_borrow_mut() {
+                state.teardown_tracking(hwnd);
+            }
+            hide_widget(hwnd, state_rc);
             return;
         }
 
@@ -1487,15 +1597,22 @@ mod win_widget {
                 .filter(|h| !h.is_invalid())
         });
 
-        state.ensure_tracking(hwnd, shell_hwnd_opt, tray_hwnd_opt);
+        if let Ok(mut state) = state_rc.try_borrow_mut() {
+            if state.destroyed {
+                return;
+            }
+            state.ensure_tracking(hwnd, shell_hwnd_opt, tray_hwnd_opt);
+        } else {
+            return;
+        }
 
         let Some(shell_hwnd) = shell_hwnd_opt else {
-            hide_widget(hwnd, state);
+            hide_widget(hwnd, state_rc);
             return;
         };
 
         if unsafe { !IsWindowVisible(shell_hwnd).as_bool() } {
-            hide_widget(hwnd, state);
+            hide_widget(hwnd, state_rc);
             return;
         }
 
@@ -1518,12 +1635,12 @@ mod win_widget {
 
         // Critical Windows 10/11 auto-hide check: hidden taskbars stay WS_VISIBLE while sliding off-screen.
         if !is_taskbar_revealed(shell_rect, mon_rect) {
-            hide_widget(hwnd, state);
+            hide_widget(hwnd, state_rc);
             return;
         }
 
         if is_fullscreen_covering_monitor(hwnd, shell_hwnd, mon_rect) {
-            hide_widget(hwnd, state);
+            hide_widget(hwnd, state_rc);
             return;
         }
 
@@ -1549,41 +1666,58 @@ mod win_widget {
             "month" => data.total_month_bytes,
             _ => data.total_today_bytes,
         };
-        let layout = compute_layout(
-            state,
-            &data.config,
-            shell_thickness,
-            dpi,
-            &up_text,
-            &down_text,
-            total_label(&data.config.metric, &data.config.locale),
-            &format_total_bytes(total_raw),
-        );
-
         let gap = (6.0 * scale).round() as i32;
-        let (x, y) = compute_taskbar_anchor(
-            shell_rect,
-            tray_rect,
-            mon_rect,
-            layout.win_w,
-            layout.win_h,
-            gap,
-            data.config.offset_x,
-            data.config.offset_y,
-        );
 
-        let resized = layout.win_w != state.width || layout.win_h != state.height;
-        let moved = x != state.x || y != state.y;
-        let need_show = !state.visible || unsafe { !IsWindowVisible(hwnd).as_bool() };
-        state.x = x;
-        state.y = y;
+        let (layout, x, y, moved, resized, need_show, should_paint) = {
+            let Ok(mut state) = state_rc.try_borrow_mut() else {
+                return;
+            };
+            if state.destroyed {
+                return;
+            }
+            let layout = compute_layout(
+                &mut state,
+                &data.config,
+                shell_thickness,
+                dpi,
+                &up_text,
+                &down_text,
+                total_label(&data.config.metric, &data.config.locale),
+                &format_total_bytes(total_raw),
+            );
+            let (x, y) = compute_taskbar_anchor(
+                shell_rect,
+                tray_rect,
+                mon_rect,
+                layout.win_w,
+                layout.win_h,
+                gap,
+                data.config.offset_x,
+                data.config.offset_y,
+            );
+            let resized = layout.win_w != state.width || layout.win_h != state.height;
+            let moved = x != state.x || y != state.y;
+            let need_show = !state.visible || unsafe { !IsWindowVisible(hwnd).as_bool() };
+            state.x = x;
+            state.y = y;
+            let should_paint = state.needs_paint || resized || need_show;
+            (layout, x, y, moved, resized, need_show, should_paint)
+        };
 
-        let should_paint = state.needs_paint || resized || need_show;
         if should_paint {
-            render_and_present(hwnd, state, &layout);
-            state.needs_paint = false;
+            render_and_present(hwnd, state_rc, &data, &layout);
+            if let Ok(mut state) = state_rc.try_borrow_mut() {
+                if !state.destroyed {
+                    state.needs_paint = false;
+                }
+            }
         }
 
+        if state_rc.try_borrow().map(|s| s.destroyed).unwrap_or(true) {
+            return;
+        }
+
+        // SetWindowPos may synchronously re-enter wnd_proc; keep zero RefCell borrows held across it.
         ensure_widget_above_shell(
             hwnd,
             shell_hwnd,
@@ -1594,25 +1728,33 @@ mod win_widget {
             moved || resized,
             need_show,
         );
-        state.visible = true;
+
+        if let Ok(mut state) = state_rc.try_borrow_mut() {
+            if !state.destroyed {
+                state.visible = true;
+            }
+        }
     }
 
     fn emit_config_changed(next_cfg: TaskbarWidgetConfig) {
         let clean = sanitize_config(next_cfg);
-        let (app_opt, tray_opt) = {
+        let (app_opt, tray_opt, enabled_changed) = {
             let mut g = lock_shared();
+            let ec = g.config.enabled != clean.enabled;
             g.config = clean.clone();
-            (g.app.clone(), g.tray_state.clone())
+            (g.app.clone(), if ec { g.tray_state.clone() } else { None }, ec)
         };
-        if let (Some(app), Some(tray)) = (app_opt.as_ref(), tray_opt.as_ref()) {
-            tray.update_taskbar_widget_enabled(clean.enabled);
-            let _ = app.emit("netlock://taskbar-widget-changed", &clean);
-        } else if let Some(app) = app_opt.as_ref() {
+        if enabled_changed {
+            if let Some(tray) = tray_opt {
+                tray.update_taskbar_widget_enabled(clean.enabled);
+            }
+        }
+        if let Some(app) = app_opt {
             let _ = app.emit("netlock://taskbar-widget-changed", &clean);
         }
     }
 
-    fn show_context_menu(hwnd: HWND, state: &mut WidgetWindowState) {
+    fn show_context_menu(hwnd: HWND, state_rc: &RefCell<WidgetWindowState>) {
         let cfg = lock_shared().config.clone();
         let is_ar = cfg.locale == "ar";
 
@@ -1716,7 +1858,23 @@ mod win_widget {
             let _ = SetForegroundWindow(hwnd);
         }
 
-        state.menu_open = true;
+        {
+            let Ok(mut state) = state_rc.try_borrow_mut() else {
+                unsafe {
+                    let _ = DestroyMenu(menu);
+                }
+                return;
+            };
+            if state.destroyed {
+                unsafe {
+                    let _ = DestroyMenu(menu);
+                }
+                return;
+            }
+            state.menu_open = true;
+        }
+
+        // TrackPopupMenu runs a nested modal message loop; hold zero RefCell borrows across it.
         let cmd = unsafe {
             TrackPopupMenu(
                 menu,
@@ -1729,50 +1887,62 @@ mod win_widget {
             )
             .0 as usize
         };
-        state.menu_open = false;
+
+        let destroyed = match state_rc.try_borrow_mut() {
+            Ok(mut state) => {
+                state.menu_open = false;
+                state.destroyed
+            }
+            Err(_) => true,
+        };
 
         unsafe {
             let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(menu);
         }
 
+        if destroyed {
+            return;
+        }
+
         let mut next = cfg.clone();
         match cmd {
             MENU_OPEN_DASHBOARD => {
-                if let Some(app) = lock_shared().app.clone() {
+                let app_opt = lock_shared().app.clone();
+                if let Some(app) = app_opt {
                     crate::show_main_dashboard(app);
                 }
             }
             MENU_METRIC_TODAY => {
                 next.metric = "today".to_string();
                 emit_config_changed(next);
-                reanchor_and_paint(hwnd, state, true);
+                reanchor_and_paint(hwnd, state_rc, true);
             }
             MENU_METRIC_SESSION => {
                 next.metric = "session".to_string();
                 emit_config_changed(next);
-                reanchor_and_paint(hwnd, state, true);
+                reanchor_and_paint(hwnd, state_rc, true);
             }
             MENU_METRIC_MONTH => {
                 next.metric = "month".to_string();
                 emit_config_changed(next);
-                reanchor_and_paint(hwnd, state, true);
+                reanchor_and_paint(hwnd, state_rc, true);
             }
             MENU_TOGGLE_TOTAL => {
                 next.show_total = !next.show_total;
                 emit_config_changed(next);
-                reanchor_and_paint(hwnd, state, true);
+                reanchor_and_paint(hwnd, state_rc, true);
             }
             MENU_RESET_POS => {
                 next.offset_x = 0;
                 next.offset_y = 0;
                 emit_config_changed(next);
-                reanchor_and_paint(hwnd, state, true);
+                reanchor_and_paint(hwnd, state_rc, true);
             }
             MENU_HIDE_WIDGET => {
                 next.enabled = false;
                 emit_config_changed(next);
-                reanchor_and_paint(hwnd, state, false);
+                reanchor_and_paint(hwnd, state_rc, false);
             }
             _ => {}
         }
@@ -1784,73 +1954,127 @@ mod win_widget {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WidgetWindowState;
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<WidgetWindowState>;
         if ptr.is_null() {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
-        let state = &mut *ptr;
+        // Keep the Rc alive for the entire duration of this wnd_proc frame so nested
+        // DestroyWindow / WM_NCDESTROY calls cannot free WidgetWindowState while on the stack.
+        Rc::increment_strong_count(ptr);
+        let state_rc = Rc::from_raw(ptr);
 
-        if msg == state.taskbar_created_msg && msg != 0 {
-            state.light_taskbar = is_light_taskbar();
-            state.last_theme_check = Instant::now();
-            state.unhook_shell_hooks();
-            reanchor_and_paint(hwnd, state, true);
+        if msg == WM_NCDESTROY {
+            if let Ok(mut state) = state_rc.try_borrow_mut() {
+                state.destroyed = true;
+                state.teardown_tracking(hwnd);
+            }
+            WIDGET_HWND_RAW.store(0, Ordering::Release);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            // Consume the ownership ref stored in GWLP_USERDATA; `state_rc` drops on return.
+            let _ = Rc::from_raw(ptr);
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+
+        let taskbar_created_msg = match state_rc.try_borrow() {
+            Ok(state) => {
+                if state.destroyed {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+                state.taskbar_created_msg
+            }
+            Err(_) => 0,
+        };
+
+        if msg == taskbar_created_msg && msg != 0 {
+            let light = is_light_taskbar();
+            if let Ok(mut state) = state_rc.try_borrow_mut() {
+                state.light_taskbar = light;
+                state.last_theme_check = Instant::now();
+                state.unhook_shell_hooks();
+            }
+            reanchor_and_paint(hwnd, &state_rc, true);
             return LRESULT(0);
         }
 
         match msg {
             WM_TIMER if wparam.0 == TIMER_REANCHOR_ID => {
-                if state.last_theme_check.elapsed() >= THEME_REFRESH_INTERVAL {
-                    state.last_theme_check = Instant::now();
+                let should_check_theme = state_rc
+                    .try_borrow()
+                    .map(|s| s.last_theme_check.elapsed() >= THEME_REFRESH_INTERVAL)
+                    .unwrap_or(false);
+                if should_check_theme {
                     let next_light = is_light_taskbar();
-                    if next_light != state.light_taskbar {
-                        state.light_taskbar = next_light;
-                        state.needs_paint = true;
+                    if let Ok(mut state) = state_rc.try_borrow_mut() {
+                        state.last_theme_check = Instant::now();
+                        if next_light != state.light_taskbar {
+                            state.light_taskbar = next_light;
+                            state.needs_paint = true;
+                        }
                     }
                 }
-                reanchor_and_paint(hwnd, state, false);
+                reanchor_and_paint(hwnd, &state_rc, false);
                 LRESULT(0)
             }
             WM_APP_SHELL_EVENT => {
                 SHELL_EVENT_PENDING.store(false, Ordering::Release);
-                reanchor_and_paint(hwnd, state, false);
+                reanchor_and_paint(hwnd, &state_rc, false);
                 LRESULT(0)
             }
             WM_DISPLAYCHANGE | WM_DPICHANGED => {
-                state.last_dpi = 0;
-                reanchor_and_paint(hwnd, state, true);
+                if let Ok(mut state) = state_rc.try_borrow_mut() {
+                    state.last_dpi = 0;
+                }
+                reanchor_and_paint(hwnd, &state_rc, true);
                 LRESULT(0)
             }
             WM_SETTINGCHANGE => {
-                state.last_theme_check = Instant::now();
                 let next_light = is_light_taskbar();
-                let changed = next_light != state.light_taskbar;
-                state.light_taskbar = next_light;
-                reanchor_and_paint(hwnd, state, changed);
+                let changed = if let Ok(mut state) = state_rc.try_borrow_mut() {
+                    state.last_theme_check = Instant::now();
+                    let c = next_light != state.light_taskbar;
+                    state.light_taskbar = next_light;
+                    c
+                } else {
+                    false
+                };
+                reanchor_and_paint(hwnd, &state_rc, changed);
                 LRESULT(0)
             }
             WM_APP_CONFIG_UPDATED => {
-                reanchor_and_paint(hwnd, state, true);
+                reanchor_and_paint(hwnd, &state_rc, true);
                 LRESULT(0)
             }
             WM_APP_DATA_UPDATED => {
-                state.needs_paint = true;
-                if state.visible {
-                    reanchor_and_paint(hwnd, state, true);
+                let visible = if let Ok(mut state) = state_rc.try_borrow_mut() {
+                    state.needs_paint = true;
+                    state.visible
+                } else {
+                    false
+                };
+                if visible {
+                    reanchor_and_paint(hwnd, &state_rc, true);
                 }
                 LRESULT(0)
             }
             WM_APP_SHUTDOWN => {
-                state.teardown_tracking(hwnd);
+                if let Ok(mut state) = state_rc.try_borrow_mut() {
+                    state.destroyed = true;
+                    state.teardown_tracking(hwnd);
+                }
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }
             WM_SETCURSOR => {
-                let cursor_name = if state.dragging && state.drag_moved {
-                    IDC_SIZEALL
-                } else {
-                    IDC_HAND
-                };
+                let cursor_name = state_rc
+                    .try_borrow()
+                    .map(|s| {
+                        if s.dragging && s.drag_moved {
+                            IDC_SIZEALL
+                        } else {
+                            IDC_HAND
+                        }
+                    })
+                    .unwrap_or(IDC_HAND);
                 if let Ok(cur) = LoadCursorW(None, cursor_name) {
                     let _ = SetCursor(Some(cur));
                     return LRESULT(1);
@@ -1858,7 +2082,11 @@ mod win_widget {
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_MOUSEMOVE => {
-                if !state.tracking_leave {
+                let (tracking_leave, was_hovered, is_dragging) = match state_rc.try_borrow() {
+                    Ok(state) => (state.tracking_leave, state.hovered, state.dragging),
+                    Err(_) => return LRESULT(0),
+                };
+                if !tracking_leave {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                         dwFlags: TME_LEAVE,
@@ -1866,41 +2094,65 @@ mod win_widget {
                         dwHoverTime: 0,
                     };
                     if TrackMouseEvent(&mut tme).is_ok() {
-                        state.tracking_leave = true;
+                        if let Ok(mut state) = state_rc.try_borrow_mut() {
+                            state.tracking_leave = true;
+                        }
                     }
                 }
-                if !state.hovered {
-                    state.hovered = true;
-                    reanchor_and_paint(hwnd, state, true);
+                if !was_hovered {
+                    if let Ok(mut state) = state_rc.try_borrow_mut() {
+                        state.hovered = true;
+                    }
+                    reanchor_and_paint(hwnd, &state_rc, true);
                 }
-                if state.dragging {
+                if is_dragging {
                     let mut pt = POINT::default();
                     if GetCursorPos(&mut pt).is_ok() {
-                        let dx = pt.x - state.drag_start_cursor.x;
-                        let dy = pt.y - state.drag_start_cursor.y;
-                        if !state.drag_moved
-                            && (dx.abs() >= DRAG_THRESHOLD_PX || dy.abs() >= DRAG_THRESHOLD_PX)
-                        {
-                            state.drag_moved = true;
-                            if let Ok(cur) = LoadCursorW(None, IDC_SIZEALL) {
-                                let _ = SetCursor(Some(cur));
+                        let move_update = if let Ok(mut state) = state_rc.try_borrow_mut() {
+                            if state.destroyed || !state.dragging {
+                                None
+                            } else {
+                                let dx = pt.x - state.drag_start_cursor.x;
+                                let dy = pt.y - state.drag_start_cursor.y;
+                                let mut just_started = false;
+                                if !state.drag_moved
+                                    && (dx.abs() >= DRAG_THRESHOLD_PX
+                                        || dy.abs() >= DRAG_THRESHOLD_PX)
+                                {
+                                    state.drag_moved = true;
+                                    just_started = true;
+                                }
+                                if state.drag_moved {
+                                    let new_ox =
+                                        (state.drag_start_offset.0 + dx).clamp(-4000, 4000);
+                                    let new_oy =
+                                        (state.drag_start_offset.1 + dy).clamp(-4000, 4000);
+                                    let step_x = new_ox - state.live_offset.0;
+                                    let step_y = new_oy - state.live_offset.1;
+                                    state.live_offset = (new_ox, new_oy);
+                                    state.x = state.x.saturating_add(step_x);
+                                    state.y = state.y.saturating_add(step_y);
+                                    Some((just_started, state.x, state.y, state.width, state.height))
+                                } else {
+                                    None
+                                }
                             }
-                        }
-                        if state.drag_moved {
-                            let new_ox = (state.drag_start_offset.0 + dx).clamp(-4000, 4000);
-                            let new_oy = (state.drag_start_offset.1 + dy).clamp(-4000, 4000);
-                            let step_x = new_ox - state.live_offset.0;
-                            let step_y = new_oy - state.live_offset.1;
-                            state.live_offset = (new_ox, new_oy);
-                            state.x = state.x.saturating_add(step_x);
-                            state.y = state.y.saturating_add(step_y);
+                        } else {
+                            None
+                        };
+                        if let Some((just_started, x, y, w, h)) = move_update {
+                            if just_started {
+                                if let Ok(cur) = LoadCursorW(None, IDC_SIZEALL) {
+                                    let _ = SetCursor(Some(cur));
+                                }
+                            }
                             let _ = SetWindowPos(
                                 hwnd,
                                 Some(HWND_TOPMOST),
-                                state.x,
-                                state.y,
-                                state.width,
-                                state.height,
+                                x,
+                                y,
+                                w,
+                                h,
                                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
                             );
                         }
@@ -1909,10 +2161,19 @@ mod win_widget {
                 LRESULT(0)
             }
             WM_MOUSELEAVE_MSG => {
-                state.tracking_leave = false;
-                if !state.dragging && state.hovered {
-                    state.hovered = false;
-                    reanchor_and_paint(hwnd, state, true);
+                let need_repaint = if let Ok(mut state) = state_rc.try_borrow_mut() {
+                    state.tracking_leave = false;
+                    if !state.dragging && state.hovered {
+                        state.hovered = false;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if need_repaint {
+                    reanchor_and_paint(hwnd, &state_rc, true);
                 }
                 LRESULT(0)
             }
@@ -1920,69 +2181,88 @@ mod win_widget {
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
                 let cfg = lock_shared().config.clone();
-                state.dragging = true;
-                state.drag_moved = false;
-                state.drag_start_cursor = pt;
-                state.drag_start_offset = (cfg.offset_x, cfg.offset_y);
-                state.live_offset = (cfg.offset_x, cfg.offset_y);
+                if let Ok(mut state) = state_rc.try_borrow_mut() {
+                    state.dragging = true;
+                    state.drag_moved = false;
+                    state.drag_start_cursor = pt;
+                    state.drag_start_offset = (cfg.offset_x, cfg.offset_y);
+                    state.live_offset = (cfg.offset_x, cfg.offset_y);
+                }
                 let _ = SetCapture(hwnd);
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                let was_dragging = state.dragging;
-                let did_move = state.drag_moved;
-                state.dragging = false;
-                state.drag_moved = false;
+                let (was_dragging, did_move, (ox, oy)) =
+                    if let Ok(mut state) = state_rc.try_borrow_mut() {
+                        let info = (state.dragging, state.drag_moved, state.live_offset);
+                        state.dragging = false;
+                        state.drag_moved = false;
+                        info
+                    } else {
+                        (false, false, (0, 0))
+                    };
                 if was_dragging {
+                    // ReleaseCapture synchronously dispatches WM_CAPTURECHANGED; borrow is dropped.
                     let _ = ReleaseCapture();
-                    if did_move {
-                        let mut next = lock_shared().config.clone();
-                        next.offset_x = state.live_offset.0;
-                        next.offset_y = state.live_offset.1;
-                        emit_config_changed(next);
-                        reanchor_and_paint(hwnd, state, true);
-                    } else if let Some(app) = lock_shared().app.clone() {
-                        crate::show_main_dashboard(app);
+                    let destroyed = state_rc.try_borrow().map(|s| s.destroyed).unwrap_or(true);
+                    if !destroyed {
+                        if did_move {
+                            let mut next = lock_shared().config.clone();
+                            next.offset_x = ox;
+                            next.offset_y = oy;
+                            emit_config_changed(next);
+                            reanchor_and_paint(hwnd, &state_rc, true);
+                        } else {
+                            let app_opt = lock_shared().app.clone();
+                            if let Some(app) = app_opt {
+                                crate::show_main_dashboard(app);
+                            }
+                        }
                     }
                 }
                 LRESULT(0)
             }
             WM_CAPTURECHANGED => {
-                if state.dragging {
-                    let did_move = state.drag_moved;
-                    state.dragging = false;
-                    state.drag_moved = false;
+                let (was_dragging, did_move, (ox, oy)) =
+                    if let Ok(mut state) = state_rc.try_borrow_mut() {
+                        let info = (state.dragging, state.drag_moved, state.live_offset);
+                        state.dragging = false;
+                        state.drag_moved = false;
+                        info
+                    } else {
+                        (false, false, (0, 0))
+                    };
+                if was_dragging {
                     if did_move {
                         let mut next = lock_shared().config.clone();
-                        next.offset_x = state.live_offset.0;
-                        next.offset_y = state.live_offset.1;
+                        next.offset_x = ox;
+                        next.offset_y = oy;
                         emit_config_changed(next);
                     }
-                    reanchor_and_paint(hwnd, state, true);
+                    reanchor_and_paint(hwnd, &state_rc, true);
                 }
                 LRESULT(0)
             }
             WM_LBUTTONDBLCLK => {
-                if let Some(app) = lock_shared().app.clone() {
+                let app_opt = lock_shared().app.clone();
+                if let Some(app) = app_opt {
                     crate::show_main_dashboard(app.clone());
                     let _ = app.emit("netlock://open-analytics", ());
                 }
                 LRESULT(0)
             }
             WM_RBUTTONUP => {
-                show_context_menu(hwnd, state);
+                show_context_menu(hwnd, &state_rc);
                 LRESULT(0)
             }
             WM_DESTROY => {
-                state.teardown_tracking(hwnd);
+                if let Ok(mut state) = state_rc.try_borrow_mut() {
+                    state.destroyed = true;
+                    state.teardown_tracking(hwnd);
+                }
                 WIDGET_HWND_RAW.store(0, Ordering::Release);
                 PostQuitMessage(0);
                 LRESULT(0)
-            }
-            WM_NCDESTROY => {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                let _ = Box::from_raw(ptr);
-                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
@@ -2047,12 +2327,13 @@ mod win_widget {
                 };
 
                 let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
-                let state = Box::new(WidgetWindowState::new(taskbar_created));
-                let state_ptr = Box::into_raw(state);
+                let state_rc = Rc::new(RefCell::new(WidgetWindowState::new(taskbar_created)));
+                let state_raw = Rc::into_raw(Rc::clone(&state_rc));
                 WIDGET_HWND_RAW.store(hwnd.0 as isize, Ordering::Release);
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_raw as isize);
 
-                reanchor_and_paint(hwnd, &mut *state_ptr, true);
+                reanchor_and_paint(hwnd, &state_rc, true);
+                drop(state_rc);
                 let _ = ready_tx.send(hwnd.0 as isize);
 
                 let mut msg = MSG::default();
@@ -2084,22 +2365,26 @@ mod win_widget {
 
     pub fn apply_config(config: TaskbarWidgetConfig) {
         let clean = sanitize_config(config);
-        let changed = {
+        let (changed, enabled_changed, enabled, tray_opt) = {
             let mut g = lock_shared();
-            if g.config == clean {
-                false
-            } else {
-                g.config = clean;
-                true
-            }
+            let c = widget_layout_changed(&g.config, &clean);
+            let ec = g.config.enabled != clean.enabled;
+            let en = clean.enabled;
+            g.config = clean;
+            (c, ec, en, if ec { g.tray_state.clone() } else { None })
         };
+        if enabled_changed {
+            if let Some(tray) = tray_opt {
+                tray.update_taskbar_widget_enabled(enabled);
+            }
+        }
         if changed {
             post_to_widget(WM_APP_CONFIG_UPDATED);
         }
     }
 
     pub fn update_from_settings(settings: &AppSettings) {
-        let (changed, enabled) = {
+        let (changed, enabled_changed, enabled, tray_opt) = {
             let mut g = lock_shared();
             let next = sanitize_config(TaskbarWidgetConfig {
                 enabled: settings.taskbar_widget_enabled,
@@ -2110,13 +2395,16 @@ mod win_widget {
                 locale: settings.locale.clone(),
                 theme: g.config.theme.clone(),
             });
-            let c = g.config != next;
+            let c = widget_layout_changed(&g.config, &next);
+            let ec = g.config.enabled != next.enabled;
+            let en = next.enabled;
             g.config = next;
-            (c, g.config.enabled)
+            (c, ec, en, if ec { g.tray_state.clone() } else { None })
         };
-        let tray_opt = lock_shared().tray_state.clone();
-        if let Some(tray) = tray_opt {
-            tray.update_taskbar_widget_enabled(enabled);
+        if enabled_changed {
+            if let Some(tray) = tray_opt {
+                tray.update_taskbar_widget_enabled(enabled);
+            }
         }
         if changed {
             post_to_widget(WM_APP_CONFIG_UPDATED);
@@ -2411,5 +2699,26 @@ mod tests {
         // Fullscreen borderless/D3D app genuinely covering taskbar -> HIDE widget.
         assert!(should_hide_for_fullscreen(false, true, true, false));
         assert!(should_hide_for_fullscreen(false, false, false, true));
+    }
+
+    #[test]
+    fn widget_layout_changed_ignores_theme_and_normalizes_custom() {
+        let a = sanitize_config(TaskbarWidgetConfig {
+            theme: "custom".to_string(),
+            ..TaskbarWidgetConfig::default()
+        });
+        assert_eq!(a.theme, "dark");
+        let b = sanitize_config(TaskbarWidgetConfig {
+            theme: "light".to_string(),
+            ..TaskbarWidgetConfig::default()
+        });
+        assert_eq!(b.theme, "light");
+        assert!(!widget_layout_changed(&a, &b));
+
+        let c = sanitize_config(TaskbarWidgetConfig {
+            metric: "month".to_string(),
+            ..TaskbarWidgetConfig::default()
+        });
+        assert!(widget_layout_changed(&a, &c));
     }
 }

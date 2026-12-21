@@ -1,10 +1,10 @@
 # AGENTS.md — NetLock AI & Contributor Quick Guide
 
-Read this first before making any change in `D:\NetLock`. For full architecture, IPC contracts, SQLite schema, and release details, see [`DOCUMENTATION.md`](DOCUMENTATION.md).
+Read this first before making any change in `E:\Projects\Desktop\NetLock`. For full architecture, IPC contracts, SQLite schema, and release details, see [`DOCUMENTATION.md`](DOCUMENTATION.md).
 
 ## 1. Project Snapshot
 - **Product:** NetLock — bilingual (Arabic RTL / English LTR) Windows 10/11 x64 WFP firewall, ETW traffic monitor, WinDivert speed limiter, and network-profile automation console.
-- **Current Version:** `2.0.1` (`PROTOCOL_VERSION = 2`, SQLite `schema_migrations = 4`).
+- **Current Version:** `2.0.2` (`PROTOCOL_VERSION = 2`, SQLite `schema_migrations = 4`).
 - **Two Cargo graphs:** Root workspace (`crates/netlock-{domain,ipc,data,engine,service}`) + standalone `src-tauri/` (excluded from root workspace; has its own `Cargo.lock`).
 - **Frontend:** React 19 + TypeScript (`strict: true`) + Vite 8 + Tailwind 3 + TanStack Router/Query + Zustand.
 
@@ -67,5 +67,5 @@ Update all 7 together: `Cargo.toml`, `src-tauri/Cargo.toml`, `src-tauri/tauri.co
 ## 6. Repo Rules & Environment Notes
 - Branch `main` is protected on GitHub (`required_approving_review_count: 1`, `enforce_admins: true`); ship via `release/vX.Y.Z` PR and merge commit matching tag `vX.Y.Z`.
 - Always upload **both** `NetLock_Setup.exe` and `NetLock_Setup.exe.sha256` to GitHub Releases (required by the fail-closed auto-updater).
-- If `D:\NetLock\target` fails inside `tauri` build scripts referencing an old path, delete `D:\NetLock\target` for a clean rebuild.
-- Never modify files outside `D:\NetLock` unless explicitly requested.
+- If `E:\Projects\Desktop\NetLock\target` fails inside `tauri` build scripts referencing an old path, delete `E:\Projects\Desktop\NetLock\target` for a clean rebuild.
+- Never modify files outside `E:\Projects\Desktop\NetLock` unless explicitly requested.

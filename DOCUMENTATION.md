@@ -1,4 +1,4 @@
-# NetLock — Complete Technical & Contributor Documentation (`v2.0.1`)
+# NetLock — Complete Technical & Contributor Documentation (`v2.0.2`)
 
 > Master reference for **users, contributors, maintainers, and AI coding agents** working on NetLock.
 > For a concise quick-start map tailored to AI agents, see [`AGENTS.md`](AGENTS.md).
@@ -28,7 +28,7 @@
 13. [Build, Test, Package & Release Runbook](#13-build-test-package--release-runbook)
 14. [Version Bump Checklist](#14-version-bump-checklist)
 15. [Known Non-Blocking Follow-Ups & Gotchas](#15-known-non-blocking-follow-ups--gotchas)
-16. [Release History (`v1.0.0` → `v2.0.1`)](#16-release-history)
+16. [Release History (`v1.0.0` → `v2.0.2`)](#16-release-history)
 
 ---
 
@@ -42,7 +42,7 @@
   - **Process Lineage v2** groups desktop apps with dedicated helper executables and tracks shared runtimes (`node.exe`, `cmd.exe`, `powershell.exe`, `msedgewebview2.exe`) with fail-closed conflict detection.
   - **Real-time ETW + WinDivert** provide accurate per-app historical analytics, blocked-attempt accounting, UDP/TCP outbound detection, and per-app KB/s throttling.
 - **License:** Dual-licensed under `MIT OR Apache-2.0`.
-- **Current Version:** `2.0.1` (`PROTOCOL_VERSION = 2`, SQLite `schema_migrations = 4`).
+- **Current Version:** `2.0.2` (`PROTOCOL_VERSION = 2`, SQLite `schema_migrations = 4`).
 
 ### نظرة عامة بالعربية
 **NetLock** جدار حماية ذكي ومراقب استهلاك شبكة ومحدّد سرعة لنظام ويندوز 10/11 (64-bit)، مبني بـ **Rust** (خدمة ويندوز مستقلة + محرك WFP/ETW/WinDivert + SQLite) مع واجهة سطح مكتب خفيفة بتقنية **Tauri v2 + React 19**. هذا الملف هو المرجع الشامل لأي مطوّر أو مستخدم أو وكيل ذكاء اصطناعي يريد فهم المعمارية أو التعديل أو البناء أو إصدار نسخ جديدة.
@@ -112,8 +112,8 @@ flowchart TB
 
 ```text
 NetLock/
-├── Cargo.toml                 # Workspace root (version = "2.0.1", release LTO/opt-level="z"/strip)
-├── package.json               # Frontend & Tauri CLI (version = "2.0.1", @tauri-apps/cli 2.11.4)
+├── Cargo.toml                 # Workspace root (version = "2.0.2", release LTO/opt-level="z"/strip)
+├── package.json               # Frontend & Tauri CLI (version = "2.0.2", @tauri-apps/cli 2.11.4)
 ├── vite.config.ts             # Vite 8 build with vendor chunk splitting (react, tanstack, icons)
 ├── index.html                 # Pre-paint locale/dir/theme bootstrap
 ├── AGENTS.md                  # Quick map & invariants for AI coding agents
@@ -131,7 +131,7 @@ NetLock/
 │   └── netlock-service/       # Windows Service SCM host, NetLockCoordinator, Pipe server, logging
 │       └── src/{main,controller,pipe_server,scm,logging}.rs
 ├── src-tauri/                 # Tauri v2 desktop host (excluded from root Cargo workspace)
-│   ├── Cargo.toml             # version = "2.0.1", windows 0.62.2 features
+│   ├── Cargo.toml             # version = "2.0.2", windows 0.62.2 features
 │   ├── tauri.conf.json        # Product metadata, windows (main, splash), NSIS bundling
 │   ├── capabilities/default.json
 │   ├── nsis/{hooks.nsh,installer.nsi}
@@ -378,7 +378,7 @@ Directly links Windows built-in **`winsqlite3.dll`** (zero bundled C SQLite depe
 | `download_and_install_update` | Fail-closed download + SHA-256 check + elevated `/P /UPDATE /R` launch |
 | `apply_global_shortcuts` | Registers global Windows hotkeys (`Ctrl+Alt+N` / `U` / `W`) |
 | `get_global_shortcuts_status` | Returns active hotkey registration status |
-| `get_app_version` | Returns `env!("CARGO_PKG_VERSION")` (`"2.0.1"`) |
+| `get_app_version` | Returns `env!("CARGO_PKG_VERSION")` (`"2.0.2"`) |
 | `open_path_in_explorer` | Validates canonical absolute existing path & launches `%SystemRoot%\explorer.exe` |
 | `sync_taskbar_widget_settings` | Applies `TaskbarWidgetConfig` to the native Win32 widget & tray check |
 
@@ -507,7 +507,7 @@ Also bump `PROTOCOL_VERSION` in `crates/netlock-ipc/src/lib.rs` only on breaking
 
 ## 15. Known Non-Blocking Follow-Ups & Gotchas
 
-- **Stale `NetBlock` build caches:** If a repo folder is ever moved/renamed from an older path, delete `D:\NetLock\target` so `tauri` build scripts don't reference the old path.
+- **Stale `NetBlock` build caches:** If a repo folder is ever moved/renamed from an older path, delete `E:\Projects\Desktop\NetLock\target` so `tauri` build scripts don't reference the old path.
 - **`src-tauri/nsis/installer.nsi` BOM:** Keep UTF-8 **without** BOM (see §12).
 - **Benign build notices:** `tauri-build` logs a deprecation notice for `STATIC_VCRUNTIME` (can migrate to `build.windows.staticVCRuntime` in `tauri.conf.json`), and `--ignore-version-mismatches` is used because `tauri 2.12.3` / `@tauri-apps/api 2.11.1` minor versions differ slightly.
 - **Unused minor helpers:** `SystemTrafficMonitor::session_totals()` (`etw_traffic.rs`) is currently unused (`controller.rs` computes session totals directly from adapter deltas); `TaskbarWidgetConfig.theme` is carried through IPC while the native widget follows Windows' `SystemUsesLightTheme` automatically.
@@ -520,6 +520,7 @@ Also bump `PROTOCOL_VERSION` in `crates/netlock-ipc/src/lib.rs` only on breaking
 
 | Version | Highlights |
 | :--- | :--- |
+| **`v2.0.2`** | Fixed **«Not Responding»** deadlocks and hangs (especially when toggling the taskbar speed widget): moved tray menu handles to main-thread-only `thread_local! MAIN_TRAY_HANDLES` with coalesced fire-and-forget updates, diffed labels/tooltips, and async cached autostart (`tray.rs`); eliminated `shortcuts.rs` hotkey `rx.recv()` deadlock with `shutdown()`; fixed `taskbar_widget.rs` `wnd_proc` re-entrancy UB/UAF (`Rc<RefCell<_>>` + refcount/destroy guards), dropped `SHARED` locks before cross-thread calls, and normalized `theme`; converted blocking Tauri commands and alert popup sync to async/`spawn_blocking` (`main.rs`, `alerts.rs`) with fresh snapshots under `POPUP_WINDOW_LOCK`; removed redundant frontend `syncTrayPreferences` cascade and deduplicated `syncTaskbarWidgetSettings` (`useNetLockData.ts`, `AppShell.tsx`, `SettingsPage.tsx`); bounded `netsh.exe` (`10s` + `Stdio::null()`), WinDivert `shutdown_and_close` (`3s`/`250ms` + deferred reap), and `WinVerifyTrust` (`WTD_CACHE_ONLY_URL_RETRIEVAL`). |
 | **`v2.0.1`** | Taskbar widget made **optional (default off)**; fixed Windows 10/11 auto-hide detection (`is_taskbar_revealed`), WinEvent + watchdog Z-order pinning above `Shell_TrayWnd`, and Z-order-aware fullscreen hide; suppressed stale missing-path WFP errors (`0x2`/`0x3`/etc.); made `ServiceStatusBanner` dismissible with collapsed scrollable technical details; upgraded Dashboard search (exact-match ranking, matching-children-only view, collapsible families while searching). |
 | **`v2.0.0`** | Route & icon lazy loading (`React.lazy`, `get_snapshot_lite`, `get_app_icons`, `IntersectionObserver`), progressive lists, indexed telemetry (`appsById`), Native Win32 Taskbar Traffic Monitor Widget, instant New-App-Installed alerts + Open Folder + UDP outbound detection, fail-closed GitHub updater, hardened Named Pipe ACLs, fail-closed `SharedRuntime` conflict fix, `SC_MANAGER_CONNECT` upgrade fix, monthly quota rollover fix, schema v4 non-destructive path normalization, `PROTOCOL_VERSION = 2`. |
 | **`v1.0.4`** | Seamless in-place NSIS upgrade, direct GitHub auto-updater, customizable global shortcuts, interactive 14-step Spotlight Tour. |

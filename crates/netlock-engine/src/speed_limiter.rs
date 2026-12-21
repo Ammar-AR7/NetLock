@@ -251,7 +251,20 @@ impl ActiveHandleSlot {
     ) -> Result<Option<(HandleGuard, bool)>, String> {
         let mut st = self.inner.lock();
         let inv = INVALID_HANDLE_VALUE.0 as isize;
-        if stop_flag.load(Ordering::SeqCst) || st.closing {
+        if stop_flag.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        if st.closing {
+            if st.in_flight == 0 && st.handle != inv && st.handle != 0 {
+                let stale = st.handle;
+                st.handle = inv;
+                st.closing = false;
+                st.shutdown_called = false;
+                drop(st);
+                unsafe {
+                    let _ = (lib.close)(stale);
+                }
+            }
             return Ok(None);
         }
         if st.handle != inv && st.handle != 0 {
@@ -284,8 +297,11 @@ impl ActiveHandleSlot {
         )))
     }
 
-    /// Calls WinDivertShutdown first, waits for all in-flight recv/send guards to exit, then closes once.
+    /// Calls WinDivertShutdown first, waits up to 3s for all in-flight recv/send guards to exit, then closes once.
+    /// Never closes a handle while `in_flight > 0` so use-after-close stays impossible even if a driver call stalls.
     fn shutdown_and_close(&self, lib: &WinDivertLibrary) {
+        const SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
+        const SHUTDOWN_FALLBACK_TIMEOUT: Duration = Duration::from_millis(250);
         let inv = INVALID_HANDLE_VALUE.0 as isize;
         let to_close = {
             let mut st = self.inner.lock();
@@ -304,12 +320,24 @@ impl ActiveHandleSlot {
                     }
                 }
             }
-            if lib.shutdown.is_some() {
+            if st.in_flight > 0 {
+                let wait_limit = if lib.shutdown.is_some() {
+                    SHUTDOWN_WAIT_TIMEOUT
+                } else {
+                    SHUTDOWN_FALLBACK_TIMEOUT
+                };
+                let start = Instant::now();
                 while st.in_flight > 0 {
-                    self.cv.wait(&mut st);
+                    let elapsed = start.elapsed();
+                    if elapsed >= wait_limit {
+                        warn!(
+                            "Timed out after {:?} waiting for {} in-flight WinDivert call(s) to exit; deferring close to preserve handle safety",
+                            wait_limit, st.in_flight
+                        );
+                        return;
+                    }
+                    let _ = self.cv.wait_for(&mut st, wait_limit - elapsed);
                 }
-            } else if st.in_flight > 0 {
-                let _ = self.cv.wait_for(&mut st, Duration::from_millis(250));
             }
             if st.handle == h {
                 st.handle = inv;

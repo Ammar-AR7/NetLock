@@ -127,60 +127,91 @@ async fn get_host_status(
 }
 
 #[tauri::command]
-fn trigger_service_action(app: AppHandle, action: ServiceAction) -> Result<String, String> {
+async fn trigger_service_action(
+    app: AppHandle,
+    tray_state: State<'_, TrayRuntimeState>,
+    action: ServiceAction,
+) -> Result<String, String> {
     let is_full_uninstall = matches!(action, ServiceAction::FullUninstallApp);
-    if is_full_uninstall {
-        let _ = app.autolaunch().disable();
-    }
-    let res_dir = app.path().resource_dir().ok();
-    let result = service_manager::execute_service_action(action, res_dir.as_deref())?;
+    let app_worker = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        if is_full_uninstall {
+            let _ = app_worker.autolaunch().disable();
+        }
+        let res_dir = app_worker.path().resource_dir().ok();
+        service_manager::execute_service_action(action, res_dir.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
     if is_full_uninstall && result.contains("uninstall.exe") {
         IS_QUITTING.store(true, Ordering::SeqCst);
-        taskbar_widget::shutdown();
-        shortcuts::shutdown();
         let app_quit = app.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(350)).await;
-            let _ = app_quit.remove_tray_by_id("main_tray");
-            app_quit.exit(0);
+        let tray_quit = tray_state.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            taskbar_widget::shutdown();
+            shortcuts::shutdown();
+            tray_quit.clear_app_handle();
+            std::thread::sleep(Duration::from_millis(350));
+            let app_exit = app_quit.clone();
+            let _ = app_quit.run_on_main_thread(move || {
+                tray::clear_main_thread_handles();
+                let _ = app_exit.remove_tray_by_id("main_tray");
+                app_exit.exit(0);
+            });
         });
     }
     Ok(result)
 }
 
 #[tauri::command]
-fn sync_ui_tray_preferences(
+async fn sync_ui_tray_preferences(
     app: AppHandle,
     tray_state: State<'_, TrayRuntimeState>,
     locale: String,
     firewall_mode: Option<FirewallMode>,
     windows_update_block_enabled: Option<bool>,
-) {
-    if let Some(mode) = firewall_mode {
-        tray_state.update_mode(&app, mode);
-    }
-    if let Some(wb) = windows_update_block_enabled {
-        tray_state.update_update_block(&app, wb);
-    }
-    tray_state.update_locale_and_autostart(&app, &locale);
+) -> Result<(), String> {
+    let tray = tray_state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(mode) = firewall_mode {
+            tray.update_mode(&app, mode);
+        }
+        if let Some(wb) = windows_update_block_enabled {
+            tray.update_update_block(&app, wb);
+        }
+        tray.update_locale_and_autostart(&app, &locale);
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn set_windows_autostart(
+async fn set_windows_autostart(
     app: AppHandle,
     tray_state: State<'_, TrayRuntimeState>,
     enabled: bool,
     locale: Option<String>,
 ) -> Result<bool, String> {
-    let launcher = app.autolaunch();
-    if enabled {
-        launcher.enable().map_err(|e| e.to_string())?;
-    } else {
-        launcher.disable().map_err(|e| e.to_string())?;
-    }
-    let current = launcher.is_enabled().unwrap_or(enabled);
-    tray_state.update_locale_and_autostart(&app, locale.as_deref().unwrap_or("ar"));
-    Ok(current)
+    let tray = tray_state.inner().clone();
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let launcher = app_clone.autolaunch();
+        if enabled {
+            launcher.enable().map_err(|e| e.to_string())?;
+        } else {
+            launcher.disable().map_err(|e| e.to_string())?;
+        }
+        let current = launcher.is_enabled().unwrap_or(enabled);
+        tray.update_locale_and_cached_autostart(
+            &app_clone,
+            locale.as_deref().unwrap_or("ar"),
+            current,
+        );
+        Ok(current)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -206,8 +237,14 @@ async fn resolve_ask_to_connect(
         .await
         .map_err(|e| e.to_string())?;
     }
-    let snap = alerts_state.remove_ask(&prompt_id);
-    alerts::sync_alert_popup_window(&app, &alerts_state, &snap, false)
+    let _ = alerts_state.remove_ask(&prompt_id);
+    let state_c = alerts_state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let fresh = state_c.snapshot();
+        alerts::sync_alert_popup_window(&app, &state_c, &fresh, false)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -230,8 +267,14 @@ async fn resolve_quota_alert(
         .await
         .map_err(|e| e.to_string())?;
     }
-    let snap = alerts_state.remove_quota(&alert_id);
-    alerts::sync_alert_popup_window(&app, &alerts_state, &snap, false)
+    let _ = alerts_state.remove_quota(&alert_id);
+    let state_c = alerts_state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let fresh = state_c.snapshot();
+        alerts::sync_alert_popup_window(&app, &state_c, &fresh, false)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -257,8 +300,14 @@ async fn dismiss_alert_popup(
             }
         });
     }
-    let snap = alerts_state.clear_all();
-    alerts::sync_alert_popup_window(&app, &alerts_state, &snap, false)
+    let _ = alerts_state.clear_all();
+    let state_c = alerts_state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let fresh = state_c.snapshot();
+        alerts::sync_alert_popup_window(&app, &state_c, &fresh, false)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -267,51 +316,55 @@ async fn preview_alert_popup(
     alerts_state: State<'_, PendingAlertsState>,
     kind: String,
 ) -> Result<(), String> {
-    let now = chrono::Utc::now();
-    if kind == "quota" {
-        alerts::push_quota_alert_with_focus(
-            &app,
-            &alerts_state,
-            QuotaAlertPayload {
-                alert_id: format!("preview-quota-{}", now.timestamp_millis()),
-                timestamp: now,
-                profile_id: "__default_unknown__".into(),
-                profile_name: "Home Wi-Fi 5G".into(),
-                period: QuotaPeriod::Daily,
-                action: QuotaAction::AskCutContinue,
-                bytes_used: 4_850_000_000,
-                quota_limit_bytes: 5_000_000_000,
-            },
-            true,
-        )?;
-    } else {
-        alerts::push_ask_to_connect_with_focus(
-            &app,
-            &alerts_state,
-            AskToConnectPrompt {
-                prompt_id: format!("preview-ask-{}", now.timestamp_millis()),
-                timestamp: now,
-                app_id: "app_preview".into(),
-                family_id: "fam_preview".into(),
-                app_name: "curl.exe".into(),
-                exe_path: r"C:\Windows\System32\curl.exe".into(),
-                publisher: Some("Microsoft Windows".into()),
-                icon_base64: None,
-                remote_addr: "104.16.132.229".into(),
-                remote_port: 443,
-                protocol: "TCP".into(),
-                network_profile_id: "__default_unknown__".into(),
-                network_name: "Wi-Fi (5G)".into(),
-                family_member_count: 3,
-                install_dir: Some(r"C:\Windows\System32".into()),
-                reason: "outbound_attempt".into(),
-                is_new_install: false,
-                network_capable: true,
-            },
-            true,
-        )?;
-    }
-    Ok(())
+    let state_c = alerts_state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let now = chrono::Utc::now();
+        if kind == "quota" {
+            alerts::push_quota_alert_with_focus(
+                &app,
+                &state_c,
+                QuotaAlertPayload {
+                    alert_id: format!("preview-quota-{}", now.timestamp_millis()),
+                    timestamp: now,
+                    profile_id: "__default_unknown__".into(),
+                    profile_name: "Home Wi-Fi 5G".into(),
+                    period: QuotaPeriod::Daily,
+                    action: QuotaAction::AskCutContinue,
+                    bytes_used: 4_850_000_000,
+                    quota_limit_bytes: 5_000_000_000,
+                },
+                true,
+            )
+        } else {
+            alerts::push_ask_to_connect_with_focus(
+                &app,
+                &state_c,
+                AskToConnectPrompt {
+                    prompt_id: format!("preview-ask-{}", now.timestamp_millis()),
+                    timestamp: now,
+                    app_id: "app_preview".into(),
+                    family_id: "fam_preview".into(),
+                    app_name: "curl.exe".into(),
+                    exe_path: r"C:\Windows\System32\curl.exe".into(),
+                    publisher: Some("Microsoft Windows".into()),
+                    icon_base64: None,
+                    remote_addr: "104.16.132.229".into(),
+                    remote_port: 443,
+                    protocol: "TCP".into(),
+                    network_profile_id: "__default_unknown__".into(),
+                    network_name: "Wi-Fi (5G)".into(),
+                    family_member_count: 3,
+                    install_dir: Some(r"C:\Windows\System32".into()),
+                    reason: "outbound_attempt".into(),
+                    is_new_install: false,
+                    network_capable: true,
+                },
+                true,
+            )
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 static SPLASH_FINISHED: AtomicBool = AtomicBool::new(false);
@@ -321,16 +374,19 @@ pub fn reveal_main_and_close_splash(app: &AppHandle) {
     if SPLASH_FINISHED.swap(true, Ordering::SeqCst) {
         return;
     }
-    if let Some(splash) = app.get_webview_window("splash") {
-        let _ = splash.close();
-    }
-    if !LAUNCHED_MINIMIZED.load(Ordering::SeqCst) {
-        if let Some(main_window) = app.get_webview_window("main") {
-            let _ = main_window.show();
-            let _ = main_window.unminimize();
-            let _ = main_window.set_focus();
+    let app_clone = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(splash) = app_clone.get_webview_window("splash") {
+            let _ = splash.close();
         }
-    }
+        if !LAUNCHED_MINIMIZED.load(Ordering::SeqCst) {
+            if let Some(main_window) = app_clone.get_webview_window("main") {
+                let _ = main_window.show();
+                let _ = main_window.unminimize();
+                let _ = main_window.set_focus();
+            }
+        }
+    });
 }
 
 #[tauri::command]
@@ -341,12 +397,20 @@ fn finish_splash(app: AppHandle) {
 #[tauri::command]
 fn show_main_dashboard(app: AppHandle) {
     LAUNCHED_MINIMIZED.store(false, Ordering::SeqCst);
-    reveal_main_and_close_splash(&app);
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
-    }
+    let should_close_splash = !SPLASH_FINISHED.swap(true, Ordering::SeqCst);
+    let app_clone = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if should_close_splash {
+            if let Some(splash) = app_clone.get_webview_window("splash") {
+                let _ = splash.close();
+            }
+        }
+        if let Some(window) = app_clone.get_webview_window("main") {
+            let _ = window.show();
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
+    });
 }
 
 #[tauri::command]
@@ -359,6 +423,7 @@ async fn check_for_app_update() -> Result<UpdateCheckResult, String> {
 #[tauri::command]
 async fn download_and_install_update(
     app: AppHandle,
+    tray_state: State<'_, TrayRuntimeState>,
     download_url: String,
     version: String,
     expected_sha256: Option<String>,
@@ -379,13 +444,19 @@ async fn download_and_install_update(
 
     // Installer was launched elevated via ShellExecuteW("/P /UPDATE /R"); exit cleanly so files unlock cleanly.
     IS_QUITTING.store(true, Ordering::SeqCst);
-    taskbar_widget::shutdown();
-    shortcuts::shutdown();
     let app_quit = app.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let _ = app_quit.remove_tray_by_id("main_tray");
-        app_quit.exit(0);
+    let tray_quit = tray_state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        taskbar_widget::shutdown();
+        shortcuts::shutdown();
+        tray_quit.clear_app_handle();
+        std::thread::sleep(Duration::from_millis(300));
+        let app_exit = app_quit.clone();
+        let _ = app_quit.run_on_main_thread(move || {
+            tray::clear_main_thread_handles();
+            let _ = app_exit.remove_tray_by_id("main_tray");
+            app_exit.exit(0);
+        });
     });
 
     Ok(dest.to_string_lossy().to_string())
@@ -428,9 +499,8 @@ fn normalize_explorer_path(raw: &str) -> Result<(String, bool), String> {
     Ok((clean, is_file))
 }
 
-#[tauri::command]
-fn open_path_in_explorer(path: String) -> Result<(), String> {
-    let (clean_path, is_file) = normalize_explorer_path(&path)?;
+fn open_path_in_explorer_sync(path: &str) -> Result<(), String> {
+    let (clean_path, is_file) = normalize_explorer_path(path)?;
 
     #[cfg(target_os = "windows")]
     {
@@ -463,19 +533,28 @@ fn open_path_in_explorer(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn sync_taskbar_widget_settings(
-    tray_state: State<'_, TrayRuntimeState>,
-    config: TaskbarWidgetConfig,
-) -> Result<(), String> {
-    let enabled = config.enabled;
-    taskbar_widget::apply_config(config);
-    tray_state.update_taskbar_widget_enabled(enabled);
-    Ok(())
+async fn open_path_in_explorer(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || open_path_in_explorer_sync(&path))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn apply_global_shortcuts(config: GlobalShortcutsConfig) -> Result<GlobalShortcutsStatus, String> {
-    shortcuts::apply(config)
+async fn sync_taskbar_widget_settings(config: TaskbarWidgetConfig) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        taskbar_widget::apply_config(config);
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn apply_global_shortcuts(
+    config: GlobalShortcutsConfig,
+) -> Result<GlobalShortcutsStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || shortcuts::apply(config))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -556,7 +635,13 @@ fn main() {
             }
 
             tray::setup_tray(app, tray_setup.clone())?;
-            tray_setup.update_from_settings(app.handle(), &AppSettings::default());
+            tray_setup.update_from_settings(
+                app.handle(),
+                &AppSettings {
+                    taskbar_widget_enabled: false,
+                    ..AppSettings::default()
+                },
+            );
             taskbar_widget::spawn_worker(
                 app.handle().clone(),
                 tray_setup.clone(),
@@ -603,6 +688,7 @@ fn main() {
         } else if let tauri::RunEvent::Exit = event {
             taskbar_widget::shutdown();
             shortcuts::shutdown();
+            tray::clear_main_thread_handles();
         }
     });
 }

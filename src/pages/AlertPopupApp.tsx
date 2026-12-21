@@ -30,7 +30,12 @@ import type { PendingAlertsSnapshot } from '@/types/ipc';
 
 export const AlertPopupApp: React.FC = () => {
   const { t, isRtl } = useTranslation();
-  const uiState = useUIStore();
+  const theme = useUIStore((s) => s.theme);
+  const language = useUIStore((s) => s.language);
+  const fontSize = useUIStore((s) => s.fontSize);
+  const fontFamily = useUIStore((s) => s.fontFamily);
+  const primaryColor = useUIStore((s) => s.primaryColor);
+  const customColors = useUIStore((s) => s.customColors);
   const [alerts, setAlerts] = useState<PendingAlertsSnapshot>({
     ask_prompts: [],
     quota_alerts: [],
@@ -41,8 +46,15 @@ export const AlertPopupApp: React.FC = () => {
   const copiedTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
-    syncThemeDom(uiState);
-  }, [uiState]);
+    syncThemeDom({
+      theme,
+      language,
+      fontSize,
+      fontFamily,
+      primaryColor,
+      customColors,
+    });
+  }, [theme, language, fontSize, fontFamily, primaryColor, customColors]);
 
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
