@@ -239,17 +239,20 @@ mod win_hotkeys {
     fn handle_hotkey_pressed(app: &AppHandle, tray_state: &TrayRuntimeState, id: i32) {
         match id {
             ID_TOGGLE_WINDOW => {
-                let should_hide = app
-                    .get_webview_window("main")
-                    .map(|w| w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false))
-                    .unwrap_or(false);
-                if should_hide {
-                    if let Some(w) = app.get_webview_window("main") {
-                        let _ = w.hide();
+                let app_h = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    let should_hide = app_h
+                        .get_webview_window("main")
+                        .map(|w| w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false))
+                        .unwrap_or(false);
+                    if should_hide {
+                        if let Some(w) = app_h.get_webview_window("main") {
+                            let _ = w.hide();
+                        }
+                    } else {
+                        crate::show_main_dashboard(app_h);
                     }
-                } else {
-                    crate::show_main_dashboard(app.clone());
-                }
+                });
             }
             ID_TOGGLE_UNBLOCK_ALL => {
                 let (current_mode, _) = tray_state.current_mode_and_update_block();
@@ -374,22 +377,19 @@ mod win_hotkeys {
         let Some(cell) = WORKER.get() else {
             return Err("Shortcut worker is not initialized".into());
         };
-        let guard = cell.lock().map_err(|e| format!("Worker lock poisoned: {e}"))?;
-        let Some(ref handle) = *guard else {
-            return Err("Shortcut worker handle unavailable".into());
+        let (cmd_tx, thread_id) = {
+            let guard = cell.lock().map_err(|e| format!("Worker lock poisoned: {e}"))?;
+            let Some(ref handle) = *guard else {
+                return Err("Shortcut worker handle unavailable".into());
+            };
+            (handle.cmd_tx.clone(), handle.thread_id)
         };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        handle
-            .cmd_tx
+        cmd_tx
             .send(WorkerCmd::Apply(cfg, reply_tx))
             .map_err(|e| format!("Failed sending shortcut config: {e}"))?;
         unsafe {
-            let _ = PostThreadMessageW(
-                handle.thread_id,
-                WM_RELOAD_HOTKEYS,
-                WPARAM(0),
-                LPARAM(0),
-            );
+            let _ = PostThreadMessageW(thread_id, WM_RELOAD_HOTKEYS, WPARAM(0), LPARAM(0));
         }
         reply_rx
             .recv_timeout(std::time::Duration::from_secs(2))

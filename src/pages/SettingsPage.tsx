@@ -51,6 +51,7 @@ import { useUpdaterStore } from '@/core/store/useUpdaterStore';
 import {
   THEME_PRESETS,
   getPaletteContrastReport,
+  isDarkTheme,
   type SupportedFontFamily,
   type SupportedTheme,
 } from '@/core/theme/palette';
@@ -248,7 +249,7 @@ export const SettingsPage: React.FC = () => {
   const snapshotQuery = useSnapshotQuery(connected);
   const { updateSettings } = useNetLockMutations();
 
-  const [appVersion, setAppVersion] = useState('2.0.1');
+  const [appVersion, setAppVersion] = useState('2.0.2');
   const [hexInput, setHexInput] = useState(ui.customColors.primaryAccent);
   const [colorSaved, setColorSaved] = useState(false);
   const [svcFeedback, setSvcFeedback] = useState<string | null>(null);
@@ -451,6 +452,7 @@ export const SettingsPage: React.FC = () => {
     const next = { ...widgetLocal, ...patch };
     setWidgetLocal(next);
     const freshUi = useUIStore.getState();
+    const freshTheme = isDarkTheme(freshUi.theme, freshUi.customColors.canvasBg) ? 'dark' : 'light';
     void syncTaskbarWidgetSettings({
       enabled: next.taskbar_widget_enabled,
       metric: next.taskbar_widget_metric,
@@ -458,7 +460,7 @@ export const SettingsPage: React.FC = () => {
       offset_x: next.taskbar_widget_offset_x,
       offset_y: next.taskbar_widget_offset_y,
       locale: freshUi.language,
-      theme: freshUi.theme,
+      theme: freshTheme,
     }).catch(() => {});
     const currentSettings = latestSettingsRef.current;
     if (connected && currentSettings) {

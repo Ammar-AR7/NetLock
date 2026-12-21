@@ -36,6 +36,7 @@ import {
   listenTaskbarWidgetChanged,
   listenUpdateProgress,
   syncTaskbarWidgetSettings,
+  syncTrayPreferences,
 } from '@/core/ipc/client';
 import {
   QUERY_KEYS,
@@ -48,7 +49,7 @@ import { useTourStore } from '@/core/store/useTourStore';
 import { useUIStore } from '@/core/store/useUIStore';
 import { useUpdaterStore } from '@/core/store/useUpdaterStore';
 import { isDarkTheme } from '@/core/theme/palette';
-import type { SystemSnapshot } from '@/types/ipc';
+import type { SystemSnapshot, TaskbarWidgetConfig } from '@/types/ipc';
 import { GlobalControlBar } from './GlobalControlBar';
 import { ServiceStatusBanner } from './ServiceStatusBanner';
 
@@ -95,6 +96,8 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
   const [shortcutToast, setShortcutToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const startupCheckDoneRef = useRef(false);
+  const lastWidgetConfigKeyRef = useRef('');
+  const lastTrayLocaleRef = useRef('');
 
   const dark = isDarkTheme(theme, customColors.canvasBg);
   const hostStatusQuery = useHostStatusQuery();
@@ -102,10 +105,21 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
   const snapshotQuery = useSnapshotQuery(connected);
   useLiveTelemetrySync();
 
+  // Sync tray locale strictly when the UI language changes (and once at startup).
+  useEffect(() => {
+    if (!isTauriRuntime() || lastTrayLocaleRef.current === language) return;
+    lastTrayLocaleRef.current = language;
+    void syncTrayPreferences({ locale: language }).catch(() => {
+      if (lastTrayLocaleRef.current === language) {
+        lastTrayLocaleRef.current = '';
+      }
+    });
+  }, [language]);
+
   const snapSettings = snapshotQuery.data?.settings;
   const hasSnapSettings = Boolean(snapSettings);
   const widgetEnabled = snapSettings?.taskbar_widget_enabled ?? false;
-  const widgetMetric =
+  const widgetMetric: TaskbarWidgetConfig['metric'] =
     snapSettings?.taskbar_widget_metric === 'session' ||
     snapSettings?.taskbar_widget_metric === 'month'
       ? snapSettings.taskbar_widget_metric
@@ -115,11 +129,11 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
   const widgetOffsetY = snapSettings?.taskbar_widget_offset_y ?? 0;
   const widgetTheme = dark ? 'dark' : 'light';
 
-  // Keep native Win32 taskbar widget synchronized with persisted settings, language, and theme.
+  // Keep native Win32 taskbar widget synchronized, deduplicating identical configs.
   useEffect(() => {
     if (!isTauriRuntime()) return;
     if (connected && !hasSnapSettings) return;
-    void syncTaskbarWidgetSettings({
+    const config = {
       enabled: widgetEnabled,
       metric: widgetMetric,
       show_total: widgetShowTotal,
@@ -127,7 +141,15 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
       offset_y: widgetOffsetY,
       locale: language,
       theme: widgetTheme,
-    }).catch(() => {});
+    };
+    const configKey = JSON.stringify(config);
+    if (lastWidgetConfigKeyRef.current === configKey) return;
+    lastWidgetConfigKeyRef.current = configKey;
+    void syncTaskbarWidgetSettings(config).catch(() => {
+      if (lastWidgetConfigKeyRef.current === configKey) {
+        lastWidgetConfigKeyRef.current = '';
+      }
+    });
   }, [
     connected,
     hasSnapSettings,
@@ -305,6 +327,18 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
     }
   };
 
+  const handleToggleLanguage = () => {
+    toggleLanguage();
+    const nextLocale = useUIStore.getState().language;
+    const currentSnap = queryClient.getQueryData<SystemSnapshot | null>(QUERY_KEYS.snapshot);
+    if (connected && currentSnap?.settings) {
+      updateSettingsRef.current.mutate({
+        ...currentSnap.settings,
+        locale: nextLocale,
+      });
+    }
+  };
+
   const navItems = [
     { to: '/', label: t.navDashboard, icon: Shield },
     { to: '/discovery', label: t.navDiscovery, icon: Compass },
@@ -396,7 +430,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
 
           <button
             type="button"
-            onClick={toggleLanguage}
+            onClick={handleToggleLanguage}
             title={t.languageLabel}
             aria-label={t.languageLabel}
             className="inline-flex items-center gap-1 h-8 px-2.5 rounded-xl border border-[var(--surface-border)] text-xs font-bold text-[var(--foreground)] hover:bg-slate-500/10 transition-colors"

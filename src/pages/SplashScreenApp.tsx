@@ -5,18 +5,30 @@ import { syncThemeDom, useUIStore } from '@/core/store/useUIStore';
 import { isDarkTheme } from '@/core/theme/palette';
 
 export const SplashScreenApp: React.FC = () => {
-  const uiState = useUIStore();
-  const dark = isDarkTheme(uiState.theme, uiState.customColors.canvasBg);
+  const theme = useUIStore((s) => s.theme);
+  const language = useUIStore((s) => s.language);
+  const fontSize = useUIStore((s) => s.fontSize);
+  const fontFamily = useUIStore((s) => s.fontFamily);
+  const primaryColor = useUIStore((s) => s.primaryColor);
+  const customColors = useUIStore((s) => s.customColors);
+  const dark = isDarkTheme(theme, customColors.canvasBg);
   const [progress, setProgress] = useState(24);
   const [fading, setFading] = useState(false);
 
   useEffect(() => {
-    syncThemeDom(uiState);
+    syncThemeDom({
+      theme,
+      language,
+      fontSize,
+      fontFamily,
+      primaryColor,
+      customColors,
+    });
     // Preserve transparent frameless canvas around the rounded splash card after theme sync.
     document.documentElement.style.background = 'transparent';
     document.documentElement.style.setProperty('--background', 'transparent');
     document.body.style.backgroundColor = 'transparent';
-  }, [uiState]);
+  }, [theme, language, fontSize, fontFamily, primaryColor, customColors]);
 
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {

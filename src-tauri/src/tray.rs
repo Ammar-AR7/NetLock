@@ -1,17 +1,20 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use netlock_domain::{AppSettings, FirewallMode};
 use netlock_ipc::{IpcRequest, IpcResponse};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Wry};
+use tauri::{AppHandle, Emitter, Manager, Wry};
 use tauri_plugin_autostart::ManagerExt;
 
 use crate::{ipc_client, shortcuts, taskbar_widget};
 
 pub static IS_QUITTING: AtomicBool = AtomicBool::new(false);
 
-#[derive(Clone, Debug)]
+const INITIAL_TOOLTIP: &str = "NetLock — Smart Windows Firewall & Traffic Guard";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct TrayMenuValues {
     locale: String,
     firewall_mode: FirewallMode,
@@ -42,12 +45,49 @@ struct TrayHandles {
     panic_item: MenuItem<Wry>,
     autostart_item: CheckMenuItem<Wry>,
     quit_item: MenuItem<Wry>,
-    values: TrayMenuValues,
+}
+
+// MenuItem/CheckMenuItem handles are mutated strictly on the main event-loop thread,
+// so no mutex is ever held across muda/Win32 calls (`set_text`, `set_checked`, `set_tooltip`).
+thread_local! {
+    static MAIN_TRAY_HANDLES: RefCell<Option<TrayHandles>> = RefCell::new(None);
+}
+
+pub fn clear_main_thread_handles() {
+    MAIN_TRAY_HANDLES.with(|cell| {
+        if let Ok(mut b) = cell.try_borrow_mut() {
+            *b = None;
+        }
+    });
+}
+
+#[derive(Default)]
+struct TrayValuesState {
+    app: Option<AppHandle>,
+    desired: TrayMenuValues,
+    applied: Option<TrayMenuValues>,
+    tooltip_desired: Option<String>,
+    tooltip_applied: Option<String>,
+}
+
+impl TrayValuesState {
+    fn is_dirty(&self) -> bool {
+        self.applied.as_ref() != Some(&self.desired)
+            || (self.tooltip_desired.is_some() && self.tooltip_desired != self.tooltip_applied)
+    }
+}
+
+#[derive(Default)]
+struct TrayRuntimeInner {
+    values: Mutex<TrayValuesState>,
+    update_queued: AtomicBool,
+    autostart_refresh_in_flight: AtomicBool,
+    autostart_gen: AtomicU64,
 }
 
 #[derive(Clone, Default)]
 pub struct TrayRuntimeState {
-    handles: Arc<Mutex<Option<TrayHandles>>>,
+    inner: Arc<TrayRuntimeInner>,
 }
 
 impl TrayRuntimeState {
@@ -55,81 +95,228 @@ impl TrayRuntimeState {
         Self::default()
     }
 
-    pub fn update_from_settings(&self, app: &AppHandle, settings: &AppSettings) {
-        let mut guard = match self.handles.lock() {
+    fn lock_values(&self) -> std::sync::MutexGuard<'_, TrayValuesState> {
+        match self.inner.values.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
+        }
+    }
+
+    fn schedule_apply(&self, app_opt: Option<AppHandle>) {
+        let Some(app) = app_opt else {
+            return;
         };
-        if let Some(ref mut h) = *guard {
-            h.values.locale = settings.locale.clone();
-            h.values.firewall_mode = settings.firewall_mode;
-            if settings.firewall_mode != FirewallMode::Paused {
-                h.values.last_active_mode = settings.firewall_mode;
+        if self
+            .inner
+            .update_queued
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let state = self.clone();
+        let app_for_closure = app.clone();
+        if app
+            .run_on_main_thread(move || {
+                state.apply_pending_on_main_thread(&app_for_closure);
+            })
+            .is_err()
+        {
+            self.inner.update_queued.store(false, Ordering::Release);
+        }
+    }
+
+    fn apply_pending_on_main_thread(&self, app: &AppHandle) {
+        // Clear before taking the snapshot so concurrent updates either coalesce or re-queue.
+        self.inner.update_queued.store(false, Ordering::Release);
+
+        let (prev_applied, desired, prev_tooltip, desired_tooltip) = {
+            let mut st = self.lock_values();
+            if !st.is_dirty() {
+                return;
             }
-            h.values.update_block_enabled = settings.windows_update_block_enabled;
-            h.values.taskbar_widget_enabled = settings.taskbar_widget_enabled;
-            h.values.autostart_enabled = app
-                .autolaunch()
-                .is_enabled()
-                .unwrap_or(settings.autostart_enabled);
-            apply_tray_labels(h);
+            let prev = st.applied.clone();
+            let desired = st.desired.clone();
+            let prev_tt = st.tooltip_applied.clone();
+            let desired_tt = st.tooltip_desired.clone();
+            st.applied = Some(desired.clone());
+            if desired_tt.is_some() {
+                st.tooltip_applied = desired_tt.clone();
+            }
+            (prev, desired, prev_tt, desired_tt)
+        };
+
+        MAIN_TRAY_HANDLES.with(|cell| {
+            if let Ok(borrow) = cell.try_borrow() {
+                if let Some(ref h) = *borrow {
+                    apply_tray_labels_diff(h, prev_applied.as_ref(), &desired);
+                }
+            }
+        });
+
+        if let Some(tt) = desired_tooltip {
+            if prev_tooltip.as_deref() != Some(tt.as_str()) {
+                if let Some(tray) = app.tray_by_id("main_tray") {
+                    let _ = tray.set_tooltip(Some(tt));
+                }
+            }
+        }
+
+        let (still_dirty, app_opt) = {
+            let st = self.lock_values();
+            let d = st.is_dirty();
+            (d, if d { st.app.clone() } else { None })
+        };
+        if still_dirty {
+            self.schedule_apply(app_opt);
+        }
+    }
+
+    pub fn clear_app_handle(&self) {
+        self.lock_values().app = None;
+    }
+
+    pub fn refresh_autostart_async(&self, app: &AppHandle) {
+        if self
+            .inner
+            .autostart_refresh_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let expected_gen = self.inner.autostart_gen.load(Ordering::Acquire);
+        let state = self.clone();
+        let app_clone = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let enabled = app_clone.autolaunch().is_enabled().unwrap_or(false);
+            state
+                .inner
+                .autostart_refresh_in_flight
+                .store(false, Ordering::Release);
+            if state.inner.autostart_gen.load(Ordering::Acquire) == expected_gen {
+                state.set_autostart_cached(&app_clone, enabled);
+            }
+        });
+    }
+
+    pub fn set_autostart_cached(&self, _app: &AppHandle, enabled: bool) {
+        self.inner.autostart_gen.fetch_add(1, Ordering::AcqRel);
+        let (dirty, app_opt) = {
+            let mut st = self.lock_values();
+            if st.desired.autostart_enabled == enabled {
+                return;
+            }
+            st.desired.autostart_enabled = enabled;
+            (st.is_dirty(), st.app.clone())
+        };
+        if dirty {
+            self.schedule_apply(app_opt);
+        }
+    }
+
+    pub fn update_locale_and_cached_autostart(
+        &self,
+        _app: &AppHandle,
+        locale: &str,
+        autostart_enabled: bool,
+    ) {
+        self.inner.autostart_gen.fetch_add(1, Ordering::AcqRel);
+        let (dirty, app_opt) = {
+            let mut st = self.lock_values();
+            st.desired.locale = locale.to_string();
+            st.desired.autostart_enabled = autostart_enabled;
+            (st.is_dirty(), st.app.clone())
+        };
+        if dirty {
+            self.schedule_apply(app_opt);
+        }
+    }
+
+    pub fn update_from_settings(&self, _app: &AppHandle, settings: &AppSettings) {
+        let (dirty, app_opt) = {
+            let mut st = self.lock_values();
+            st.desired.locale = settings.locale.clone();
+            st.desired.firewall_mode = settings.firewall_mode;
+            if settings.firewall_mode != FirewallMode::Paused {
+                st.desired.last_active_mode = settings.firewall_mode;
+            }
+            st.desired.update_block_enabled = settings.windows_update_block_enabled;
+            st.desired.taskbar_widget_enabled = settings.taskbar_widget_enabled;
+            (st.is_dirty(), st.app.clone())
+        };
+        if dirty {
+            self.schedule_apply(app_opt);
         }
     }
 
     pub fn update_mode(&self, _app: &AppHandle, mode: FirewallMode) {
-        let mut guard = match self.handles.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        if let Some(ref mut h) = *guard {
-            h.values.firewall_mode = mode;
+        let (dirty, app_opt) = {
+            let mut st = self.lock_values();
+            st.desired.firewall_mode = mode;
             if mode != FirewallMode::Paused {
-                h.values.last_active_mode = mode;
+                st.desired.last_active_mode = mode;
             }
-            apply_tray_labels(h);
+            (st.is_dirty(), st.app.clone())
+        };
+        if dirty {
+            self.schedule_apply(app_opt);
         }
     }
 
     pub fn update_update_block(&self, _app: &AppHandle, enabled: bool) {
-        let mut guard = match self.handles.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
+        let (dirty, app_opt) = {
+            let mut st = self.lock_values();
+            st.desired.update_block_enabled = enabled;
+            (st.is_dirty(), st.app.clone())
         };
-        if let Some(ref mut h) = *guard {
-            h.values.update_block_enabled = enabled;
-            apply_tray_labels(h);
+        if dirty {
+            self.schedule_apply(app_opt);
         }
     }
 
     pub fn update_taskbar_widget_enabled(&self, enabled: bool) {
-        let mut guard = match self.handles.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
+        let (dirty, app_opt) = {
+            let mut st = self.lock_values();
+            if st.desired.taskbar_widget_enabled == enabled {
+                return;
+            }
+            st.desired.taskbar_widget_enabled = enabled;
+            (st.is_dirty(), st.app.clone())
         };
-        if let Some(ref mut h) = *guard {
-            h.values.taskbar_widget_enabled = enabled;
-            apply_tray_labels(h);
+        if dirty {
+            self.schedule_apply(app_opt);
         }
     }
 
     pub fn update_locale_and_autostart(&self, app: &AppHandle, locale: &str) {
-        let mut guard = match self.handles.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
+        let (dirty, app_opt) = {
+            let mut st = self.lock_values();
+            st.desired.locale = locale.to_string();
+            (st.is_dirty(), st.app.clone())
         };
-        if let Some(ref mut h) = *guard {
-            h.values.locale = locale.to_string();
-            h.values.autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
-            apply_tray_labels(h);
+        if dirty {
+            self.schedule_apply(app_opt);
+        }
+        self.refresh_autostart_async(app);
+    }
+
+    pub fn update_tooltip(&self, _app: &AppHandle, tooltip: String) {
+        let (dirty, app_opt) = {
+            let mut st = self.lock_values();
+            if st.tooltip_desired.as_deref() == Some(tooltip.as_str()) {
+                return;
+            }
+            st.tooltip_desired = Some(tooltip);
+            (st.is_dirty(), st.app.clone())
+        };
+        if dirty {
+            self.schedule_apply(app_opt);
         }
     }
 
     fn current_values(&self) -> TrayMenuValues {
-        let guard = match self.handles.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        guard.as_ref().map(|h| h.values.clone()).unwrap_or_default()
+        self.lock_values().desired.clone()
     }
 
     pub fn current_mode_and_update_block(&self) -> (FirewallMode, bool) {
@@ -142,81 +329,118 @@ impl TrayRuntimeState {
     }
 }
 
-fn apply_tray_labels(h: &TrayHandles) {
-    let is_ar = h.values.locale == "ar";
-    let guard_on = h.values.firewall_mode == FirewallMode::WhitelistGuard;
-
-    let open_label = if is_ar { "فتح لوحة التحكم" } else { "Open Dashboard" };
-    let guard_label = match (is_ar, h.values.firewall_mode) {
+fn guard_label_for(is_ar: bool, mode: FirewallMode) -> &'static str {
+    match (is_ar, mode) {
         (true, FirewallMode::WhitelistGuard) => "الحظر الفوري مفعّل (اضغط للإيقاف المؤقت)",
         (true, FirewallMode::MonitorOnly) => "وضع المراقبة فقط (اضغط لتفعيل الحظر)",
         (true, FirewallMode::Paused) => "الحماية متوقفة مؤقتاً (اضغط لتفعيل الحظر)",
         (false, FirewallMode::WhitelistGuard) => "Whitelist Guard Active (Click to Pause)",
         (false, FirewallMode::MonitorOnly) => "Monitor Only (Click to Enable Guard)",
         (false, FirewallMode::Paused) => "Protection Paused (Click to Enable Guard)",
-    };
-    let update_label = if is_ar {
-        "حظر تحديثات ويندوز"
-    } else {
-        "Windows Update Block"
-    };
-    let taskbar_label = if is_ar {
-        "شريط سرعة الشبكة في شريط المهام"
-    } else {
-        "Taskbar Speed Widget"
-    };
-    let panic_label = if is_ar {
-        "استعادة الوضع الافتراضي (Panic Reset)"
-    } else {
-        "Panic Reset (Restore Default)"
-    };
-    let autostart_label = if is_ar {
-        "التشغيل التلقائي مع ويندوز"
-    } else {
-        "Autostart with Windows"
-    };
-    let quit_label = if is_ar {
-        "إغلاق الواجهة"
-    } else {
-        "Quit Dashboard"
-    };
+    }
+}
 
-    let _ = h.open_item.set_text(open_label);
-    let _ = h.guard_item.set_text(guard_label);
-    let _ = h.guard_item.set_checked(guard_on);
-    let _ = h.update_item.set_text(update_label);
-    let _ = h.update_item.set_checked(h.values.update_block_enabled);
-    let _ = h
-        .taskbar_widget_item
-        .set_text(taskbar_label);
-    let _ = h
-        .taskbar_widget_item
-        .set_checked(h.values.taskbar_widget_enabled);
-    let _ = h.panic_item.set_text(panic_label);
-    let _ = h.autostart_item.set_text(autostart_label);
-    let _ = h.autostart_item.set_checked(h.values.autostart_enabled);
-    let _ = h.quit_item.set_text(quit_label);
+fn apply_tray_labels_diff(h: &TrayHandles, prev: Option<&TrayMenuValues>, next: &TrayMenuValues) {
+    let is_ar = next.locale == "ar";
+    let guard_on = next.firewall_mode == FirewallMode::WhitelistGuard;
+
+    let locale_changed = prev.map(|p| p.locale != next.locale).unwrap_or(true);
+    let mode_changed = prev
+        .map(|p| p.firewall_mode != next.firewall_mode)
+        .unwrap_or(true);
+    let update_changed = prev
+        .map(|p| p.update_block_enabled != next.update_block_enabled)
+        .unwrap_or(true);
+    let widget_changed = prev
+        .map(|p| p.taskbar_widget_enabled != next.taskbar_widget_enabled)
+        .unwrap_or(true);
+    let autostart_changed = prev
+        .map(|p| p.autostart_enabled != next.autostart_enabled)
+        .unwrap_or(true);
+
+    if locale_changed {
+        let open_label = if is_ar { "فتح لوحة التحكم" } else { "Open Dashboard" };
+        let update_label = if is_ar {
+            "حظر تحديثات ويندوز"
+        } else {
+            "Windows Update Block"
+        };
+        let taskbar_label = if is_ar {
+            "شريط سرعة الشبكة في شريط المهام"
+        } else {
+            "Taskbar Speed Widget"
+        };
+        let panic_label = if is_ar {
+            "استعادة الوضع الافتراضي (Panic Reset)"
+        } else {
+            "Panic Reset (Restore Default)"
+        };
+        let autostart_label = if is_ar {
+            "التشغيل التلقائي مع ويندوز"
+        } else {
+            "Autostart with Windows"
+        };
+        let quit_label = if is_ar {
+            "إغلاق الواجهة"
+        } else {
+            "Quit Dashboard"
+        };
+
+        let _ = h.open_item.set_text(open_label);
+        let _ = h.update_item.set_text(update_label);
+        let _ = h.taskbar_widget_item.set_text(taskbar_label);
+        let _ = h.panic_item.set_text(panic_label);
+        let _ = h.autostart_item.set_text(autostart_label);
+        let _ = h.quit_item.set_text(quit_label);
+    }
+
+    if locale_changed || mode_changed {
+        let _ = h
+            .guard_item
+            .set_text(guard_label_for(is_ar, next.firewall_mode));
+    }
+    if mode_changed {
+        let _ = h.guard_item.set_checked(guard_on);
+    }
+    if update_changed {
+        let _ = h.update_item.set_checked(next.update_block_enabled);
+    }
+    if widget_changed {
+        let _ = h
+            .taskbar_widget_item
+            .set_checked(next.taskbar_widget_enabled);
+    }
+    if autostart_changed {
+        let _ = h.autostart_item.set_checked(next.autostart_enabled);
+    }
 }
 
 pub fn update_tooltip_status(app: &AppHandle, wfp_active: bool, filter_count: usize) {
-    if let Some(tray) = app.tray_by_id("main_tray") {
-        let text = if wfp_active {
-            format!("NetLock — WFP Active ({filter_count} filters)")
-        } else {
-            "NetLock — Service Disconnected / Standby".to_string()
-        };
-        let _ = tray.set_tooltip(Some(text));
+    let text = if wfp_active {
+        format!("NetLock — WFP Active ({filter_count} filters)")
+    } else {
+        "NetLock — Service Disconnected / Standby".to_string()
+    };
+    if let Some(tray_state) = app.try_state::<TrayRuntimeState>() {
+        tray_state.update_tooltip(app, text);
+    } else {
+        let app_c = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(tray) = app_c.tray_by_id("main_tray") {
+                let _ = tray.set_tooltip(Some(text));
+            }
+        });
     }
 }
 
 pub fn setup_tray(app: &tauri::App, tray_state: TrayRuntimeState) -> tauri::Result<()> {
-    let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
+    let initial_values = TrayMenuValues::default();
 
     let open_item = MenuItem::with_id(app, "open_dashboard", "فتح لوحة التحكم", true, None::<&str>)?;
     let guard_item = CheckMenuItem::with_id(
         app,
         "toggle_whitelist_guard",
-        "الحظر الفوري مفعّل (Whitelist Guard)",
+        guard_label_for(true, initial_values.firewall_mode),
         true,
         true,
         None::<&str>,
@@ -234,7 +458,7 @@ pub fn setup_tray(app: &tauri::App, tray_state: TrayRuntimeState) -> tauri::Resu
         "toggle_taskbar_widget",
         "شريط سرعة الشبكة في شريط المهام",
         true,
-        true,
+        false,
         None::<&str>,
     )?;
     let panic_item = MenuItem::with_id(
@@ -249,7 +473,7 @@ pub fn setup_tray(app: &tauri::App, tray_state: TrayRuntimeState) -> tauri::Resu
         "toggle_autostart",
         "التشغيل التلقائي مع ويندوز",
         true,
-        autostart_enabled,
+        false,
         None::<&str>,
     )?;
     let quit_item = MenuItem::with_id(app, "quit_app", "إغلاق الواجهة", true, None::<&str>)?;
@@ -274,31 +498,39 @@ pub fn setup_tray(app: &tauri::App, tray_state: TrayRuntimeState) -> tauri::Resu
         ],
     )?;
 
-    {
-        let mut guard = match tray_state.handles.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        *guard = Some(TrayHandles {
-            open_item,
-            guard_item,
-            update_item,
-            taskbar_widget_item,
-            panic_item,
-            autostart_item,
-            quit_item,
-            values: TrayMenuValues {
-                autostart_enabled,
-                ..TrayMenuValues::default()
-            },
-        });
+    MAIN_TRAY_HANDLES.with(|cell| {
+        if let Ok(mut b) = cell.try_borrow_mut() {
+            *b = Some(TrayHandles {
+                open_item,
+                guard_item,
+                update_item,
+                taskbar_widget_item,
+                panic_item,
+                autostart_item,
+                quit_item,
+            });
+        }
+    });
+
+    let (need_apply, app_opt) = {
+        let mut st = tray_state.lock_values();
+        st.app = Some(app.handle().clone());
+        st.applied = Some(initial_values);
+        st.tooltip_applied = Some(INITIAL_TOOLTIP.to_string());
+        if st.tooltip_desired.is_none() {
+            st.tooltip_desired = Some(INITIAL_TOOLTIP.to_string());
+        }
+        (st.is_dirty(), st.app.clone())
+    };
+    if need_apply {
+        tray_state.schedule_apply(app_opt);
     }
 
     let tray_state_menu = tray_state.clone();
     let mut builder = TrayIconBuilder::with_id("main_tray")
         .menu(&menu)
         .show_menu_on_left_click(false)
-        .tooltip("NetLock — Smart Windows Firewall & Traffic Guard")
+        .tooltip(INITIAL_TOOLTIP)
         .on_menu_event(move |app, event| match event.id.as_ref() {
             "open_dashboard" => {
                 crate::show_main_dashboard(app.clone());
@@ -347,14 +579,16 @@ pub fn setup_tray(app: &tauri::App, tray_state: TrayRuntimeState) -> tauri::Resu
                 });
             }
             "toggle_taskbar_widget" => {
-                let enabled = taskbar_widget::toggle_enabled_and_emit();
-                tray_state_menu.update_taskbar_widget_enabled(enabled);
+                let _ = taskbar_widget::toggle_enabled_and_emit();
             }
             "panic_reset" => {
                 let app_handle = app.clone();
                 let state_clone = tray_state_menu.clone();
                 tauri::async_runtime::spawn(async move {
-                    if ipc_client::send_rpc(IpcRequest::PanicReset, 20_000).await.is_ok() {
+                    if ipc_client::send_rpc(IpcRequest::PanicReset, 20_000)
+                        .await
+                        .is_ok()
+                    {
                         state_clone.update_mode(&app_handle, FirewallMode::WhitelistGuard);
                         state_clone.update_update_block(&app_handle, false);
                         let _ = app_handle.emit("netlock://tray-action", "panic_reset");
@@ -362,26 +596,47 @@ pub fn setup_tray(app: &tauri::App, tray_state: TrayRuntimeState) -> tauri::Resu
                 });
             }
             "toggle_autostart" => {
-                let launcher = app.autolaunch();
-                let currently_enabled = launcher.is_enabled().unwrap_or(false);
-                let res = if currently_enabled {
-                    launcher.disable()
-                } else {
-                    launcher.enable()
-                };
-                if let Err(err) = res {
-                    eprintln!("[NetLock tray] failed toggling Windows autostart: {err}");
-                }
-                let locale = tray_state_menu.current_values().locale;
-                tray_state_menu.update_locale_and_autostart(app, &locale);
-                let _ = app.emit("netlock://tray-action", "autostart");
+                let app_handle = app.clone();
+                let state_clone = tray_state_menu.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let launcher = app_handle.autolaunch();
+                    let currently_enabled = launcher.is_enabled().unwrap_or(false);
+                    let target = !currently_enabled;
+                    let res = if currently_enabled {
+                        launcher.disable()
+                    } else {
+                        launcher.enable()
+                    };
+                    if let Err(err) = &res {
+                        eprintln!("[NetLock tray] failed toggling Windows autostart: {err}");
+                    }
+                    let fallback = if res.is_ok() {
+                        target
+                    } else {
+                        currently_enabled
+                    };
+                    let current = launcher.is_enabled().unwrap_or(fallback);
+                    state_clone.set_autostart_cached(&app_handle, current);
+                    let _ = app_handle.emit("netlock://tray-action", "autostart");
+                });
             }
             "quit_app" => {
                 IS_QUITTING.store(true, Ordering::SeqCst);
-                taskbar_widget::shutdown();
-                shortcuts::shutdown();
-                let _ = app.remove_tray_by_id("main_tray");
-                app.exit(0);
+                let app_handle = app.clone();
+                let state_clone = tray_state_menu.clone();
+                // Run shutdown joins and exit off the event-listener callback so
+                // Tauri's global_event_listeners mutex is never held during teardown.
+                tauri::async_runtime::spawn_blocking(move || {
+                    taskbar_widget::shutdown();
+                    shortcuts::shutdown();
+                    state_clone.clear_app_handle();
+                    let app_exit = app_handle.clone();
+                    let _ = app_handle.run_on_main_thread(move || {
+                        clear_main_thread_handles();
+                        let _ = app_exit.remove_tray_by_id("main_tray");
+                        app_exit.exit(0);
+                    });
+                });
             }
             _ => {}
         })
@@ -401,5 +656,6 @@ pub fn setup_tray(app: &tauri::App, tray_state: TrayRuntimeState) -> tauri::Resu
     }
 
     builder.build(app)?;
+    tray_state.refresh_autostart_async(app.handle());
     Ok(())
 }

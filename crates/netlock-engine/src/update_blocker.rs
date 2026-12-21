@@ -1,5 +1,7 @@
 use std::collections::HashSet;
 use std::os::windows::process::CommandExt;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use netlock_domain::{
@@ -25,6 +27,8 @@ use crate::win_utils::{
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const NETSH_TIMEOUT: Duration = Duration::from_secs(10);
+const NETSH_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Target Windows Update & background delivery services controlled reversibly by NetLock.
 pub const WINDOWS_UPDATE_SERVICES: &[&str] = &[
@@ -66,17 +70,48 @@ fn netsh_exe_path() -> String {
     format!(r"{}\System32\netsh.exe", windows_root())
 }
 
-fn run_netsh_silent(args: &[String]) -> bool {
-    let exe = netsh_exe_path();
-    let mut cmd = std::process::Command::new(&exe);
-    cmd.args(args).creation_flags(CREATE_NO_WINDOW);
-    match cmd.output() {
-        Ok(out) => out.status.success(),
+fn run_netsh_with_timeout(exe: &str, args: &[String], timeout: Duration) -> bool {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
         Err(err) => {
-            warn!("{} {:?} failed: {err}", exe, args);
-            false
+            warn!("{exe} {:?} failed to spawn: {err}", args);
+            return false;
+        }
+    };
+
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                let elapsed = start.elapsed();
+                if elapsed >= timeout {
+                    warn!("{exe} {:?} timed out after {:?}; terminating", args, timeout);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep((timeout - elapsed).min(NETSH_POLL_INTERVAL));
+            }
+            Err(err) => {
+                warn!("{exe} {:?} wait failed: {err}; terminating", args);
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
         }
     }
+}
+
+fn run_netsh_silent(args: &[String]) -> bool {
+    let exe = netsh_exe_path();
+    run_netsh_with_timeout(&exe, args, NETSH_TIMEOUT)
 }
 
 fn apply_wu_firewall_rules() {

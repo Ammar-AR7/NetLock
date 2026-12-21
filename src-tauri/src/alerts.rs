@@ -1,9 +1,15 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use netlock_ipc::{AskToConnectPrompt, QuotaAlertPayload};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 const MAX_PENDING_ALERTS: usize = 40;
+
+static POPUP_WINDOW_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn popup_window_lock() -> &'static Mutex<()> {
+    POPUP_WINDOW_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct PendingAlertsSnapshot {
@@ -101,15 +107,25 @@ fn position_popup_bottom_right(app: &AppHandle, popup: &tauri::WebviewWindow, wi
     }
 }
 
+/// Synchronizes the `alert-popup` window with `snapshot`.
+/// Always run this on a blocking thread (never directly on a Tokio worker thread)
+/// because `primary_monitor()` and `WebviewWindowBuilder::build()` wait on the main thread.
 pub fn sync_alert_popup_window(
     app: &AppHandle,
     state: &PendingAlertsState,
-    snapshot: &PendingAlertsSnapshot,
+    _snapshot: &PendingAlertsSnapshot,
     focus: bool,
 ) -> Result<(), String> {
-    let _ = app.emit("netlock://alerts-updated", snapshot);
+    let _popup_guard = match popup_window_lock().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
 
-    let has_alerts = !snapshot.ask_prompts.is_empty() || !snapshot.quota_alerts.is_empty();
+    let fresh_snapshot = state.snapshot();
+    let _ = app.emit("netlock://alerts-updated", &fresh_snapshot);
+
+    let has_alerts =
+        !fresh_snapshot.ask_prompts.is_empty() || !fresh_snapshot.quota_alerts.is_empty();
     if !has_alerts {
         if let Some(popup) = app.get_webview_window("alert-popup") {
             let _ = popup.hide();
@@ -160,6 +176,8 @@ pub fn sync_alert_popup_window(
         let _ = popup.set_focus();
     }
 
+    drop(_popup_guard);
+
     // Re-emit a fresh snapshot once after webview mounts so newly spawned alert-popup windows always hydrate without stale state.
     let app_clone = app.clone();
     let state_clone = state.clone();
@@ -193,11 +211,23 @@ pub fn push_quota_alert_with_focus(
 }
 
 pub fn push_ask_to_connect(app: &AppHandle, state: &PendingAlertsState, prompt: AskToConnectPrompt) {
-    let _ = push_ask_to_connect_with_focus(app, state, prompt, false);
+    let _ = state.push_ask(prompt);
+    let app_c = app.clone();
+    let state_c = state.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let fresh = state_c.snapshot();
+        let _ = sync_alert_popup_window(&app_c, &state_c, &fresh, false);
+    });
 }
 
 pub fn push_quota_alert(app: &AppHandle, state: &PendingAlertsState, alert: QuotaAlertPayload) {
-    let _ = push_quota_alert_with_focus(app, state, alert, false);
+    let _ = state.push_quota(alert);
+    let app_c = app.clone();
+    let state_c = state.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let fresh = state_c.snapshot();
+        let _ = sync_alert_popup_window(&app_c, &state_c, &fresh, false);
+    });
 }
 
 #[cfg(test)]

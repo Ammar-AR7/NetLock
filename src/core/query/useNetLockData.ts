@@ -10,7 +10,6 @@ import {
   listenIpcEvents,
   listenSnapshotSync,
   listenTrayActions,
-  syncTrayPreferences,
 } from '../ipc/client';
 import { useTelemetryStore } from '../store/useTelemetryStore';
 import { useUIStore } from '../store/useUIStore';
@@ -307,12 +306,7 @@ export function useActivityLogsQuery(connected: boolean, eventKind: ActivityEven
 
 export function useLiveTelemetrySync(): void {
   const queryClient = useQueryClient();
-  const language = useUIStore((s) => s.language);
   const pushTick = useTelemetryStore((s) => s.pushTick);
-
-  useEffect(() => {
-    void syncTrayPreferences({ locale: language });
-  }, [language]);
 
   useEffect(() => {
     let active = true;
@@ -411,15 +405,20 @@ export function useLiveTelemetrySync(): void {
           }
           case 'settings_changed': {
             const nextSettings = ev.data;
+            const currentLocale = useUIStore.getState().language;
             queryClient.setQueryData<SystemSnapshot | null | undefined>(
               QUERY_KEYS.snapshot,
-              (prev) => (prev ? { ...prev, settings: nextSettings } : prev)
+              (prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      settings: {
+                        ...nextSettings,
+                        locale: currentLocale,
+                      },
+                    }
+                  : prev
             );
-            void syncTrayPreferences({
-              locale: useUIStore.getState().language,
-              firewallMode: nextSettings.firewall_mode,
-              windowsUpdateBlockEnabled: nextSettings.windows_update_block_enabled,
-            });
             break;
           }
           case 'activity_logged': {
@@ -463,7 +462,6 @@ export function useLiveTelemetrySync(): void {
 
 export function useNetLockMutations() {
   const queryClient = useQueryClient();
-  const language = useUIStore((s) => s.language);
 
   const refreshAll = () => {
     void queryClient.invalidateQueries({ queryKey: QUERY_KEYS.snapshot });
@@ -495,11 +493,6 @@ export function useNetLockMutations() {
               }
             : prev
       );
-      void syncTrayPreferences({
-        locale: language,
-        firewallMode: res.data.firewall_mode,
-        windowsUpdateBlockEnabled: res.data.windows_update_block_enabled,
-      });
       refreshAll();
     },
   });
@@ -508,12 +501,10 @@ export function useNetLockMutations() {
     mutationFn: (enabled: boolean) =>
       invokeIpc({ method: 'set_update_block', params: { enabled } }, 'update_block_result'),
     onSuccess: (res) => {
-      let currentFirewallMode: FirewallMode | undefined;
       queryClient.setQueryData<SystemSnapshot | null | undefined>(
         QUERY_KEYS.snapshot,
         (prev) => {
           if (!prev) return prev;
-          currentFirewallMode = prev.settings.firewall_mode;
           const nextWfpActive =
             res.data.enabled && res.data.wfp_rules_active
               ? true
@@ -532,11 +523,6 @@ export function useNetLockMutations() {
           };
         }
       );
-      void syncTrayPreferences({
-        locale: language,
-        firewallMode: currentFirewallMode,
-        windowsUpdateBlockEnabled: res.data.enabled,
-      });
       refreshAll();
     },
   });
@@ -565,11 +551,6 @@ export function useNetLockMutations() {
               }
             : prev
       );
-      void syncTrayPreferences({
-        locale: language,
-        firewallMode: res.data.firewall_mode,
-        windowsUpdateBlockEnabled: res.data.windows_update_block_enabled,
-      });
       refreshAll();
     },
   });
@@ -597,11 +578,6 @@ export function useNetLockMutations() {
               }
             : prev
       );
-      void syncTrayPreferences({
-        locale: language,
-        firewallMode: res.data.firewall_mode,
-        windowsUpdateBlockEnabled: res.data.windows_update_restored.enabled,
-      });
       refreshAll();
     },
   });
@@ -662,14 +638,19 @@ export function useNetLockMutations() {
     mutationFn: (settings: AppSettings) =>
       invokeIpc({ method: 'update_settings', params: { settings } }, 'settings'),
     onSuccess: (res) => {
-      void syncTrayPreferences({
-        locale: res.data.locale,
-        firewallMode: res.data.firewall_mode,
-        windowsUpdateBlockEnabled: res.data.windows_update_block_enabled,
-      });
+      const currentLocale = useUIStore.getState().language;
       queryClient.setQueryData<SystemSnapshot | null | undefined>(
         QUERY_KEYS.snapshot,
-        (prev) => (prev ? { ...prev, settings: res.data } : prev)
+        (prev) =>
+          prev
+            ? {
+                ...prev,
+                settings: {
+                  ...res.data,
+                  locale: currentLocale,
+                },
+              }
+            : prev
       );
     },
   });

@@ -5,7 +5,7 @@
   <p>جدار حماية ذكي لويندوز، وحارس استهلاك الشبكة وإدارة التبعيات بالوقت الحقيقي</p>
 
   <p>
-    <a href="https://github.com/Ammar-AR7/NetLock/releases/tag/v2.0.1"><img src="https://img.shields.io/badge/Release-v2.0.1-10B981?style=for-the-badge" alt="Release v2.0.1" /></a>
+    <a href="https://github.com/Ammar-AR7/NetLock/releases/tag/v2.0.2"><img src="https://img.shields.io/badge/Release-v2.0.2-10B981?style=for-the-badge" alt="Release v2.0.2" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0EA5E9?style=for-the-badge" alt="Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/Engine-Rust%20%2B%20WFP%20%2B%20ETW%20%2B%20WinDivert-F97316?style=for-the-badge" alt="Rust WFP ETW WinDivert" />
     <img src="https://img.shields.io/badge/UI-Tauri%20v2%20%2B%20React%20%2B%20TypeScript-6366F1?style=for-the-badge" alt="Tauri v2 React" />
@@ -13,7 +13,7 @@
   </p>
 
   <p>
-    <a href="#-download--quick-start">Download v2.0.1</a> •
+    <a href="#-download--quick-start">Download v2.0.2</a> •
     <a href="#-key-features">Features</a> •
     <a href="#-how-to-use">How to Use</a> •
     <a href="DOCUMENTATION.md">Full Docs</a> •
@@ -38,7 +38,13 @@ Most desktop firewalls either overwhelm you with raw socket tables, break when a
 
 ---
 
-## ✨ What's New in v2.0.1
+## ✨ What's New in v2.0.2
+
+- **Zero-Hang Responsiveness & Deadlock Fixes**
+  - Fixed the **«Not Responding»** deadlocks triggered especially when toggling the taskbar speed widget or changing settings/hotkeys: tray handles are now updated strictly on the main thread with coalesced fire-and-forget diffs and async cached autostart; hotkey and widget shutdowns no longer wait on blocked UI calls; `wnd_proc` re-entrancy safety and lock ordering are hardened across the native Win32 widget and alert popup.
+  - Eliminated redundant frontend tray/widget sync bursts and bounded background engine waits (`netsh.exe`, `WinDivert` shutdown, and offline-safe `WinVerifyTrust` revocation checks).
+
+## ✨ Highlights from v2.0.1
 
 - **Taskbar Widget Polish (Optional + Auto-Hide & Z-Order Fix)**
   - The Win32 taskbar traffic widget is now **optional (disabled by default)** — enable it anytime from **Settings** or the **System Tray**.
@@ -80,7 +86,7 @@ Most desktop firewalls either overwhelm you with raw socket tables, break when a
 
 ## 📥 Download & Quick Start
 
-1. Download **`NetLock_Setup.exe`** (`NetLock_2.0.1_x64-setup.exe`) from the [**v2.0.1 Release Page**](https://github.com/Ammar-AR7/NetLock/releases/tag/v2.0.1).
+1. Download **`NetLock_Setup.exe`** (`NetLock_2.0.2_x64-setup.exe`) from the [**v2.0.2 Release Page**](https://github.com/Ammar-AR7/NetLock/releases/tag/v2.0.2).
 2. Run the installer (UAC Administrator prompt required once to register and start `NetLockService` + `WinDivert` driver cleanly).
 3. Launch **NetLock** from the Start Menu or System Tray.
 
@@ -146,7 +152,9 @@ npx tauri build --ignore-version-mismatches -- --target-dir target-stage
 
 **NetLock** هو جدار حماية ذكي ومتكامل لنظام ويندوز (10/11 64-bit) مبني بلغة **Rust** و **Tauri v2 + React**؛ يتيح لك التحكم الكامل في وصول التطبيقات للإنترنت، ومراقبة الاستهلاك اللحظي والتاريخي، وتحديد سرعة التحميل والرفع لكل برنامج بدقة عالية:
 
-* **جديد الإصدار v2.0.1:**
+* **جديد الإصدار v2.0.2:**
+  * **إصلاح جذري لتجمّد الواجهة (`Not Responding`):** معالجة أسباب التعليق والأقفال المتبادلة (خصوصاً عند تشغيل أو إيقاف مؤشر سرعة النت في شريط المهام)، وعزل تحديثات قائمة النظام والويدجت والاختصارات لتعمل بسلاسة دون حجب الواجهة، مع تقليل التحديثات المكرّرة وإضافة مهل أمان لأوامر المحرك بالخلفية.
+* **مزايا الإصدار v2.0.1:**
   * **مراقب السرعة على شريط المهام أصبح اختيارياً وثابتاً 100%:** يُعطل افتراضياً (يمكن تفعيله من الإعدادات أو أيقونة النظام)، ويختفي فوراً مع الإخفاء التلقائي لشريط المهام في ويندوز 10/11، ويبقى ثابتاً فوق الشريط عند النقر أو تكبير النوافذ عبر خطافات `WinEvent` فورية.
 * **مزايا الإصدار v2.0.0:**
   * **تحميل كسول ومحرك أخف بكثير:** تقسيم صفحات الواجهة برمجياً (`React.lazy`)، وجلب خفيف عند التشغيل (`get_snapshot_lite`)، وتحميل الأيقونات عند الظهور فقط، مع عزل تحديثات السرعة لمنع إعادة رسم الواجهة كل ثانية.
