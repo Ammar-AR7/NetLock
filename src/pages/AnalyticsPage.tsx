@@ -862,7 +862,7 @@ export const AnalyticsPage: React.FC = () => {
         </div>
       </Card>
 
-      <UsageCalendarView buckets={summaryQuery.data?.buckets ?? []} />
+      <UsageCalendarView connected={connected} />
       <DroppedPacketsPanel connected={connected} />
 
       <ConfirmModal
