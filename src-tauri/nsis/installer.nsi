@@ -752,10 +752,22 @@ Function .onInstSuccess
   ; GUI installer has a toggle for the user to (re)start the app
   ${If} $PassiveMode = 1
   ${OrIf} ${Silent}
+    ClearErrors
     ${GetOptions} $CMDLINE "/R" $R0
     ${IfNot} ${Errors}
-      ${GetOptions} $CMDLINE "/ARGS" $R0
-      nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "$R0"
+      StrCpy $R1 ""
+      ClearErrors
+      ${GetOptions} $CMDLINE "/ARGS" $R1
+      ${If} ${Errors}
+        StrCpy $R1 ""
+      ${EndIf}
+      ; Give the old process/mutex a brief moment to fully exit before relaunching
+      Sleep 500
+      ClearErrors
+      nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "$R1"
+      ${If} ${Errors}
+        Exec '"$INSTDIR\${MAINBINARYNAME}.exe" $R1'
+      ${EndIf}
     ${EndIf}
   ${EndIf}
 FunctionEnd
