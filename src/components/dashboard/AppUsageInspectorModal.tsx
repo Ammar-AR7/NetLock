@@ -1,5 +1,4 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { useShallow } from 'zustand/react/shallow';
 import { ArrowDown, ArrowUp, Clock, Cpu, HardDrive, X } from 'lucide-react';
 import { HistoricalUsageChart } from '@/components/charts/TrafficCharts';
 import { Badge } from '@/components/ui/Badge';
@@ -84,33 +83,41 @@ export const AppUsageInspectorModal: React.FC<AppUsageInspectorModalProps> = ({
 
   const familyExes = family?.executables ?? EMPTY_EXES;
 
-  // Narrow selector strictly for this family's executables (never subscribes to the full apps array).
-  const liveEntries = useTelemetryStore(
-    useShallow((s) =>
-      familyExes.map((exe) => {
-        const st = selectAppTrafficStats(s, exe.id, exe.exe_path.trim().toLowerCase());
-        return {
-          id: exe.id,
-          dlBps: st?.download_bps ?? 0,
-          ulBps: st?.upload_bps ?? 0,
-          dlTotal: st?.download_bytes_total ?? 0,
-          ulTotal: st?.upload_bytes_total ?? 0,
-          blockedAttemptBytes: st?.blocked_attempt_bytes ?? 0,
-        };
-      })
-    )
-  );
+  // Stable selector keyed on primitives — avoids React error #185 (infinite loop from useShallow over .map() object literals).
+  const liveSignature = useTelemetryStore((s) => {
+    if (familyExes.length === 0) return '';
+    let out = '';
+    for (const exe of familyExes) {
+      const st = selectAppTrafficStats(s, exe.id, exe.exe_path.trim().toLowerCase());
+      if (st) {
+        out += `${exe.id}:${st.download_bps},${st.upload_bps},${st.download_bytes_total},${st.upload_bytes_total},${st.blocked_attempt_bytes ?? 0}|`;
+      }
+    }
+    return out;
+  });
 
   const liveByExeId = useMemo(() => {
     const map = new Map<
       string,
       { dlBps: number; ulBps: number; dlTotal: number; ulTotal: number; blockedAttemptBytes: number }
     >();
-    for (const row of liveEntries) {
-      map.set(row.id, row);
+    if (!liveSignature) return map;
+    for (const part of liveSignature.split('|')) {
+      if (!part) continue;
+      const sep = part.indexOf(':');
+      if (sep <= 0) continue;
+      const id = part.slice(0, sep);
+      const nums = part.slice(sep + 1).split(',');
+      map.set(id, {
+        dlBps: Number(nums[0]) || 0,
+        ulBps: Number(nums[1]) || 0,
+        dlTotal: Number(nums[2]) || 0,
+        ulTotal: Number(nums[3]) || 0,
+        blockedAttemptBytes: Number(nums[4]) || 0,
+      });
     }
     return map;
-  }, [liveEntries]);
+  }, [liveSignature]);
 
   const resolved = useMemo(
     () => resolveTimeRangeWindow(timeRange, language, nowMs),

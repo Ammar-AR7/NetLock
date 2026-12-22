@@ -2,9 +2,10 @@ use chrono::{DateTime, Utc};
 pub use netlock_domain as domain;
 use netlock_domain::{
     ActiveNetworkInfo, ActivityEventKind, ActivityLogEntry, AppFamily, AppSettings,
-    AppTrafficStats, AskToConnectDecision, CoreGuardrail, EngineStatus, FirewallMode,
-    HistoryGranularity, NetworkProfile, QuotaAction, QuotaDecision, QuotaPeriod, RuleAction,
-    SpeedLimitRule, TrafficHistoryBucket, UsageSummaryPayload, WindowsUpdateBlockReport,
+    AppTrafficStats, AskToConnectDecision, CoreGuardrail, CustomRule, DroppedPacketEvent,
+    EngineStatus, FirewallMode, HistoryGranularity, NetworkProfile, PublisherAutoRule,
+    QuotaAction, QuotaDecision, QuotaPeriod, RuleAction, SpeedLimitRule, TimedAllowEntry,
+    TrafficHistoryBucket, UsageSummaryPayload, WindowsUpdateBlockReport,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -126,6 +127,41 @@ pub enum IpcRequest {
     },
     GetGuardrails,
     GetServiceStatus,
+    SetTemporaryAllow {
+        target: SpeedLimitTarget,
+        duration_secs: u64,
+    },
+    ClearTemporaryAllow {
+        target: SpeedLimitTarget,
+    },
+    ListTimedAllows,
+    ListCustomRules,
+    UpsertCustomRule {
+        rule: CustomRule,
+    },
+    DeleteCustomRule {
+        rule_id: String,
+    },
+    ListAutoRules,
+    UpsertAutoRule {
+        rule: PublisherAutoRule,
+    },
+    DeleteAutoRule {
+        rule_id: String,
+    },
+    GetDroppedPackets {
+        #[serde(default)]
+        exclude_inbound: bool,
+        #[serde(default)]
+        limit: usize,
+    },
+    ClearDroppedPackets,
+    ExportConfig,
+    ImportConfig {
+        bundle_json: String,
+        #[serde(default)]
+        dry_run: bool,
+    },
 }
 
 /// Standardized IPC error returned inside failed `IpcServerMessage::Response` frames.
@@ -236,6 +272,26 @@ pub enum IpcResponse {
     Settings(AppSettings),
     Guardrails(Vec<CoreGuardrail>),
     EngineStatus(EngineStatus),
+    TimedAllows(Vec<TimedAllowEntry>),
+    CustomRules(Vec<CustomRule>),
+    CustomRule(CustomRule),
+    AutoRules(Vec<PublisherAutoRule>),
+    AutoRule(PublisherAutoRule),
+    DroppedPackets(Vec<DroppedPacketEvent>),
+    ConfigExport(String),
+    ConfigImportResult(ConfigImportReport),
+}
+
+/// Summary returned when previewing (`dry_run: true`) or applying a JSON backup import.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ConfigImportReport {
+    pub dry_run: bool,
+    pub rules_added_or_updated: usize,
+    pub profiles_added_or_updated: usize,
+    pub custom_rules_count: usize,
+    pub auto_rules_count: usize,
+    pub settings_updated: bool,
+    pub summary: String,
 }
 
 fn default_prompt_reason() -> String {
