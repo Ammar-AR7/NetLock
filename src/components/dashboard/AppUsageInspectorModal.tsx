@@ -169,6 +169,15 @@ export const AppUsageInspectorModal: React.FC<AppUsageInspectorModalProps> = ({
       .sort((a, b) => b.dlBytes + b.ulBytes - (a.dlBytes + a.ulBytes));
   }, [family, selectedExeId, periodByExeId, liveByExeId, resolved.isLive]);
 
+  const filteredExeRows = useMemo(() => {
+    const q = exeSearch.trim().toLowerCase();
+    if (!q) return exeRows;
+    return exeRows.filter(
+      ({ exe }) =>
+        exe.name.toLowerCase().includes(q) || exe.exe_path.toLowerCase().includes(q)
+    );
+  }, [exeRows, exeSearch]);
+
   if (!family) return null;
 
   let totalDl = 0;
@@ -204,15 +213,6 @@ export const AppUsageInspectorModal: React.FC<AppUsageInspectorModalProps> = ({
       ? (family.executables.find((e) => e.id === selectedExeId)?.name ?? null)
       : null;
   const iconSrc = formatIconSrc(modalIconB64);
-
-  const filteredExeRows = useMemo(() => {
-    const q = exeSearch.trim().toLowerCase();
-    if (!q) return exeRows;
-    return exeRows.filter(
-      ({ exe }) =>
-        exe.name.toLowerCase().includes(q) || exe.exe_path.toLowerCase().includes(q)
-    );
-  }, [exeRows, exeSearch]);
 
   return (
     <div
