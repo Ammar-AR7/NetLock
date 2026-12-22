@@ -20,6 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
+import { AdvancedRulesSection } from '@/components/settings/AdvancedRulesSection';
 import { Badge } from '@/components/ui/Badge';
 import { NetLockLogo } from '@/components/brand/NetLockLogo';
 import { Button } from '@/components/ui/Button';
@@ -249,7 +250,7 @@ export const SettingsPage: React.FC = () => {
   const snapshotQuery = useSnapshotQuery(connected);
   const { updateSettings } = useNetLockMutations();
 
-  const [appVersion, setAppVersion] = useState('2.0.2');
+  const [appVersion, setAppVersion] = useState('2.1.0');
   const [hexInput, setHexInput] = useState(ui.customColors.primaryAccent);
   const [colorSaved, setColorSaved] = useState(false);
   const [svcFeedback, setSvcFeedback] = useState<string | null>(null);
@@ -882,6 +883,152 @@ export const SettingsPage: React.FC = () => {
           <p className="text-[11px] text-[var(--muted-text)]">{t.taskbarWidgetHint}</p>
         </div>
 
+        {/* Phase 1 & 3: Taskbar Widget Formatting & Safe User-Mode CPU/RAM */}
+        {snapshotQuery.data?.settings && (
+          <div className="pt-2 border-t border-[var(--surface-border)] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
+            <label className="flex items-center justify-between gap-2 rounded-xl border border-[var(--surface-border)] bg-slate-500/5 px-3 py-2">
+              <span className="font-semibold">{language === 'ar' ? 'وحدة السرعة' : 'Speed Unit'}</span>
+              <select
+                className="rounded-lg border border-[var(--surface-border)] bg-[var(--surface-card)] px-2 py-1 text-xs"
+                value={snapshotQuery.data.settings.taskbar_widget_speed_unit ?? 'bytes'}
+                onChange={(e) =>
+                  updateSettings.mutate({
+                    ...snapshotQuery.data!.settings,
+                    taskbar_widget_speed_unit: e.target.value as 'bytes' | 'bits',
+                  })
+                }
+              >
+                <option value="bytes">KB/s (Bytes)</option>
+                <option value="bits">Kb/s (Bits)</option>
+              </select>
+            </label>
+            <label className="flex items-center justify-between gap-2 rounded-xl border border-[var(--surface-border)] bg-slate-500/5 px-3 py-2">
+              <span className="font-semibold">{language === 'ar' ? 'تثبيت الوحدة' : 'Unit Scale'}</span>
+              <select
+                className="rounded-lg border border-[var(--surface-border)] bg-[var(--surface-card)] px-2 py-1 text-xs"
+                value={snapshotQuery.data.settings.taskbar_widget_unit_mode ?? 'auto'}
+                onChange={(e) =>
+                  updateSettings.mutate({
+                    ...snapshotQuery.data!.settings,
+                    taskbar_widget_unit_mode: e.target.value as 'auto' | 'kb' | 'mb',
+                  })
+                }
+              >
+                <option value="auto">{language === 'ar' ? 'تلقائي' : 'Auto'}</option>
+                <option value="kb">KB / Kb</option>
+                <option value="mb">MB / Mb</option>
+              </select>
+            </label>
+            <label className="flex items-center justify-between gap-2 rounded-xl border border-[var(--surface-border)] bg-slate-500/5 px-3 py-2">
+              <span className="font-semibold">{language === 'ar' ? 'التخطيط' : 'Layout'}</span>
+              <select
+                className="rounded-lg border border-[var(--surface-border)] bg-[var(--surface-card)] px-2 py-1 text-xs"
+                value={snapshotQuery.data.settings.taskbar_widget_layout ?? 'horizontal'}
+                onChange={(e) =>
+                  updateSettings.mutate({
+                    ...snapshotQuery.data!.settings,
+                    taskbar_widget_layout: e.target.value as 'horizontal' | 'vertical',
+                  })
+                }
+              >
+                <option value="horizontal">{language === 'ar' ? 'أفقي' : 'Horizontal'}</option>
+                <option value="vertical">{language === 'ar' ? 'عمودي' : 'Vertical'}</option>
+              </select>
+            </label>
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--surface-border)] bg-slate-500/5 px-3 py-2">
+              <span className="font-semibold">{language === 'ar' ? 'عرض رقم ثابت' : 'Fixed Width'}</span>
+              <Switch
+                checked={snapshotQuery.data.settings.taskbar_widget_fixed_width ?? true}
+                activeColor="var(--primary-color)"
+                onChange={(next) =>
+                  updateSettings.mutate({
+                    ...snapshotQuery.data!.settings,
+                    taskbar_widget_fixed_width: next,
+                  })
+                }
+              />
+            </div>
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--surface-border)] bg-slate-500/5 px-3 py-2">
+              <span className="font-semibold">{language === 'ar' ? 'إظهار المعالج (CPU%)' : 'Show CPU %'}</span>
+              <Switch
+                checked={snapshotQuery.data.settings.taskbar_widget_show_cpu ?? false}
+                activeColor="var(--primary-color)"
+                onChange={(next) =>
+                  updateSettings.mutate({
+                    ...snapshotQuery.data!.settings,
+                    taskbar_widget_show_cpu: next,
+                  })
+                }
+              />
+            </div>
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--surface-border)] bg-slate-500/5 px-3 py-2">
+              <span className="font-semibold">{language === 'ar' ? 'إظهار الذاكرة (RAM%)' : 'Show RAM %'}</span>
+              <Switch
+                checked={snapshotQuery.data.settings.taskbar_widget_show_ram ?? false}
+                activeColor="var(--primary-color)"
+                onChange={(next) =>
+                  updateSettings.mutate({
+                    ...snapshotQuery.data!.settings,
+                    taskbar_widget_show_ram: next,
+                  })
+                }
+              />
+            </div>
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--surface-border)] bg-slate-500/5 px-3 py-2">
+              <span className="font-semibold">{language === 'ar' ? 'شريط بياني مصغّر' : 'Mini Sparkline'}</span>
+              <Switch
+                checked={snapshotQuery.data.settings.taskbar_widget_show_sparkline ?? false}
+                activeColor="var(--primary-color)"
+                onChange={(next) =>
+                  updateSettings.mutate({
+                    ...snapshotQuery.data!.settings,
+                    taskbar_widget_show_sparkline: next,
+                  })
+                }
+              />
+            </div>
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--surface-border)] bg-slate-500/5 px-3 py-2">
+              <span className="font-semibold">{language === 'ar' ? 'دعم الشاشات المتعددة' : 'Multi-Monitor'}</span>
+              <Switch
+                checked={snapshotQuery.data.settings.taskbar_widget_multi_monitor ?? false}
+                activeColor="var(--primary-color)"
+                onChange={(next) =>
+                  updateSettings.mutate({
+                    ...snapshotQuery.data!.settings,
+                    taskbar_widget_multi_monitor: next,
+                  })
+                }
+              />
+            </div>
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--surface-border)] bg-slate-500/5 px-3 py-2">
+              <span className="font-semibold">{language === 'ar' ? 'نافذة عائمة' : 'Floating Mode'}</span>
+              <Switch
+                checked={snapshotQuery.data.settings.taskbar_widget_floating_mode ?? false}
+                activeColor="var(--primary-color)"
+                onChange={(next) =>
+                  updateSettings.mutate({
+                    ...snapshotQuery.data!.settings,
+                    taskbar_widget_floating_mode: next,
+                  })
+                }
+              />
+            </div>
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--surface-border)] bg-slate-500/5 px-3 py-2">
+              <span className="font-semibold">{language === 'ar' ? 'نقر شفاف (Click-Through)' : 'Click-Through'}</span>
+              <Switch
+                checked={snapshotQuery.data.settings.taskbar_widget_click_through ?? false}
+                activeColor="var(--primary-color)"
+                onChange={(next) =>
+                  updateSettings.mutate({
+                    ...snapshotQuery.data!.settings,
+                    taskbar_widget_click_through: next,
+                  })
+                }
+              />
+            </div>
+          </div>
+        )}
+
         <div className="pt-2 border-t border-[var(--surface-border)] flex flex-wrap items-center justify-between gap-3 rounded-xl text-xs">
           <div className="flex items-start gap-2.5 min-w-0 flex-1">
             <div className="w-8 h-8 rounded-xl bg-emerald-500/15 text-emerald-500 flex items-center justify-center shrink-0">
@@ -1321,6 +1468,14 @@ export const SettingsPage: React.FC = () => {
           void handleServiceAction('full_uninstall_app').finally(() =>
             setFullUninstallOpen(false)
           );
+        }}
+      />
+
+      <AdvancedRulesSection
+        connected={connected}
+        settings={snapshotQuery.data?.settings}
+        onUpdateSettings={(next) => {
+          updateSettings.mutate(next);
         }}
       />
 

@@ -951,16 +951,34 @@ const FamilyGroupRows: React.FC<FamilyGroupRowsProps> = React.memo(
 
           <td className="py-3 px-3">
             <div className="inline-flex items-center gap-2.5">
-              <Switch
-                checked={fam.action === 'allow'}
-                disabled={busy}
-                activeColor="#10B981"
-                ariaLabel={`${fam.name} ${fam.action}`}
-                onChange={(allow) => onSetFamilyRule(fam.id, allow ? 'allow' : 'block')}
-              />
-              <Badge variant={fam.action === 'allow' ? 'success' : 'danger'}>
-                {fam.action === 'allow' ? t.allow : t.block}
-              </Badge>
+              {fam.action === 'allow' && fam.executables.some((e) => e.is_system_critical) ? (
+                <>
+                  <Switch
+                    checked={true}
+                    disabled={true}
+                    activeColor="#10B981"
+                    ariaLabel={`${fam.name} protected`}
+                    onChange={() => {}}
+                  />
+                  <Badge variant="info">
+                    <ShieldCheck className="w-3 h-3" />
+                    {t.systemGroupBadge}
+                  </Badge>
+                </>
+              ) : (
+                <>
+                  <Switch
+                    checked={fam.action === 'allow'}
+                    disabled={busy}
+                    activeColor="#10B981"
+                    ariaLabel={`${fam.name} ${fam.action}`}
+                    onChange={(allow) => onSetFamilyRule(fam.id, allow ? 'allow' : 'block')}
+                  />
+                  <Badge variant={fam.action === 'allow' ? 'success' : 'danger'}>
+                    {fam.action === 'allow' ? t.allow : t.block}
+                  </Badge>
+                </>
+              )}
             </div>
           </td>
 

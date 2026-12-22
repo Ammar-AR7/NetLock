@@ -8,22 +8,23 @@ use netlock_data::SqliteStore;
 use netlock_domain::{
     ActiveNetworkInfo, ActivityEventKind, ActivityLogEntry, AppDiscovery, AppExecutable,
     AppFamily, AppGroupingReason, AppSettings, AppTrafficStats, AskToConnectDecision,
-    CoreGuardrail, DEFAULT_UNKNOWN_NETWORK_PROFILE_ID, DiscoverySource, DomainError, DomainResult,
-    EngineStatus, FirewallEngine, FirewallMode, HistoryGranularity, NetworkProfile, ProcessRole,
+    AutoRuleMatchKind, CoreGuardrail, CustomRule, DEFAULT_UNKNOWN_NETWORK_PROFILE_ID,
+    DiscoverySource, DomainError, DomainResult, EngineStatus, FirewallEngine,
+    FirewallMode, HistoryGranularity, NetworkProfile, ProcessRole, PublisherAutoRule,
     QuotaDecision, RuleAction, RuleRepository, SettingsRepository, SpeedLimitRule, SpeedLimiter,
-    TrafficHistoryBucket, TrafficMonitor, TrafficPriority, TrafficRepository, UpdateBlocker,
-    UpdateSnapshotRepository, WindowsUpdateBlockReport, normalize_windows_path, parent_folder,
-    stable_app_id, stable_family_id,
+    TimedAllowEntry, TrafficHistoryBucket, TrafficMonitor, TrafficPriority, TrafficRepository,
+    UpdateBlocker, UpdateSnapshotRepository, WindowsUpdateBlockReport, normalize_windows_path,
+    parent_folder, stable_app_id, stable_family_id,
 };
 use netlock_engine::{
-    OutboundAttemptEvent, WINDOWS_SYSTEM_FAMILY_ID, compute_scoped_runtimes_for_families,
-    is_virtual_adapter, pick_primary_adapter, resolve_profile_for_adapter,
-    snapshot_running_processes,
+    DroppedPacketStore, OutboundAttemptEvent, WINDOWS_SYSTEM_FAMILY_ID,
+    compute_scoped_runtimes_for_families, is_virtual_adapter, pick_primary_adapter,
+    resolve_profile_for_adapter, snapshot_running_processes,
 };
 use netlock_ipc::{
-    AppIconEntry, AskToConnectPrompt, FirewallStatePayload, IpcError, IpcEvent, IpcRequest,
-    IpcResponse, PROTOCOL_VERSION, PanicResetReport, QuotaAlertPayload, SpeedLimitTarget,
-    SystemSnapshot, TrafficSnapshot,
+    AppIconEntry, AskToConnectPrompt, ConfigImportReport, FirewallStatePayload, IpcError,
+    IpcEvent, IpcRequest, IpcResponse, PROTOCOL_VERSION, PanicResetReport, QuotaAlertPayload,
+    SpeedLimitTarget, SystemSnapshot, TrafficSnapshot,
 };
 use parking_lot::Mutex;
 use tokio::sync::broadcast;
@@ -69,6 +70,7 @@ struct ActiveRuntimeState {
     tick_counter: u64,
     last_minute_prune: DateTime<Utc>,
     service_installed: bool,
+    timed_allows: HashMap<String, TimedAllowEntry>,
 }
 
 struct LiveScanGuard<'a>(&'a AtomicBool);
@@ -167,6 +169,7 @@ pub struct NetLockCoordinator {
     op_lock: Mutex<()>,
     live_scan_in_flight: AtomicBool,
     shutting_down: AtomicBool,
+    dropped_packets: DroppedPacketStore,
 }
 
 impl NetLockCoordinator {
@@ -214,10 +217,12 @@ impl NetLockCoordinator {
                 tick_counter: 0,
                 last_minute_prune: now,
                 service_installed,
+                timed_allows: HashMap::new(),
             }),
             op_lock: Mutex::new(()),
             live_scan_in_flight: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            dropped_packets: DroppedPacketStore::new(),
         }
     }
 
@@ -548,6 +553,77 @@ impl NetLockCoordinator {
             IpcRequest::GetServiceStatus => {
                 Ok(IpcResponse::EngineStatus(self.current_engine_status()))
             }
+            IpcRequest::SetTemporaryAllow {
+                target,
+                duration_secs,
+            } => self
+                .set_temporary_allow(target, duration_secs)
+                .map(IpcResponse::AppFamily)
+                .map_err(map_err),
+            IpcRequest::ClearTemporaryAllow { target } => self
+                .clear_temporary_allow(target)
+                .map(|()| IpcResponse::Ok)
+                .map_err(map_err),
+            IpcRequest::ListTimedAllows => {
+                let mut list: Vec<TimedAllowEntry> = self
+                    .runtime
+                    .lock()
+                    .timed_allows
+                    .values()
+                    .cloned()
+                    .collect();
+                list.sort_by(|a, b| a.expires_at.cmp(&b.expires_at));
+                Ok(IpcResponse::TimedAllows(list))
+            }
+            IpcRequest::ListCustomRules => self
+                .store
+                .list_custom_rules()
+                .map(IpcResponse::CustomRules)
+                .map_err(map_err),
+            IpcRequest::UpsertCustomRule { rule } => self
+                .upsert_custom_rule(rule)
+                .map(IpcResponse::CustomRule)
+                .map_err(map_err),
+            IpcRequest::DeleteCustomRule { rule_id } => self
+                .delete_custom_rule(&rule_id)
+                .map(|()| IpcResponse::Ok)
+                .map_err(map_err),
+            IpcRequest::ListAutoRules => self
+                .store
+                .list_auto_rules()
+                .map(IpcResponse::AutoRules)
+                .map_err(map_err),
+            IpcRequest::UpsertAutoRule { rule } => self
+                .store
+                .upsert_auto_rule(&rule)
+                .map(IpcResponse::AutoRule)
+                .map_err(map_err),
+            IpcRequest::DeleteAutoRule { rule_id } => self
+                .store
+                .delete_auto_rule(&rule_id)
+                .map(|()| IpcResponse::Ok)
+                .map_err(map_err),
+            IpcRequest::GetDroppedPackets {
+                exclude_inbound,
+                limit,
+            } => Ok(IpcResponse::DroppedPackets(
+                self.dropped_packets.list(exclude_inbound, limit),
+            )),
+            IpcRequest::ClearDroppedPackets => {
+                self.dropped_packets.clear();
+                Ok(IpcResponse::Ok)
+            }
+            IpcRequest::ExportConfig => self
+                .export_config_json()
+                .map(IpcResponse::ConfigExport)
+                .map_err(map_err),
+            IpcRequest::ImportConfig {
+                bundle_json,
+                dry_run,
+            } => self
+                .import_config_json(&bundle_json, dry_run)
+                .map(IpcResponse::ConfigImportResult)
+                .map_err(map_err),
         }
     }
 
@@ -1183,6 +1259,7 @@ impl NetLockCoordinator {
         }
 
         let preserved_overrides = self.store.load_preserved_overrides().unwrap_or_default();
+        let auto_rules = self.store.list_auto_rules().unwrap_or_default();
         let mut consumed_override_paths = Vec::new();
 
         for fam in &mut scanned {
@@ -1236,6 +1313,29 @@ impl NetLockCoordinator {
                             }
                         }
                         consumed_override_paths.push(norm_exe);
+                    } else if let Some(rule) = auto_rules.iter().find(|r| {
+                        r.enabled
+                            && matches!(r.action, RuleAction::Allow | RuleAction::Block)
+                            && match r.match_kind {
+                                AutoRuleMatchKind::Publisher => {
+                                    exe.publisher_verified
+                                        && exe.publisher.as_deref().is_some_and(|p| {
+                                            p.to_ascii_lowercase()
+                                                .contains(&r.pattern.trim().to_ascii_lowercase())
+                                        })
+                                }
+                                AutoRuleMatchKind::Folder => {
+                                    let pat = normalize_windows_path(&r.pattern);
+                                    !pat.is_empty() && norm_exe.starts_with(&pat)
+                                }
+                            }
+                    }) {
+                        exe.action = rule.action;
+                        if !existing_fams.contains_key(&fam.id)
+                            && exe.grouping_reason == AppGroupingReason::Root
+                        {
+                            fam.action = rule.action;
+                        }
                     } else if preserve_existing_names
                         && fam_already_has_root
                         && exe.grouping_reason == AppGroupingReason::Root
@@ -1623,6 +1723,26 @@ impl NetLockCoordinator {
                     return Err(err);
                 }
                 self.store.get_family(&p.family_id)?
+            }
+            AskToConnectDecision::AllowTemporarily { duration_secs } => {
+                let clamped = duration_secs.clamp(60, 24 * 3600);
+                let expires_at = Utc::now() + ChronoDuration::seconds(clamped as i64);
+                let fam = if self.store.get_family(&p.family_id)?.is_some() {
+                    self.set_executable_rule_locked(&p.app_id, RuleAction::Allow)
+                        .or_else(|_| self.set_family_rule_locked(&p.family_id, RuleAction::Allow))?
+                } else {
+                    self.upsert_app_rule_locked(&normalize_windows_path(&p.exe_path), RuleAction::Allow)?
+                };
+                self.runtime.lock().timed_allows.insert(
+                    format!("exe:{}", p.app_id),
+                    TimedAllowEntry {
+                        scope: "executable".to_string(),
+                        target_id: p.app_id.clone(),
+                        label: p.app_name.clone(),
+                        expires_at,
+                    },
+                );
+                Some(fam)
             }
             AskToConnectDecision::Block => {
                 if let Some(fam) = self.store.get_family(&p.family_id)? {
@@ -2033,7 +2153,31 @@ impl NetLockCoordinator {
             }
         }
 
-        // 5. Emit Ask-to-Connect prompts for unruled outbound attempts when enabled on active profile
+        // 5. Record blocked outbound attempts into the deduplicated Dropped-Packets Inspector
+        if !outbound_attempts.is_empty() {
+            for att in &outbound_attempts {
+                let app_name = Path::new(&att.exe_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&att.exe_path)
+                    .to_string();
+                self.dropped_packets.record(
+                    att.exe_path.clone(),
+                    app_name,
+                    att.remote_addr.clone(),
+                    att.remote_port,
+                    att.protocol.clone(),
+                    "outbound".to_string(),
+                    0,
+                    Some("WFP Outbound Rule".to_string()),
+                );
+            }
+        }
+
+        // 6. Expire timed allow rules automatically
+        self.expire_timed_allows(now);
+
+        // 7. Emit Ask-to-Connect prompts for unruled outbound attempts when enabled on active profile
         if active_profile.ask_to_connect_enabled && !outbound_attempts.is_empty() {
             self.handle_outbound_attempts(outbound_attempts, active_primary, &active_profile, now);
         }
@@ -2335,6 +2479,14 @@ impl NetLockCoordinator {
             return Ok(0);
         }
 
+        if let Ok(custom_rules) = self.store.list_custom_rules() {
+            self.firewall.set_custom_rules(custom_rules);
+        }
+        self.firewall.set_telemetry_blocklist(
+            settings.telemetry_blocklist_enabled,
+            settings.telemetry_categories.clone(),
+        );
+
         let procs = if families.is_empty() {
             Vec::new()
         } else {
@@ -2423,6 +2575,221 @@ impl NetLockCoordinator {
             emitted.id = id;
             self.emit(IpcEvent::ActivityLogged(emitted));
         }
+    }
+
+    fn set_temporary_allow(
+        &self,
+        target: SpeedLimitTarget,
+        duration_secs: u64,
+    ) -> DomainResult<AppFamily> {
+        let clamped = duration_secs.clamp(60, 24 * 3600);
+        let expires_at = Utc::now() + ChronoDuration::seconds(clamped as i64);
+        let _guard = self.op_lock.lock();
+        let (key, scope, target_id, fam) = match target {
+            SpeedLimitTarget::Family(ref id) => {
+                let f = self.set_family_rule_locked(id, RuleAction::Allow)?;
+                (format!("fam:{id}"), "family".to_string(), id.clone(), f)
+            }
+            SpeedLimitTarget::Executable(ref id) => {
+                let f = self.set_executable_rule_locked(id, RuleAction::Allow)?;
+                (format!("exe:{id}"), "executable".to_string(), id.clone(), f)
+            }
+        };
+        let label = if scope == "family" {
+            fam.name.clone()
+        } else {
+            fam.executables
+                .iter()
+                .find(|e| e.id == target_id)
+                .map(|e| e.name.clone())
+                .unwrap_or_else(|| fam.name.clone())
+        };
+        self.runtime.lock().timed_allows.insert(
+            key,
+            TimedAllowEntry {
+                scope,
+                target_id,
+                label,
+                expires_at,
+            },
+        );
+        Ok(fam)
+    }
+
+    fn clear_temporary_allow(&self, target: SpeedLimitTarget) -> DomainResult<()> {
+        let key = match target {
+            SpeedLimitTarget::Family(id) => format!("fam:{id}"),
+            SpeedLimitTarget::Executable(id) => format!("exe:{id}"),
+        };
+        self.runtime.lock().timed_allows.remove(&key);
+        Ok(())
+    }
+
+    fn expire_timed_allows(&self, now: DateTime<Utc>) {
+        let expired: Vec<TimedAllowEntry> = {
+            let mut rt = self.runtime.lock();
+            let mut out = Vec::new();
+            rt.timed_allows.retain(|_, entry| {
+                if entry.expires_at <= now {
+                    out.push(entry.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            out
+        };
+        if expired.is_empty() {
+            return;
+        }
+        let _guard = self.op_lock.lock();
+        let mut changed = false;
+        for entry in expired {
+            let res = if entry.scope == "family" {
+                self.set_family_rule_locked(&entry.target_id, RuleAction::Block)
+            } else {
+                self.set_executable_rule_locked(&entry.target_id, RuleAction::Block)
+            };
+            if res.is_ok() {
+                changed = true;
+                self.log_and_emit(
+                    ActivityEventKind::TimedAllowExpired,
+                    Some(entry.target_id),
+                    Some(entry.label.clone()),
+                    None,
+                    format!("Temporary allow expired for '{}' — reverted to Block", entry.label),
+                );
+            }
+        }
+        if changed {
+            if let Ok(families) = self.store.list_families() {
+                self.emit_app_tree_updated(families);
+            }
+        }
+    }
+
+    fn upsert_custom_rule(&self, mut rule: CustomRule) -> DomainResult<CustomRule> {
+        let _guard = self.op_lock.lock();
+        if rule.id.trim().is_empty() {
+            rule.id = format!("cr_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        }
+        let saved = self.store.upsert_custom_rule(&rule)?;
+        if let Ok(settings) = self.store.load_settings() {
+            let _ = self.reapply_enforcement_locked(&settings);
+        }
+        Ok(saved)
+    }
+
+    fn delete_custom_rule(&self, rule_id: &str) -> DomainResult<()> {
+        let _guard = self.op_lock.lock();
+        self.store.delete_custom_rule(rule_id)?;
+        if let Ok(settings) = self.store.load_settings() {
+            let _ = self.reapply_enforcement_locked(&settings);
+        }
+        Ok(())
+    }
+
+    fn export_config_json(&self) -> DomainResult<String> {
+        let settings = self.store.load_settings()?;
+        let profiles = self.store.list_network_profiles()?;
+        let custom_rules = self.store.list_custom_rules()?;
+        let auto_rules = self.store.list_auto_rules()?;
+        let families = self.store.list_families()?;
+        let mut app_rules = Vec::new();
+        for fam in families {
+            for exe in fam.executables {
+                if exe.action != RuleAction::Inherit || exe.speed_limit.is_active() {
+                    app_rules.push(serde_json::json!({
+                        "exe_path": exe.exe_path,
+                        "action": exe.action,
+                        "speed_limit": exe.speed_limit,
+                    }));
+                }
+            }
+        }
+        let bundle = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "exported_at": Utc::now().to_rfc3339(),
+            "settings": settings,
+            "network_profiles": profiles,
+            "custom_rules": custom_rules,
+            "auto_rules": auto_rules,
+            "app_rules": app_rules,
+        });
+        serde_json::to_string_pretty(&bundle)
+            .map_err(|e| DomainError::Repository(format!("serialize backup: {e}")))
+    }
+
+    fn import_config_json(
+        &self,
+        bundle_json: &str,
+        dry_run: bool,
+    ) -> DomainResult<ConfigImportReport> {
+        let val: serde_json::Value = serde_json::from_str(bundle_json)
+            .map_err(|e| DomainError::Validation(format!("Invalid JSON backup: {e}")))?;
+        let settings: Option<AppSettings> = val
+            .get("settings")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok());
+        let profiles: Vec<NetworkProfile> = val
+            .get("network_profiles")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let custom_rules: Vec<CustomRule> = val
+            .get("custom_rules")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let auto_rules: Vec<PublisherAutoRule> = val
+            .get("auto_rules")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let app_rules = val
+            .get("app_rules")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let report = ConfigImportReport {
+            dry_run,
+            rules_added_or_updated: app_rules.len(),
+            profiles_added_or_updated: profiles.len(),
+            custom_rules_count: custom_rules.len(),
+            auto_rules_count: auto_rules.len(),
+            settings_updated: settings.is_some(),
+            summary: format!(
+                "{} app rules, {} profiles, {} custom rules, {} auto rules",
+                app_rules.len(),
+                profiles.len(),
+                custom_rules.len(),
+                auto_rules.len()
+            ),
+        };
+
+        if dry_run {
+            return Ok(report);
+        }
+
+        let _guard = self.op_lock.lock();
+        if let Some(s) = settings {
+            self.store.save_settings(&s)?;
+            self.emit(IpcEvent::SettingsChanged(s));
+        }
+        for p in profiles {
+            let _ = self.store.upsert_network_profile(&p);
+        }
+        for r in custom_rules {
+            let _ = self.store.upsert_custom_rule(&r);
+        }
+        for r in auto_rules {
+            let _ = self.store.upsert_auto_rule(&r);
+        }
+        if let Ok(settings_now) = self.store.load_settings() {
+            let _ = self.reapply_enforcement_locked(&settings_now);
+        }
+        Ok(report)
     }
 
     fn emit(&self, event: IpcEvent) {
