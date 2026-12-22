@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Activity, BarChart2, BarChart3, ChevronDown, ChevronUp, Network, Trash2 } from 'lucide-react';
 import { HistoricalUsageChart, LiveThroughputChart } from '@/components/charts/TrafficCharts';
+import { DroppedPacketsPanel } from '@/components/analytics/DroppedPacketsPanel';
+import { UsageCalendarView } from '@/components/analytics/UsageCalendarView';
 import { AppUsageInspectorModal } from '@/components/dashboard/AppUsageInspectorModal';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
@@ -859,6 +861,9 @@ export const AnalyticsPage: React.FC = () => {
           )}
         </div>
       </Card>
+
+      <UsageCalendarView buckets={summaryQuery.data?.buckets ?? []} />
+      <DroppedPacketsPanel connected={connected} />
 
       <ConfirmModal
         open={clearConfirmOpen}

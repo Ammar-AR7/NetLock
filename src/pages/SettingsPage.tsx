@@ -20,12 +20,14 @@ import {
   X,
 } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
+import { AdvancedRulesSection } from '@/components/settings/AdvancedRulesSection';
 import { Badge } from '@/components/ui/Badge';
 import { NetLockLogo } from '@/components/brand/NetLockLogo';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { ColorPickerPopover } from '@/components/ui/ColorPickerPopover';
 import { ConfirmModal } from '@/components/ui/ConfirmModal';
+import { FeatureTooltip } from '@/components/ui/FeatureTooltip';
 import { Input } from '@/components/ui/Input';
 import { PageIntroBanner } from '@/components/ui/PageIntroBanner';
 import { Switch } from '@/components/ui/Switch';
@@ -46,8 +48,10 @@ import {
   useNetLockMutations,
   useSnapshotQuery,
 } from '@/core/query/useNetLockData';
+import { useTourStore } from '@/core/store/useTourStore';
 import { useUIStore } from '@/core/store/useUIStore';
 import { useUpdaterStore } from '@/core/store/useUpdaterStore';
+import { TOUR_STEPS } from '@/core/tour/tourSteps';
 import {
   THEME_PRESETS,
   getPaletteContrastReport,
@@ -249,7 +253,19 @@ export const SettingsPage: React.FC = () => {
   const snapshotQuery = useSnapshotQuery(connected);
   const { updateSettings } = useNetLockMutations();
 
-  const [appVersion, setAppVersion] = useState('2.0.2');
+  const [appVersion, setAppVersion] = useState('2.1.1');
+  const [activeTab, setActiveTab] = useState<'appearance' | 'widget' | 'rules' | 'shortcuts' | 'updates'>('appearance');
+  const tourOpen = useTourStore((s) => s.isOpen);
+  const tourIndex = useTourStore((s) => s.currentIndex);
+
+  useEffect(() => {
+    if (!tourOpen) return;
+    const step = TOUR_STEPS[tourIndex];
+    if (!step || step.route !== '/settings') return;
+    if (step.id === 'settings-advanced-rules') setActiveTab('rules');
+    else if (step.id === 'settings-shortcuts') setActiveTab('shortcuts');
+    else if (step.id === 'settings-updater') setActiveTab('updates');
+  }, [tourOpen, tourIndex]);
   const [hexInput, setHexInput] = useState(ui.customColors.primaryAccent);
   const [colorSaved, setColorSaved] = useState(false);
   const [svcFeedback, setSvcFeedback] = useState<string | null>(null);
@@ -509,7 +525,39 @@ export const SettingsPage: React.FC = () => {
         </div>
       </Card>
 
+      {/* Organized Settings Tabs */}
+      <div className="flex flex-wrap items-center gap-1.5 rounded-2xl border border-[var(--surface-border)] bg-[var(--surface-card)] p-1.5">
+        {(
+          [
+            { id: 'appearance', ar: 'المظهر واللغة', en: 'Appearance', icon: Palette },
+            { id: 'widget', ar: 'الويدجت والتنبيهات', en: 'Widget & Alerts', icon: Gauge },
+            { id: 'rules', ar: 'القواعد المتقدمة والنسخ', en: 'Rules & Backup', icon: ShieldCheck },
+            { id: 'shortcuts', ar: 'الاختصارات والخدمة', en: 'Shortcuts & Service', icon: Terminal },
+            { id: 'updates', ar: 'التحديثات والحماية', en: 'Updates & Guardrails', icon: Download },
+          ] as const
+        ).map((tab) => {
+          const Icon = tab.icon;
+          const active = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setActiveTab(tab.id)}
+              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition-all ${
+                active
+                  ? 'bg-[var(--primary-color)] text-[var(--color-primary-foreground)] shadow-sm'
+                  : 'text-[var(--muted-text)] hover:text-[var(--foreground)] hover:bg-slate-500/10'
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5 shrink-0" />
+              <span>{language === 'ar' ? tab.ar : tab.en}</span>
+            </button>
+          );
+        })}
+      </div>
+
       {/* Appearance Studio (NetLock Theme Engine) */}
+      {activeTab === 'appearance' && (
       <Card className="p-4 sm:p-5 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-start gap-3 min-w-0">
@@ -797,8 +845,10 @@ export const SettingsPage: React.FC = () => {
           </div>
         </div>
       </Card>
+      )}
 
       {/* Taskbar Speed Monitor Widget & New-App Alerts */}
+      {activeTab === 'widget' && (<>
       <Card className="p-4 sm:p-5 space-y-3">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="flex items-start gap-2.5 min-w-0">
@@ -882,6 +932,242 @@ export const SettingsPage: React.FC = () => {
           <p className="text-[11px] text-[var(--muted-text)]">{t.taskbarWidgetHint}</p>
         </div>
 
+        {/* Phase 1 & 3: Taskbar Widget Formatting & Safe User-Mode CPU/RAM */}
+        {snapshotQuery.data?.settings && (
+          <div className="pt-2 border-t border-[var(--surface-border)] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
+            <label className="flex items-center justify-between gap-2 rounded-xl border border-[var(--surface-border)] bg-slate-500/5 px-3 py-2">
+              <span className="inline-flex items-center gap-1.5 font-semibold">
+                {language === 'ar' ? 'وحدة السرعة' : 'Speed Unit'}
+                <FeatureTooltip
+                  text={
+                    language === 'ar'
+                      ? 'بدّل بين البايت/ثانية (KB/s مثل مدير المهام) أو البت/ثانية (Kb/s مثل سرعة شركات الإنترنت).'
+                      : 'Switch between bytes/s (KB/s) and bits/s (Kb/s, ISP speed convention).'
+                  }
+                />
+              </span>
+              <select
+                className="rounded-lg border border-[var(--surface-border)] bg-[var(--surface-card)] px-2 py-1 text-xs"
+                value={snapshotQuery.data.settings.taskbar_widget_speed_unit ?? 'bytes'}
+                onChange={(e) =>
+                  updateSettings.mutate({
+                    ...snapshotQuery.data!.settings,
+                    taskbar_widget_speed_unit: e.target.value as 'bytes' | 'bits',
+                  })
+                }
+              >
+                <option value="bytes">KB/s (Bytes)</option>
+                <option value="bits">Kb/s (Bits)</option>
+              </select>
+            </label>
+            <label className="flex items-center justify-between gap-2 rounded-xl border border-[var(--surface-border)] bg-slate-500/5 px-3 py-2">
+              <span className="inline-flex items-center gap-1.5 font-semibold">
+                {language === 'ar' ? 'تثبيت الوحدة' : 'Unit Scale'}
+                <FeatureTooltip
+                  text={
+                    language === 'ar'
+                      ? 'يختار الوحدة تلقائياً أو يثبّتها دائماً على KB أو MB لتسهيل المقارنة السريعة.'
+                      : 'Auto-scales speed units or locks the display to KB or MB.'
+                  }
+                />
+              </span>
+              <select
+                className="rounded-lg border border-[var(--surface-border)] bg-[var(--surface-card)] px-2 py-1 text-xs"
+                value={snapshotQuery.data.settings.taskbar_widget_unit_mode ?? 'auto'}
+                onChange={(e) =>
+                  updateSettings.mutate({
+                    ...snapshotQuery.data!.settings,
+                    taskbar_widget_unit_mode: e.target.value as 'auto' | 'kb' | 'mb',
+                  })
+                }
+              >
+                <option value="auto">{language === 'ar' ? 'تلقائي' : 'Auto'}</option>
+                <option value="kb">KB / Kb</option>
+                <option value="mb">MB / Mb</option>
+              </select>
+            </label>
+            <label className="flex items-center justify-between gap-2 rounded-xl border border-[var(--surface-border)] bg-slate-500/5 px-3 py-2">
+              <span className="inline-flex items-center gap-1.5 font-semibold">
+                {language === 'ar' ? 'التخطيط' : 'Layout'}
+                <FeatureTooltip
+                  text={
+                    language === 'ar'
+                      ? 'اختر ترتيب مؤشر شريط المهام أفقياً أو عمودياً حسب عرض ومساحة الشريط.'
+                      : 'Switch widget layout orientation between horizontal and vertical.'
+                  }
+                />
+              </span>
+              <select
+                className="rounded-lg border border-[var(--surface-border)] bg-[var(--surface-card)] px-2 py-1 text-xs"
+                value={snapshotQuery.data.settings.taskbar_widget_layout ?? 'horizontal'}
+                onChange={(e) =>
+                  updateSettings.mutate({
+                    ...snapshotQuery.data!.settings,
+                    taskbar_widget_layout: e.target.value as 'horizontal' | 'vertical',
+                  })
+                }
+              >
+                <option value="horizontal">{language === 'ar' ? 'أفقي' : 'Horizontal'}</option>
+                <option value="vertical">{language === 'ar' ? 'عمودي' : 'Vertical'}</option>
+              </select>
+            </label>
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--surface-border)] bg-slate-500/5 px-3 py-2">
+              <span className="inline-flex items-center gap-1.5 font-semibold">
+                {language === 'ar' ? 'عرض رقم ثابت' : 'Fixed Width'}
+                <FeatureTooltip
+                  text={
+                    language === 'ar'
+                      ? 'يمنع اهتزاز وتغيّر عرض المؤشر عندما تتبدّل الأرقام بسرعة كل ثانية.'
+                      : 'Pads speed digits to keep the widget width stable without jitter.'
+                  }
+                />
+              </span>
+              <Switch
+                checked={snapshotQuery.data.settings.taskbar_widget_fixed_width ?? true}
+                activeColor="var(--primary-color)"
+                onChange={(next) =>
+                  updateSettings.mutate({
+                    ...snapshotQuery.data!.settings,
+                    taskbar_widget_fixed_width: next,
+                  })
+                }
+              />
+            </div>
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--surface-border)] bg-slate-500/5 px-3 py-2">
+              <span className="inline-flex items-center gap-1.5 font-semibold">
+                {language === 'ar' ? 'إظهار المعالج (CPU%)' : 'Show CPU %'}
+                <FeatureTooltip
+                  text={
+                    language === 'ar'
+                      ? 'يعرض نسبة استخدام المعالج عبر واجهة ويندوز الآمنة (User-Mode) بدون تعريفات نواة.'
+                      : 'Shows total CPU usage via safe Windows User-Mode APIs (no WinRing0 driver).'
+                  }
+                />
+              </span>
+              <Switch
+                checked={snapshotQuery.data.settings.taskbar_widget_show_cpu ?? false}
+                activeColor="var(--primary-color)"
+                onChange={(next) =>
+                  updateSettings.mutate({
+                    ...snapshotQuery.data!.settings,
+                    taskbar_widget_show_cpu: next,
+                  })
+                }
+              />
+            </div>
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--surface-border)] bg-slate-500/5 px-3 py-2">
+              <span className="inline-flex items-center gap-1.5 font-semibold">
+                {language === 'ar' ? 'إظهار الذاكرة (RAM%)' : 'Show RAM %'}
+                <FeatureTooltip
+                  text={
+                    language === 'ar'
+                      ? 'يعرض نسبة استخدام الذاكرة العشوائية (RAM) بأمان تام وخفّة عالية.'
+                      : 'Shows current memory load percentage safely via GlobalMemoryStatusEx.'
+                  }
+                />
+              </span>
+              <Switch
+                checked={snapshotQuery.data.settings.taskbar_widget_show_ram ?? false}
+                activeColor="var(--primary-color)"
+                onChange={(next) =>
+                  updateSettings.mutate({
+                    ...snapshotQuery.data!.settings,
+                    taskbar_widget_show_ram: next,
+                  })
+                }
+              />
+            </div>
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--surface-border)] bg-slate-500/5 px-3 py-2">
+              <span className="inline-flex items-center gap-1.5 font-semibold">
+                {language === 'ar' ? 'شريط بياني مصغّر' : 'Mini Sparkline'}
+                <FeatureTooltip
+                  text={
+                    language === 'ar'
+                      ? 'يرسم شريط نشاط أخضر رفيع أسفل الويدجت يوضّح كثافة التنزيل مقارنة بالرفع.'
+                      : 'Draws a compact activity bar inside the widget reflecting live download load.'
+                  }
+                />
+              </span>
+              <Switch
+                checked={snapshotQuery.data.settings.taskbar_widget_show_sparkline ?? false}
+                activeColor="var(--primary-color)"
+                onChange={(next) =>
+                  updateSettings.mutate({
+                    ...snapshotQuery.data!.settings,
+                    taskbar_widget_show_sparkline: next,
+                  })
+                }
+              />
+            </div>
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--surface-border)] bg-slate-500/5 px-3 py-2">
+              <span className="inline-flex items-center gap-1.5 font-semibold">
+                {language === 'ar' ? 'دعم الشاشات المتعددة' : 'Multi-Monitor'}
+                <FeatureTooltip
+                  text={
+                    language === 'ar'
+                      ? 'يتابع شريط المهام الثانوي (Shell_SecondaryTrayWnd) عند عدم توفر الشريط الرئيسي.'
+                      : 'Falls back to secondary monitor taskbars when needed.'
+                  }
+                />
+              </span>
+              <Switch
+                checked={snapshotQuery.data.settings.taskbar_widget_multi_monitor ?? false}
+                activeColor="var(--primary-color)"
+                onChange={(next) =>
+                  updateSettings.mutate({
+                    ...snapshotQuery.data!.settings,
+                    taskbar_widget_multi_monitor: next,
+                  })
+                }
+              />
+            </div>
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--surface-border)] bg-slate-500/5 px-3 py-2">
+              <span className="inline-flex items-center gap-1.5 font-semibold">
+                {language === 'ar' ? 'نافذة عائمة' : 'Floating Mode'}
+                <FeatureTooltip
+                  text={
+                    language === 'ar'
+                      ? 'يبقي المؤشر ظاهراً فوق سطح المكتب حتى عند إخفاء شريط المهام أو تشغيل تطبيق ملء الشاشة.'
+                      : 'Keeps the widget visible even when the taskbar auto-hides or in fullscreen.'
+                  }
+                />
+              </span>
+              <Switch
+                checked={snapshotQuery.data.settings.taskbar_widget_floating_mode ?? false}
+                activeColor="var(--primary-color)"
+                onChange={(next) =>
+                  updateSettings.mutate({
+                    ...snapshotQuery.data!.settings,
+                    taskbar_widget_floating_mode: next,
+                  })
+                }
+              />
+            </div>
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--surface-border)] bg-slate-500/5 px-3 py-2">
+              <span className="inline-flex items-center gap-1.5 font-semibold">
+                {language === 'ar' ? 'نقر شفاف (Click-Through)' : 'Click-Through'}
+                <FeatureTooltip
+                  text={
+                    language === 'ar'
+                      ? 'يمرّر نقرات الماوس مباشرة من خلال المؤشر حتى لا يعيقك أثناء العمل أو الألعاب.'
+                      : 'Passes mouse clicks straight through the widget (WS_EX_TRANSPARENT).'
+                  }
+                />
+              </span>
+              <Switch
+                checked={snapshotQuery.data.settings.taskbar_widget_click_through ?? false}
+                activeColor="var(--primary-color)"
+                onChange={(next) =>
+                  updateSettings.mutate({
+                    ...snapshotQuery.data!.settings,
+                    taskbar_widget_click_through: next,
+                  })
+                }
+              />
+            </div>
+          </div>
+        )}
+
         <div className="pt-2 border-t border-[var(--surface-border)] flex flex-wrap items-center justify-between gap-3 rounded-xl text-xs">
           <div className="flex items-start gap-2.5 min-w-0 flex-1">
             <div className="w-8 h-8 rounded-xl bg-emerald-500/15 text-emerald-500 flex items-center justify-center shrink-0">
@@ -946,8 +1232,10 @@ export const SettingsPage: React.FC = () => {
           </Button>
         </div>
       </Card>
+      </>)}
 
       {/* Global Keyboard Shortcuts */}
+      {activeTab === 'shortcuts' && (
       <Card data-tour="settings-shortcuts" className="p-4 sm:p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-start gap-2.5 min-w-0">
@@ -1083,8 +1371,10 @@ export const SettingsPage: React.FC = () => {
           })}
         </div>
       </Card>
+      )}
 
       {/* Direct GitHub Auto-Updater */}
+      {activeTab === 'updates' && (
       <Card data-tour="settings-updater" className="p-4 sm:p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-start gap-2.5 min-w-0">
@@ -1198,8 +1488,10 @@ export const SettingsPage: React.FC = () => {
           </p>
         )}
       </Card>
+      )}
 
       {/* Engine & Windows Service Diagnostics */}
+      {activeTab === 'shortcuts' && (
       <Card className="p-4 sm:p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -1307,6 +1599,7 @@ export const SettingsPage: React.FC = () => {
           </Button>
         </div>
       </Card>
+      )}
 
       <ConfirmModal
         open={fullUninstallOpen}
@@ -1324,7 +1617,18 @@ export const SettingsPage: React.FC = () => {
         }}
       />
 
+      {activeTab === 'rules' && (
+        <AdvancedRulesSection
+          connected={connected}
+          settings={snapshotQuery.data?.settings}
+          onUpdateSettings={(next) => {
+            updateSettings.mutate(next);
+          }}
+        />
+      )}
+
       {/* Core Safety Guardrails Viewer */}
+      {activeTab === 'updates' && (
       <Card className="p-4 sm:p-5 space-y-3">
         <div className="flex items-start gap-3">
           <div className="w-9 h-9 rounded-xl bg-emerald-500/15 text-emerald-500 flex items-center justify-center shrink-0">
@@ -1371,6 +1675,7 @@ export const SettingsPage: React.FC = () => {
           ))}
         </div>
       </Card>
+      )}
     </div>
   );
 };
