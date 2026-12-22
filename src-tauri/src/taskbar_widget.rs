@@ -213,6 +213,7 @@ pub fn format_speed_rate_with(
     }
 }
 
+#[allow(dead_code)]
 pub fn format_speed_rate(bps: u64) -> String {
     format_speed_rate_with(bps, "bytes", "auto", false)
 }

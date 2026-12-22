@@ -467,7 +467,7 @@ export type IpcRequest =
   | { method: 'set_update_block'; params: { enabled: boolean } }
   | { method: 'set_warp_dns_guard'; params: { enabled: boolean } }
   | { method: 'panic_reset' }
-  | { method: 'set_family_rule'; params: { family_id: string; action: RuleAction } }
+  | { method: 'set_family_rule'; params: { family_id: string; action: RuleAction; skip_critical?: boolean } }
   | { method: 'set_executable_rule'; params: { exe_id: string; action: RuleAction } }
   | { method: 'set_app_speed_limit'; params: { target: SpeedLimitTarget; limit: SpeedLimitRule } }
   | { method: 'add_manual_app'; params: { exe_path: string; action: RuleAction } }

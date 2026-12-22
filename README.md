@@ -5,7 +5,7 @@
   <p>جدار حماية ذكي لويندوز، وحارس استهلاك الشبكة وإدارة التبعيات بالوقت الحقيقي</p>
 
   <p>
-    <a href="https://github.com/Ammar-AR7/NetLock/releases/tag/v2.1.0"><img src="https://img.shields.io/badge/Release-v2.1.0-10B981?style=for-the-badge" alt="Release v2.1.0" /></a>
+    <a href="https://github.com/Ammar-AR7/NetLock/releases/tag/v2.1.1"><img src="https://img.shields.io/badge/Release-v2.1.1-10B981?style=for-the-badge" alt="Release v2.1.1" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0EA5E9?style=for-the-badge" alt="Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/Engine-Rust%20%2B%20WFP%20%2B%20ETW%20%2B%20WinDivert-F97316?style=for-the-badge" alt="Rust WFP ETW WinDivert" />
     <img src="https://img.shields.io/badge/UI-Tauri%20v2%20%2B%20React%20%2B%20TypeScript-6366F1?style=for-the-badge" alt="Tauri v2 React" />
@@ -13,7 +13,7 @@
   </p>
 
   <p>
-    <a href="#-download--quick-start">Download v2.1.0</a> •
+    <a href="#-download--quick-start">Download v2.1.1</a> •
     <a href="#-key-features">Features</a> •
     <a href="#-how-to-use">How to Use</a> •
     <a href="DOCUMENTATION.md">Full Docs</a> •
@@ -38,7 +38,14 @@ Most desktop firewalls either overwhelm you with raw socket tables, break when a
 
 ---
 
-## ✨ What's New in v2.1.0
+## ✨ What's New in v2.1.1
+
+- **Window Close & Tray Quit Reliability:** Fixed `CloseRequested` ignoring `IS_QUITTING` and dispatching `hide()` synchronously inside the close callback; tray `quit_app` now hides all windows immediately and includes a 2.5s exit watchdog so the UI never hangs open.
+- **Tabbed Settings & Hover Tooltips:** Split `SettingsPage` into 5 organized tabs synced with the Spotlight Tour, and added concise AR/EN hover tooltips (`?`) explaining every widget, rule, telemetry, and backup feature.
+- **Fixed-Frame Inspector Modal:** Kept the app title, time range bar, KPI summary cards, and historical chart pinned while the executable breakdown list scrolls & filters smoothly (even for 248-item `Windows System`).
+- **One-Click Non-Critical `Windows System` Blocking:** Re-enabled the `Windows System` toggle using `skip_critical: true` to block non-critical system binaries while keeping critical OS auth binaries (`lsass.exe`) safely allowed.
+
+## ✨ Highlights from v2.1.0
 
 - **Critical Stability & Speed Fixes**
   - Fixed `Minified React error #185` when inspecting apps (`AppUsageInspectorModal.tsx`).
@@ -97,7 +104,7 @@ Most desktop firewalls either overwhelm you with raw socket tables, break when a
 
 ## 📥 Download & Quick Start
 
-1. Download **`NetLock_Setup.exe`** (`NetLock_2.1.0_x64-setup.exe`) from the [**v2.1.0 Release Page**](https://github.com/Ammar-AR7/NetLock/releases/tag/v2.1.0).
+1. Download **`NetLock_Setup.exe`** (`NetLock_2.1.1_x64-setup.exe`) from the [**v2.1.1 Release Page**](https://github.com/Ammar-AR7/NetLock/releases/tag/v2.1.1).
 2. Run the installer (UAC Administrator prompt required once to register and start `NetLockService` + `WinDivert` driver cleanly).
 3. Launch **NetLock** from the Start Menu or System Tray.
 
@@ -163,7 +170,12 @@ npx tauri build --ignore-version-mismatches -- --target-dir target-stage
 
 **NetLock** هو جدار حماية ذكي ومتكامل لنظام ويندوز (10/11 64-bit) مبني بلغة **Rust** و **Tauri v2 + React**؛ يتيح لك التحكم الكامل في وصول التطبيقات للإنترنت، ومراقبة الاستهلاك اللحظي والتاريخي، وتحديد سرعة التحميل والرفع لكل برنامج بدقة عالية:
 
-* **جديد الإصدار v2.1.0:**
+* **جديد الإصدار v2.1.1:**
+  * **إصلاح إغلاق الواجهة والخروج من أيقونة النظام:** جعل زر `X` يخفي النافذة بسلاسة بدون تعليق (مع السماح بالإغلاق الفعلي عند `IS_QUITTING`)، وإخفاء النوافذ فوراً عند «إغلاق الواجهة» مع حارس خروج (`2.5s`) لمنع بقاء العملية معلّقة.
+  * **تبويبات الإعدادات + شرح عند التمرير (`?`):** تقسيم الإعدادات إلى 5 تبويبات منظّمة متزامنة مع الجولة الإرشادية، مع شرح مختصر عند التمرير على الميزات.
+  * **نافذة «تفاصيل / معاينة» ثابتة:** تثبيت العنوان والبطاقات والرسم البياني وجعل قائمة الملفات قابلة للبحث والتمرير داخلياً.
+  * **حظر العناصر غير الحيوية في `Windows System`:** إعادة تفعيل زر التبديل عبر `skip_critical: true` مع حماية `lsass.exe` وملفات الأمان الحيوية.
+* **مزايا الإصدار v2.1.0:**
   * إصلاح **`Minified React error #185`** عند فتح «تفاصيل / معاينة»، وحماية عائلة **`Windows System`** من خطأ `immutable_guardrail`، وتسريع السماح/الحظر بـ **`Optimistic UI`** وتقليل فلاتر `WFP` المكررة.
   * **السماح المؤقت** (`5 د / 15 د / 1 س`)، **مراقب الحزم المرفوضة المباشر**، **القواعد المخصصة** (`IP/CIDR/Port/Protocol`)، **القواعد التلقائية للناشر الموثّق**، **قائمة حظر التتبع الاختيارية**، **تقويم الاستهلاك الشهري**، و**النسخ الاحتياطي JSON**.
   * ترقية ويدجت شريط المهام: `KB/s` أو `Kb/s`، وحدة وعرض ثابتان، **CPU% / RAM%** آمنة بدون `WinRing0`، **شريط بياني مصغّر**، **دعم الشاشات المتعددة**، **نافذة عائمة**، و**نقر شفاف (`Click-Through`)**.

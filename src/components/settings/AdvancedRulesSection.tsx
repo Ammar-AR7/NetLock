@@ -3,6 +3,7 @@ import { Download, Plus, ShieldAlert, Trash2, Upload } from 'lucide-react';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
+import { FeatureTooltip } from '@/components/ui/FeatureTooltip';
 import { Input } from '@/components/ui/Input';
 import { invokeIpc } from '@/core/ipc/client';
 import { useTranslation } from '@/core/i18n/useTranslation';
@@ -174,8 +175,15 @@ export const AdvancedRulesSection: React.FC<AdvancedRulesSectionProps> = ({
       {/* Custom IP/CIDR/Port/Protocol Rules */}
       <Card className="p-4 space-y-3">
         <div className="flex items-center justify-between gap-2">
-          <h3 className="text-sm font-black">
+          <h3 className="inline-flex items-center gap-1.5 text-sm font-black">
             {isAr ? 'القواعد المخصصة (IP / CIDR / Port / Protocol)' : 'Custom IP / CIDR / Port / Protocol Rules'}
+            <FeatureTooltip
+              text={
+                isAr
+                  ? 'أضف قاعدة حظر أو سماح دقيقة لعنوان IP أو نطاق CIDR أو منفذ محدد — عامة لكل الجهاز أو لتطبيق واحد فقط.'
+                  : 'Create fine-grained Allow/Block rules for specific IP/CIDR, port ranges, and protocols globally or per app.'
+              }
+            />
           </h3>
           <Badge variant="neutral">{customRules.length}</Badge>
         </div>
@@ -262,8 +270,15 @@ export const AdvancedRulesSection: React.FC<AdvancedRulesSectionProps> = ({
       {/* Signed Publisher / Folder Auto-Rules */}
       <Card className="p-4 space-y-3">
         <div className="flex items-center justify-between gap-2">
-          <h3 className="text-sm font-black">
+          <h3 className="inline-flex items-center gap-1.5 text-sm font-black">
             {isAr ? 'القواعد التلقائية حسب الناشر الموثّق أو المجلد' : 'Signed Publisher / Folder Auto-Rules'}
+            <FeatureTooltip
+              text={
+                isAr
+                  ? 'يطبّق السماح أو الحظر تلقائياً على أي برنامج جديد من ناشر موثّق أو داخل مجلد تحدده (مفيد مع تحديثات Discord وVS Code).'
+                  : 'Automatically Allow/Block newly discovered apps from a verified publisher or install folder prefix.'
+              }
+            />
           </h3>
           <Badge variant="neutral">{autoRules.length}</Badge>
         </div>
@@ -325,8 +340,15 @@ export const AdvancedRulesSection: React.FC<AdvancedRulesSectionProps> = ({
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <ShieldAlert className="w-4 h-4 text-amber-500" />
-              <h3 className="text-sm font-black">
+              <h3 className="inline-flex items-center gap-1.5 text-sm font-black">
                 {isAr ? 'قائمة حظر التتبع (اختياري — Telemetry Blocklist)' : 'Windows Telemetry / Spy Blocklist (Opt-in)'}
+                <FeatureTooltip
+                  text={
+                    isAr
+                      ? 'يحظر خوادم القياس والتتبع اختيارياً دون المساس بـ WARP أو DNS الأساسي أو DHCP أو Loopback.'
+                      : 'Optionally blocks Windows telemetry IP pools without affecting WARP, DNS 53, DHCP, or Loopback.'
+                  }
+                />
               </h3>
             </div>
             <label className="inline-flex items-center gap-1.5 text-xs font-bold cursor-pointer">
@@ -377,8 +399,15 @@ export const AdvancedRulesSection: React.FC<AdvancedRulesSectionProps> = ({
       {/* JSON Backup Export / Import with Preview */}
       <Card className="p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-sm font-black">
+          <h3 className="inline-flex items-center gap-1.5 text-sm font-black">
             {isAr ? 'النسخ الاحتياطي وتصدير/استيراد القواعد (JSON)' : 'Backup & Import/Export Rules (JSON)'}
+            <FeatureTooltip
+              text={
+                isAr
+                  ? 'احفظ نسخة JSON من كل إعداداتك وقواعدك أو استوردها مع معاينة العدد قبل التطبيق.'
+                  : 'Export all settings and rules as JSON, or preview and restore them on another PC.'
+              }
+            />
           </h3>
           <div className="flex gap-2">
             <Button size="xs" variant="outline" onClick={() => void handleExport()} disabled={!connected}>

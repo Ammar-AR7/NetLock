@@ -583,7 +583,7 @@ export function useNetLockMutations() {
   });
 
   const setFamilyRule = useMutation({
-    mutationFn: (params: { family_id: string; action: RuleAction }) =>
+    mutationFn: (params: { family_id: string; action: RuleAction; skip_critical?: boolean }) =>
       invokeIpc({ method: 'set_family_rule', params }, 'app_family'),
     onMutate: async (params) => {
       await queryClient.cancelQueries({ queryKey: QUERY_KEYS.snapshot });

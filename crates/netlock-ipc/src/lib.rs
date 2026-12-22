@@ -67,6 +67,8 @@ pub enum IpcRequest {
     SetFamilyRule {
         family_id: String,
         action: RuleAction,
+        #[serde(default)]
+        skip_critical: bool,
     },
     SetExecutableRule {
         exe_id: String,

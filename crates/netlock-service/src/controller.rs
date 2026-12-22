@@ -440,10 +440,19 @@ impl NetLockCoordinator {
                 .panic_reset()
                 .map(IpcResponse::PanicResetResult)
                 .map_err(map_err),
-            IpcRequest::SetFamilyRule { family_id, action } => self
-                .set_family_rule(&family_id, action)
+            IpcRequest::SetFamilyRule {
+                family_id,
+                action,
+                skip_critical,
+            } => {
+                if skip_critical {
+                    self.set_family_rule_skip_critical(&family_id, action)
+                } else {
+                    self.set_family_rule(&family_id, action)
+                }
                 .map(IpcResponse::AppFamily)
-                .map_err(map_err),
+                .map_err(map_err)
+            }
             IpcRequest::SetExecutableRule { exe_id, action } => self
                 .set_executable_rule(&exe_id, action)
                 .map(IpcResponse::AppFamily)
@@ -909,6 +918,61 @@ impl NetLockCoordinator {
     pub fn set_family_rule(&self, family_id: &str, action: RuleAction) -> DomainResult<AppFamily> {
         let _guard = self.op_lock.lock();
         self.set_family_rule_locked(family_id, action)
+    }
+
+    /// Applies `action` to every non-critical executable in `family_id` while strictly
+    /// preserving `RuleAction::Allow` on `is_system_critical` OS auth binaries (e.g. `lsass.exe`).
+    pub fn set_family_rule_skip_critical(
+        &self,
+        family_id: &str,
+        action: RuleAction,
+    ) -> DomainResult<AppFamily> {
+        let _guard = self.op_lock.lock();
+        if action == RuleAction::Inherit {
+            return Err(DomainError::Validation(
+                "AppFamily root action must be Allow or Block".into(),
+            ));
+        }
+        let mut family = self
+            .store
+            .get_family(family_id)?
+            .ok_or_else(|| DomainError::NotFound(format!("family {family_id}")))?;
+        let has_critical = family.executables.iter().any(|e| e.is_system_critical);
+        if !has_critical {
+            return self.set_family_rule_locked(family_id, action);
+        }
+        family.action = action;
+        for exe in &mut family.executables {
+            if exe.is_system_critical {
+                exe.action = RuleAction::Allow;
+            } else {
+                exe.action = action;
+                if action == RuleAction::Allow {
+                    exe.network_capable = true;
+                }
+            }
+        }
+        self.store.upsert_family(&family)?;
+        let settings = self.store.load_settings()?;
+        if let Err(err) = self.reapply_enforcement_locked(&settings) {
+            warn!("WFP reapply after set_family_rule_skip_critical warning: {err}");
+        }
+        self.hydrate_family_runtime(&mut family);
+        self.log_and_emit(
+            if action == RuleAction::Allow {
+                ActivityEventKind::ConnectionAllowed
+            } else {
+                ActivityEventKind::ConnectionBlocked
+            },
+            None,
+            Some(family.name.clone()),
+            None,
+            format!(
+                "Family '{}' non-critical executables set to {:?} (system-critical preserved)",
+                family.name, action
+            ),
+        );
+        Ok(family)
     }
 
     fn set_family_rule_locked(
