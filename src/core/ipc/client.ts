@@ -48,7 +48,7 @@ export async function invokeIpc<T extends IpcResponse['type']>(
 
 export async function fetchAppVersion(): Promise<string> {
   if (!isTauriRuntime()) {
-    return '2.1.1';
+    return '2.1.2';
   }
   return invoke<string>('get_app_version');
 }

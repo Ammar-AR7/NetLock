@@ -862,7 +862,10 @@ export const AnalyticsPage: React.FC = () => {
         </div>
       </Card>
 
-      <UsageCalendarView connected={connected} />
+      <UsageCalendarView
+        connected={connected}
+        profiles={snapshotQuery.data?.network_profiles ?? []}
+      />
       <DroppedPacketsPanel connected={connected} />
 
       <ConfirmModal

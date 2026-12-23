@@ -1,6 +1,6 @@
 [package]
 name = "netlock"
-version = "2.1.1"
+version = "2.1.2"
 description = "NetLock - Smart Windows Firewall & Traffic Guard"
 authors = ["NetLock Contributors"]
 edition = "2021"

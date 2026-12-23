@@ -1,4 +1,4 @@
-use netlock_domain::AppSettings;
+use netlock_domain::{AppSettings, NetworkAdapterKind};
 use netlock_ipc::TrafficSnapshot;
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
@@ -523,6 +523,7 @@ mod win_widget {
         total_session_bytes: u64,
         total_today_bytes: u64,
         total_month_bytes: u64,
+        online: bool,
         app: Option<AppHandle>,
         tray_state: Option<TrayRuntimeState>,
     }
@@ -1824,6 +1825,12 @@ mod win_widget {
             return;
         }
 
+        // Auto-hide the widget cleanly whenever no physical network (Wi-Fi/Ethernet/Mobile) is connected.
+        if !data.online {
+            hide_widget(hwnd, state_rc);
+            return;
+        }
+
         // Apply click-through (WS_EX_TRANSPARENT) style dynamically whenever config updates.
         unsafe {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -2717,23 +2724,38 @@ mod win_widget {
         let sess = pick_total_bytes(snap, "session");
         let today = pick_total_bytes(snap, "today");
         let month = pick_total_bytes(snap, "month");
+        let online = snap.active_networks.iter().any(|n| {
+            n.is_connected
+                && !n.is_vpn_or_warp
+                && matches!(
+                    n.kind,
+                    NetworkAdapterKind::Wifi
+                        | NetworkAdapterKind::Ethernet
+                        | NetworkAdapterKind::Mobile
+                )
+        });
 
-        let changed = {
+        let (data_changed, online_changed, enabled) = {
             let mut g = lock_shared();
-            let c = g.upload_bps != snap.total_upload_bps
+            let oc = g.online != online;
+            let c = oc
+                || g.upload_bps != snap.total_upload_bps
                 || g.download_bps != snap.total_download_bps
                 || g.total_session_bytes != sess
                 || g.total_today_bytes != today
                 || g.total_month_bytes != month;
+            g.online = online;
             g.upload_bps = snap.total_upload_bps;
             g.download_bps = snap.total_download_bps;
             g.total_session_bytes = sess;
             g.total_today_bytes = today;
             g.total_month_bytes = month;
-            c && g.config.enabled
+            (c && g.config.enabled, oc, g.config.enabled)
         };
 
-        if changed {
+        if enabled && online_changed {
+            post_to_widget(WM_APP_CONFIG_UPDATED);
+        } else if data_changed {
             post_to_widget(WM_APP_DATA_UPDATED);
         }
     }

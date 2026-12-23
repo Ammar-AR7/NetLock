@@ -253,7 +253,7 @@ export const SettingsPage: React.FC = () => {
   const snapshotQuery = useSnapshotQuery(connected);
   const { updateSettings } = useNetLockMutations();
 
-  const [appVersion, setAppVersion] = useState('2.1.1');
+  const [appVersion, setAppVersion] = useState('2.1.2');
   const [activeTab, setActiveTab] = useState<'appearance' | 'widget' | 'rules' | 'shortcuts' | 'updates'>('appearance');
   const tourOpen = useTourStore((s) => s.isOpen);
   const tourIndex = useTourStore((s) => s.currentIndex);

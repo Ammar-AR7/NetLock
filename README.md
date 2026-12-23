@@ -5,7 +5,7 @@
   <p>جدار حماية ذكي لويندوز، وحارس استهلاك الشبكة وإدارة التبعيات بالوقت الحقيقي</p>
 
   <p>
-    <a href="https://github.com/Ammar-AR7/NetLock/releases/tag/v2.1.1"><img src="https://img.shields.io/badge/Release-v2.1.1-10B981?style=for-the-badge" alt="Release v2.1.1" /></a>
+    <a href="https://github.com/Ammar-AR7/NetLock/releases/tag/v2.1.2"><img src="https://img.shields.io/badge/Release-v2.1.2-10B981?style=for-the-badge" alt="Release v2.1.2" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0EA5E9?style=for-the-badge" alt="Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/Engine-Rust%20%2B%20WFP%20%2B%20ETW%20%2B%20WinDivert-F97316?style=for-the-badge" alt="Rust WFP ETW WinDivert" />
     <img src="https://img.shields.io/badge/UI-Tauri%20v2%20%2B%20React%20%2B%20TypeScript-6366F1?style=for-the-badge" alt="Tauri v2 React" />
@@ -13,7 +13,7 @@
   </p>
 
   <p>
-    <a href="#-download--quick-start">Download v2.1.1</a> •
+    <a href="#-download--quick-start">Download v2.1.2</a> •
     <a href="#-key-features">Features</a> •
     <a href="#-how-to-use">How to Use</a> •
     <a href="DOCUMENTATION.md">Full Docs</a> •
@@ -38,7 +38,13 @@ Most desktop firewalls either overwhelm you with raw socket tables, break when a
 
 ---
 
-## ✨ What's New in v2.1.1
+## ✨ What's New in v2.1.2
+
+- **Taskbar Widget Offline Auto-Hide:** Automatically hides when Wi-Fi/Ethernet/Mobile are all disconnected and reappears immediately when back online.
+- **Monthly Usage Calendar Profile Filter:** Decoupled from the top time-range bar and upgraded with month navigation (`<`/`>`) plus **All Networks / Auto (Active Network) / Saved Profile** filtering.
+- **Inspector Modal & NSIS Upgrade Reliability:** Fixed the `useMemo` hook-order crash in `AppUsageInspectorModal.tsx` and hardened NSIS `/P /UPDATE /R` relaunch hooks (`ClearErrors`, `$R1`, `Sleep 500`, fallback `Exec`).
+
+## ✨ Highlights from v2.1.1
 
 - **Window Close & Tray Quit Reliability:** Fixed `CloseRequested` ignoring `IS_QUITTING` and dispatching `hide()` synchronously inside the close callback; tray `quit_app` now hides all windows immediately and includes a 2.5s exit watchdog so the UI never hangs open.
 - **Tabbed Settings & Hover Tooltips:** Split `SettingsPage` into 5 organized tabs synced with the Spotlight Tour, and added concise AR/EN hover tooltips (`?`) explaining every widget, rule, telemetry, and backup feature.
@@ -104,7 +110,7 @@ Most desktop firewalls either overwhelm you with raw socket tables, break when a
 
 ## 📥 Download & Quick Start
 
-1. Download **`NetLock_Setup.exe`** (`NetLock_2.1.1_x64-setup.exe`) from the [**v2.1.1 Release Page**](https://github.com/Ammar-AR7/NetLock/releases/tag/v2.1.1).
+1. Download **`NetLock_Setup.exe`** (`NetLock_2.1.2_x64-setup.exe`) from the [**v2.1.2 Release Page**](https://github.com/Ammar-AR7/NetLock/releases/tag/v2.1.2).
 2. Run the installer (UAC Administrator prompt required once to register and start `NetLockService` + `WinDivert` driver cleanly).
 3. Launch **NetLock** from the Start Menu or System Tray.
 
@@ -170,7 +176,11 @@ npx tauri build --ignore-version-mismatches -- --target-dir target-stage
 
 **NetLock** هو جدار حماية ذكي ومتكامل لنظام ويندوز (10/11 64-bit) مبني بلغة **Rust** و **Tauri v2 + React**؛ يتيح لك التحكم الكامل في وصول التطبيقات للإنترنت، ومراقبة الاستهلاك اللحظي والتاريخي، وتحديد سرعة التحميل والرفع لكل برنامج بدقة عالية:
 
-* **جديد الإصدار v2.1.1:**
+* **جديد الإصدار v2.1.2:**
+  * **إخفاء ويدجت شريط المهام تلقائياً عند انقطاع الإنترنت:** يختفي عند فصل الواي فاي والإيثرنت ويعود فور الاتصال.
+  * **فلتر الشبكات في التقويم الشهري:** اختيار **كل الشبكات / تلقائي (الشبكة الحالية) / ملف شبكة مخصّص** مع أزرار التنقل بين الأشهر وفصله عن فلتر الوقت العلوي.
+  * **إصلاح نافذة «تفاصيل / معاينة» والتحديث التلقائي (`NSIS`):** معالجة ترتيب `useMemo` وتحسين إعادة تشغيل البرنامج بعد التحديث التلقائي.
+* **مزايا الإصدار v2.1.1:**
   * **إصلاح إغلاق الواجهة والخروج من أيقونة النظام:** جعل زر `X` يخفي النافذة بسلاسة بدون تعليق (مع السماح بالإغلاق الفعلي عند `IS_QUITTING`)، وإخفاء النوافذ فوراً عند «إغلاق الواجهة» مع حارس خروج (`2.5s`) لمنع بقاء العملية معلّقة.
   * **تبويبات الإعدادات + شرح عند التمرير (`?`):** تقسيم الإعدادات إلى 5 تبويبات منظّمة متزامنة مع الجولة الإرشادية، مع شرح مختصر عند التمرير على الميزات.
   * **نافذة «تفاصيل / معاينة» ثابتة:** تثبيت العنوان والبطاقات والرسم البياني وجعل قائمة الملفات قابلة للبحث والتمرير داخلياً.

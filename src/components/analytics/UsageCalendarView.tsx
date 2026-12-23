@@ -2,18 +2,36 @@ import React, { useMemo, useState } from 'react';
 import { CalendarDays, ChevronLeft, ChevronRight } from 'lucide-react';
 import { useTranslation } from '@/core/i18n/useTranslation';
 import { useUsageSummaryQuery } from '@/core/query/useNetLockData';
+import { useTelemetryStore } from '@/core/store/useTelemetryStore';
 import { Card } from '@/components/ui/Card';
 import { formatBytes } from '@/core/utils/format';
+import type { NetworkProfile } from '@/types/ipc';
 
 interface UsageCalendarViewProps {
   connected: boolean;
+  profiles: NetworkProfile[];
 }
 
-export const UsageCalendarView: React.FC<UsageCalendarViewProps> = ({ connected }) => {
+export const UsageCalendarView: React.FC<UsageCalendarViewProps> = ({ connected, profiles }) => {
   const { language, isRtl } = useTranslation();
   const isAr = language === 'ar';
 
   const [monthOffset, setMonthOffset] = useState(0);
+  const [selectedProfile, setSelectedProfile] = useState<string>('all');
+
+  const activeProfileId = useTelemetryStore((s) => {
+    const net =
+      s.activeNetworks.find((n) => n.is_connected && !n.is_vpn_or_warp && (n.kind === 'wifi' || n.kind === 'ethernet' || n.kind === 'mobile')) ??
+      s.activeNetworks.find((n) => n.is_connected);
+    return net?.assigned_profile_id ?? null;
+  });
+
+  const resolvedProfileId =
+    selectedProfile === 'all'
+      ? null
+      : selectedProfile === 'auto'
+        ? activeProfileId
+        : selectedProfile;
 
   const { startIso, endIso, year, month, daysInMonth, monthLabel } = useMemo(() => {
     const now = new Date();
@@ -37,7 +55,7 @@ export const UsageCalendarView: React.FC<UsageCalendarViewProps> = ({ connected 
   }, [monthOffset, isAr]);
 
   // Independent full-month query so the calendar is never affected by the top TimeRangeFilterBar.
-  const monthQuery = useUsageSummaryQuery(connected, startIso, endIso, null, null);
+  const monthQuery = useUsageSummaryQuery(connected, startIso, endIso, resolvedProfileId, null);
 
   const { days, maxBytes, monthTotal } = useMemo(() => {
     const byDay = new Map<number, number>();
@@ -66,7 +84,7 @@ export const UsageCalendarView: React.FC<UsageCalendarViewProps> = ({ connected 
   return (
     <Card data-tour="analytics-calendar" className="p-4 space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <CalendarDays className="w-4 h-4 text-[var(--primary-color)]" />
           <h3 className="text-sm font-black">
             {isAr ? `تقويم الاستهلاك الشهري — ${monthLabel}` : `Monthly Usage Calendar — ${monthLabel}`}
@@ -90,13 +108,29 @@ export const UsageCalendarView: React.FC<UsageCalendarViewProps> = ({ connected 
               <NextIcon className="w-3.5 h-3.5" />
             </button>
           </div>
+          <select
+            value={selectedProfile}
+            onChange={(e) => setSelectedProfile(e.target.value)}
+            aria-label={isAr ? 'تصفية حسب ملف الشبكة' : 'Filter by network profile'}
+            className="rounded-xl border border-[var(--surface-border)] bg-[var(--surface-card)] px-2.5 py-1 text-xs font-semibold"
+          >
+            <option value="all">{isAr ? 'كل الشبكات' : 'All Networks'}</option>
+            <option value="auto">{isAr ? 'تلقائي (الشبكة الحالية)' : 'Auto (Active Network)'}</option>
+            {profiles.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
         </div>
         <div className="flex items-center gap-3 text-[11px] font-mono text-[var(--muted-text)]">
           <span>
-            {isAr ? 'الإجمالي:' : 'Total:'} <strong className="text-[var(--foreground)]">{formatBytes(monthTotal)}</strong>
+            {isAr ? 'الإجمالي:' : 'Total:'}{' '}
+            <strong className="text-[var(--foreground)]">{formatBytes(monthTotal)}</strong>
           </span>
           <span>
-            {isAr ? 'الذروة:' : 'Peak:'} <strong className="text-[var(--foreground)]">{formatBytes(maxBytes)}</strong>
+            {isAr ? 'الذروة:' : 'Peak:'}{' '}
+            <strong className="text-[var(--foreground)]">{formatBytes(maxBytes)}</strong>
           </span>
         </div>
       </div>
