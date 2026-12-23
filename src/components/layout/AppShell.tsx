@@ -676,7 +676,9 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
               engineStatus={snapshotQuery.data?.engine_status}
               firewallMode={snapshotQuery.data?.settings.firewall_mode}
             />
-            <GlobalControlBar snapshot={snapshotQuery.data} connected={connected} />
+            {pathname === '/' && (
+              <GlobalControlBar snapshot={snapshotQuery.data} connected={connected} />
+            )}
             <div className="min-w-0 flex-1">{children}</div>
           </main>
         </div>

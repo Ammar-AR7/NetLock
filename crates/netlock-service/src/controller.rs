@@ -71,6 +71,7 @@ struct ActiveRuntimeState {
     last_minute_prune: DateTime<Utc>,
     service_installed: bool,
     timed_allows: HashMap<String, TimedAllowEntry>,
+    widget_profile_setting: String,
 }
 
 struct LiveScanGuard<'a>(&'a AtomicBool);
@@ -218,6 +219,7 @@ impl NetLockCoordinator {
                 last_minute_prune: now,
                 service_installed,
                 timed_allows: HashMap::new(),
+                widget_profile_setting: "all".to_string(),
             }),
             op_lock: Mutex::new(()),
             live_scan_in_flight: AtomicBool::new(false),
@@ -352,28 +354,12 @@ impl NetLockCoordinator {
 
         let now = Utc::now();
         let today_start_utc = start_of_utc_day(now);
-        let month_start_utc = start_of_utc_month(now);
-
-        match self
+        let widget_setting = self
             .store
-            .load_profile_period_totals(today_start_utc, month_start_utc)
-        {
-            Ok((today_dl, today_ul, month_dl, month_ul)) => {
-                let mut rt = self.runtime.lock();
-                rt.usage_day_key = utc_day_key(now);
-                rt.usage_month_key = utc_month_key(now);
-                rt.today_download_bytes = today_dl;
-                rt.today_upload_bytes = today_ul;
-                rt.month_download_bytes = month_dl;
-                rt.month_upload_bytes = month_ul;
-            }
-            Err(err) => {
-                warn!("Failed loading persisted period totals for usage seeding: {err}");
-                let mut rt = self.runtime.lock();
-                rt.usage_day_key = utc_day_key(now);
-                rt.usage_month_key = utc_month_key(now);
-            }
-        }
+            .load_settings()
+            .map(|s| s.taskbar_widget_network_profile_id)
+            .unwrap_or_else(|_| "all".to_string());
+        self.reload_period_totals(&widget_setting, active_profile_id.as_deref(), now);
 
         match self
             .store
@@ -664,15 +650,16 @@ impl NetLockCoordinator {
         let now = Utc::now();
         let apps = self.traffic.snapshot_apps();
         let active_networks = self.traffic.snapshot_networks();
-        let primary_physical =
-            pick_primary_adapter(&active_networks).filter(|n| !is_virtual_adapter(n));
-        let (total_upload_bps, total_download_bps) = if let Some(primary) = primary_physical {
-            (primary.upload_bps, primary.download_bps)
-        } else {
+        let has_connected_physical = active_networks
+            .iter()
+            .any(|n| n.is_connected && !is_virtual_adapter(n));
+        let (total_upload_bps, total_download_bps) = if has_connected_physical {
             (
                 apps.iter().map(|a| a.upload_bps).sum(),
                 apps.iter().map(|a| a.download_bps).sum(),
             )
+        } else {
+            (0, 0)
         };
         let (
             total_session_download_bytes,
@@ -1914,6 +1901,11 @@ impl NetLockCoordinator {
         let prev_wu = prev.windows_update_block_enabled;
         let mode_changed = prev_mode != next.firewall_mode;
         let warp_changed = prev.warp_dns_guard_enabled != next.warp_dns_guard_enabled;
+        if next.taskbar_widget_network_profile_id.trim().is_empty() {
+            next.taskbar_widget_network_profile_id = "all".to_string();
+        }
+        let widget_profile_changed =
+            prev.taskbar_widget_network_profile_id != next.taskbar_widget_network_profile_id;
 
         if next.firewall_mode == FirewallMode::Paused {
             // Paused always wins — never enable Windows Update block only to disable it immediately.
@@ -1931,6 +1923,14 @@ impl NetLockCoordinator {
                 self.limiter.clear_rules()?;
             }
             self.store.save_settings(&next)?;
+            if widget_profile_changed {
+                let active_id = self.runtime.lock().last_active_profile_id.clone();
+                self.reload_period_totals(
+                    &next.taskbar_widget_network_profile_id,
+                    active_id.as_deref(),
+                    Utc::now(),
+                );
+            }
             if mode_changed {
                 self.log_and_emit(
                     ActivityEventKind::ModeChanged,
@@ -1967,6 +1967,14 @@ impl NetLockCoordinator {
         }
 
         self.store.save_settings(&next)?;
+        if widget_profile_changed {
+            let active_id = self.runtime.lock().last_active_profile_id.clone();
+            self.reload_period_totals(
+                &next.taskbar_widget_network_profile_id,
+                active_id.as_deref(),
+                Utc::now(),
+            );
+        }
 
         if mode_changed || warp_changed || wu_changed {
             self.reapply_enforcement_locked(&next)?;
@@ -2038,25 +2046,92 @@ impl NetLockCoordinator {
         (ul_total, dl_total)
     }
 
+    fn resolve_widget_profile_filter(
+        setting: &str,
+        active_profile_id: Option<&str>,
+    ) -> Option<String> {
+        let trimmed = setting.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
+            None
+        } else if trimmed.eq_ignore_ascii_case("auto") {
+            active_profile_id.map(str::to_string)
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
+    fn reload_period_totals(
+        &self,
+        setting: &str,
+        active_profile_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) {
+        let normalized = {
+            let t = setting.trim();
+            if t.is_empty() {
+                "all".to_string()
+            } else {
+                t.to_string()
+            }
+        };
+        let filter = Self::resolve_widget_profile_filter(&normalized, active_profile_id);
+        let today_start_utc = start_of_utc_day(now);
+        let month_start_utc = start_of_utc_month(now);
+        match self.store.load_profile_period_totals_filtered(
+            today_start_utc,
+            month_start_utc,
+            filter.as_deref(),
+        ) {
+            Ok((today_dl, today_ul, month_dl, month_ul)) => {
+                let mut rt = self.runtime.lock();
+                rt.widget_profile_setting = normalized;
+                rt.usage_day_key = utc_day_key(now);
+                rt.usage_month_key = utc_month_key(now);
+                rt.today_download_bytes = today_dl;
+                rt.today_upload_bytes = today_ul;
+                rt.month_download_bytes = month_dl;
+                rt.month_upload_bytes = month_ul;
+            }
+            Err(err) => {
+                warn!("Failed loading persisted period totals for usage seeding: {err}");
+                let mut rt = self.runtime.lock();
+                rt.widget_profile_setting = normalized;
+                rt.usage_day_key = utc_day_key(now);
+                rt.usage_month_key = utc_month_key(now);
+            }
+        }
+    }
+
     fn apply_usage_totals_delta(
         &self,
-        net_delta: (u64, u64),
+        _net_delta: (u64, u64),
         app_delta: (u64, u64),
+        active_profile_id: Option<&str>,
         now: DateTime<Utc>,
     ) -> (u64, u64, u64, u64, u64, u64) {
-        let (ul_d, dl_d) = if net_delta.0 > 0 || net_delta.1 > 0 {
-            net_delta
-        } else {
-            app_delta
-        };
+        // Always derive session/today/month totals from ETW per-app deltas so
+        // the taskbar widget matches traffic_history (AnalyticsPage & Calendar)
+        // exactly without raw NIC header/overhead drift.
         let mut rt = self.runtime.lock();
         ensure_usage_period_rollover(&mut rt, now);
-        rt.session_upload_bytes = rt.session_upload_bytes.saturating_add(ul_d);
-        rt.session_download_bytes = rt.session_download_bytes.saturating_add(dl_d);
-        rt.today_upload_bytes = rt.today_upload_bytes.saturating_add(ul_d);
-        rt.today_download_bytes = rt.today_download_bytes.saturating_add(dl_d);
-        rt.month_upload_bytes = rt.month_upload_bytes.saturating_add(ul_d);
-        rt.month_download_bytes = rt.month_download_bytes.saturating_add(dl_d);
+        let filter = Self::resolve_widget_profile_filter(
+            &rt.widget_profile_setting,
+            active_profile_id,
+        );
+        let matches = match (filter.as_deref(), active_profile_id) {
+            (None, _) => true,
+            (Some(target), Some(active)) => target == active,
+            (Some(_), None) => false,
+        };
+        if matches {
+            let (ul_d, dl_d) = app_delta;
+            rt.session_upload_bytes = rt.session_upload_bytes.saturating_add(ul_d);
+            rt.session_download_bytes = rt.session_download_bytes.saturating_add(dl_d);
+            rt.today_upload_bytes = rt.today_upload_bytes.saturating_add(ul_d);
+            rt.today_download_bytes = rt.today_download_bytes.saturating_add(dl_d);
+            rt.month_upload_bytes = rt.month_upload_bytes.saturating_add(ul_d);
+            rt.month_download_bytes = rt.month_download_bytes.saturating_add(dl_d);
+        }
         (
             rt.session_download_bytes,
             rt.session_upload_bytes,
@@ -2085,7 +2160,12 @@ impl NetLockCoordinator {
                 .record_network_bytes(&active_profile.id, net_delta_total, now);
         }
         let app_delta = self.record_app_history_deltas(&traffic_snap.apps, &active_profile.id, now);
-        let _ = self.apply_usage_totals_delta(net_delta, app_delta, now);
+        let _ = self.apply_usage_totals_delta(
+            net_delta,
+            app_delta,
+            Some(&active_profile.id),
+            now,
+        );
         info!("Flushed final traffic usage deltas to SQLite for shutdown");
     }
 
@@ -2125,9 +2205,15 @@ impl NetLockCoordinator {
         // 2. Accumulate interface bytes, update TrafficSnapshot totals, & check Data Quota thresholds
         let net_delta = self.accumulate_net_deltas(&traffic_snap.active_networks);
         let net_delta_total = net_delta.0.saturating_add(net_delta.1);
+        if switched {
+            let setting = self.runtime.lock().widget_profile_setting.clone();
+            if setting.eq_ignore_ascii_case("auto") {
+                self.reload_period_totals(&setting, Some(&active_profile.id), now);
+            }
+        }
         let app_delta = self.record_app_history_deltas(&traffic_snap.apps, &active_profile.id, now);
         let (s_dl, s_ul, t_dl, t_ul, m_dl, m_ul) =
-            self.apply_usage_totals_delta(net_delta, app_delta, now);
+            self.apply_usage_totals_delta(net_delta, app_delta, Some(&active_profile.id), now);
         traffic_snap.total_session_download_bytes = s_dl;
         traffic_snap.total_session_upload_bytes = s_ul;
         traffic_snap.total_today_download_bytes = t_dl;

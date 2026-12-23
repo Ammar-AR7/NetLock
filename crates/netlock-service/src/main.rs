@@ -1474,13 +1474,26 @@ mod tests {
         use netlock_ipc::IpcEvent;
         use parking_lot::Mutex;
 
-        struct NetCounterTraffic(Mutex<(u64, u64)>);
+        struct NetCounterTraffic(Mutex<((u64, u64), (u64, u64))>);
         impl TrafficMonitor for NetCounterTraffic {
             fn snapshot_apps(&self) -> Vec<AppTrafficStats> {
-                vec![]
+                let (_, (app_ul, app_dl)) = *self.0.lock();
+                vec![AppTrafficStats {
+                    app_id: "app_test".into(),
+                    exe_path: "C:\\test\\app.exe".into(),
+                    family_id: "fam_test".into(),
+                    upload_bps: 100,
+                    download_bps: 400,
+                    upload_bytes_active_network: app_ul,
+                    download_bytes_active_network: app_dl,
+                    upload_bytes_total: app_ul,
+                    download_bytes_total: app_dl,
+                    active_connections: 1,
+                    blocked_attempt_bytes: 0,
+                }]
             }
             fn snapshot_networks(&self) -> Vec<ActiveNetworkInfo> {
-                let (ul, dl) = *self.0.lock();
+                let ((ul, dl), _) = *self.0.lock();
                 vec![ActiveNetworkInfo {
                     adapter_guid: "{TEST-ETH}".into(),
                     interface_name: "Ethernet".into(),
@@ -1493,8 +1506,8 @@ mod tests {
                     ipv6_addresses: vec![],
                     assigned_profile_id: "net_eth".into(),
                     assigned_profile_name: "LAN".into(),
-                    upload_bps: 100,
-                    download_bps: 400,
+                    upload_bps: 150,
+                    download_bps: 600,
                     upload_bytes_session: ul,
                     download_bytes_session: dl,
                 }]
@@ -1505,7 +1518,7 @@ mod tests {
         }
 
         let store = Arc::new(SqliteStore::open_in_memory().expect("open sqlite"));
-        let traffic = Arc::new(NetCounterTraffic(Mutex::new((1_000, 5_000))));
+        let traffic = Arc::new(NetCounterTraffic(Mutex::new(((1_000, 5_000), (0, 0)))));
         let coord = Arc::new(NetLockCoordinator::new(
             Arc::clone(&store),
             Arc::new(FakeFirewall::new()),
@@ -1518,10 +1531,11 @@ mod tests {
         coord.bootstrap().expect("bootstrap");
 
         let mut rx = coord.subscribe_events();
-        // Tick #1 initializes baseline net counters -> 0 session bytes
+        // Tick #1 initializes baseline counters -> 0 session bytes
         coord.process_tick(vec![]);
-        *traffic.0.lock() = (1_250, 6_000);
-        // Tick #2 accrues +250 UL / +1000 DL
+        // Raw NIC delta (+400 UL / +1500 DL) includes overhead; ETW app delta is (+250 UL / +1000 DL).
+        *traffic.0.lock() = ((1_400, 6_500), (250, 1_000));
+        // Tick #2 accrues strictly ETW app delta (+250 UL / +1000 DL), matching traffic_history.
         coord.process_tick(vec![]);
 
         let mut last_tick = None;
@@ -1531,6 +1545,8 @@ mod tests {
             }
         }
         let tick = last_tick.expect("traffic tick emitted");
+        assert_eq!(tick.total_upload_bps, 100);
+        assert_eq!(tick.total_download_bps, 400);
         assert_eq!(tick.total_session_upload_bytes, 250);
         assert_eq!(tick.total_session_download_bytes, 1_000);
         assert_eq!(tick.total_today_upload_bytes, 250);
@@ -1539,6 +1555,8 @@ mod tests {
         assert_eq!(tick.total_month_download_bytes, 1_000);
 
         let polled = coord.build_traffic_snapshot();
+        assert_eq!(polled.total_upload_bps, 100);
+        assert_eq!(polled.total_download_bps, 400);
         assert_eq!(polled.total_session_upload_bytes, 250);
         assert_eq!(polled.total_session_download_bytes, 1_000);
     }

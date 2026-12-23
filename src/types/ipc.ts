@@ -281,6 +281,7 @@ export interface AppSettings {
   taskbar_widget_multi_monitor?: boolean;
   taskbar_widget_floating_mode?: boolean;
   taskbar_widget_click_through?: boolean;
+  taskbar_widget_network_profile_id?: string;
   telemetry_blocklist_enabled?: boolean;
   telemetry_categories?: Record<string, TelemetryCategoryState>;
   excluded_adapter_guids?: string[];

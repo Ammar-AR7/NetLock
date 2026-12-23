@@ -733,6 +733,10 @@ fn default_widget_layout() -> String {
     "horizontal".to_string()
 }
 
+fn default_widget_network_profile() -> String {
+    "all".to_string()
+}
+
 /// Global settings synchronized across service SQLite and Tauri UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -770,6 +774,8 @@ pub struct AppSettings {
     pub taskbar_widget_floating_mode: bool,
     #[serde(default)]
     pub taskbar_widget_click_through: bool,
+    #[serde(default = "default_widget_network_profile")]
+    pub taskbar_widget_network_profile_id: String,
     #[serde(default)]
     pub telemetry_blocklist_enabled: bool,
     #[serde(default)]
@@ -804,6 +810,7 @@ impl Default for AppSettings {
             taskbar_widget_multi_monitor: false,
             taskbar_widget_floating_mode: false,
             taskbar_widget_click_through: false,
+            taskbar_widget_network_profile_id: default_widget_network_profile(),
             telemetry_blocklist_enabled: false,
             telemetry_categories: std::collections::BTreeMap::new(),
             excluded_adapter_guids: Vec::new(),

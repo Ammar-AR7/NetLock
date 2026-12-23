@@ -1575,12 +1575,12 @@ mod win_widget {
             layout.pad_x + layout.speed_col_w + layout.col_gap
         };
 
-        // Column 1: upload / download arrows + rates (always crisp LTR reading for units).
+        // Column 1: download (top) / upload (bottom) arrows + rates (always crisp LTR reading for units).
         composite_text(
             &mut dst,
             &mut txt,
             font_arrow,
-            "↑:",
+            "↓:",
             RECT {
                 left: speed_x,
                 top: top_y,
@@ -1589,13 +1589,13 @@ mod win_widget {
             },
             false,
             false,
-            up_color,
+            down_color,
         );
         composite_text(
             &mut dst,
             &mut txt,
             font_speed,
-            &up_text,
+            &down_text,
             RECT {
                 left: speed_x + layout.arrow_w,
                 top: top_y,
@@ -1611,7 +1611,7 @@ mod win_widget {
             &mut dst,
             &mut txt,
             font_arrow,
-            "↓:",
+            "↑:",
             RECT {
                 left: speed_x,
                 top: bot_y,
@@ -1620,13 +1620,13 @@ mod win_widget {
             },
             false,
             false,
-            down_color,
+            up_color,
         );
         composite_text(
             &mut dst,
             &mut txt,
             font_speed,
-            &down_text,
+            &up_text,
             RECT {
                 left: speed_x + layout.arrow_w,
                 top: bot_y,

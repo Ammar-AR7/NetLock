@@ -1,4 +1,4 @@
-# NetLock — Complete Technical & Contributor Documentation (`v2.1.2`)
+# NetLock — Complete Technical & Contributor Documentation (`v2.1.3`)
 
 > Master reference for **users, contributors, maintainers, and AI coding agents** working on NetLock.
 > For a concise quick-start map tailored to AI agents, see [`AGENTS.md`](AGENTS.md).
@@ -28,7 +28,7 @@
 13. [Build, Test, Package & Release Runbook](#13-build-test-package--release-runbook)
 14. [Version Bump Checklist](#14-version-bump-checklist)
 15. [Known Non-Blocking Follow-Ups & Gotchas](#15-known-non-blocking-follow-ups--gotchas)
-16. [Release History (`v1.0.0` → `v2.1.2`)](#16-release-history)
+16. [Release History (`v1.0.0` → `v2.1.3`)](#16-release-history)
 
 ---
 
@@ -42,7 +42,7 @@
   - **Process Lineage v2** groups desktop apps with dedicated helper executables and tracks shared runtimes (`node.exe`, `cmd.exe`, `powershell.exe`, `msedgewebview2.exe`) with fail-closed conflict detection.
   - **Real-time ETW + WinDivert** provide accurate per-app historical analytics, blocked-attempt accounting, UDP/TCP outbound detection, and per-app KB/s throttling.
 - **License:** Dual-licensed under `MIT OR Apache-2.0`.
-- **Current Version:** `2.1.2` (`PROTOCOL_VERSION = 2`, SQLite `schema_migrations = 5`).
+- **Current Version:** `2.1.3` (`PROTOCOL_VERSION = 2`, SQLite `schema_migrations = 5`).
 
 ### نظرة عامة بالعربية
 **NetLock** جدار حماية ذكي ومراقب استهلاك شبكة ومحدّد سرعة لنظام ويندوز 10/11 (64-bit)، مبني بـ **Rust** (خدمة ويندوز مستقلة + محرك WFP/ETW/WinDivert + SQLite) مع واجهة سطح مكتب خفيفة بتقنية **Tauri v2 + React 19**. هذا الملف هو المرجع الشامل لأي مطوّر أو مستخدم أو وكيل ذكاء اصطناعي يريد فهم المعمارية أو التعديل أو البناء أو إصدار نسخ جديدة.
@@ -520,6 +520,7 @@ Also bump `PROTOCOL_VERSION` in `crates/netlock-ipc/src/lib.rs` only on breaking
 
 | Version | Highlights |
 | :--- | :--- |
+| **`v2.1.3`** | Unified Session/Today/Month totals and live throughput across the taskbar speed widget, `AnalyticsPage`, and `UsageCalendarView`: `apply_usage_totals_delta` now accumulates strictly ETW per-app deltas (`app_delta`, matching `traffic_history`) instead of raw NIC bytes (eliminating 30+ MB overhead drift); `build_traffic_snapshot` and `useTelemetryStore` derive total live bps from ETW app rates gated on a connected physical Wi-Fi/Ethernet/Mobile adapter; added `taskbar_widget_network_profile_id` (`all` / `auto` / saved profile ID) selector in Settings to filter the taskbar widget total by network profile with instant SQLite reload. |
 | **`v2.1.2`** | Auto-hid the taskbar speed widget when offline (no connected Wi-Fi/Ethernet/Mobile adapter) and restored it automatically on reconnect; added network profile filtering (`All Networks`, `Auto / Active Network`, and every saved profile) + month navigation to the independent Monthly Usage Calendar View; fixed `AppUsageInspectorModal` Rules-of-Hooks crash (`useMemo` moved above early return); hardened NSIS passive upgrade hooks and relaunch (`ClearErrors`, `$R1`, `Sleep 500`, fallback `Exec`, removed `/T` from `taskkill /IM netlock.exe`). |
 | **`v2.1.1`** | Fixed UI close/quit reliability (`CloseRequested` honors `IS_QUITTING` and dispatches `hide()` cleanly on next event-loop tick; tray `quit_app` immediately hides windows with a 2.5s exit watchdog so the UI never stays stuck); split `SettingsPage.tsx` into 5 organized tabs with auto-tour sync; added hover `FeatureTooltip` explanations across Settings & Advanced Rules; fixed `AppUsageInspectorModal.tsx` to a fixed viewport frame with pinned header/KPIs/chart and searchable scrollable executable list; enabled blocking non-critical `Windows System` items via `skip_critical: true` while keeping `is_system_critical` OS auth binaries safely allowed. |
 | **`v2.1.0`** | Fixed `Minified React error #185` in `AppUsageInspectorModal.tsx`; guarded `Windows System` (`is_system_critical`) family toggle against raw `immutable_guardrail` errors; added `Optimistic UI` updates for Allow/Block and reduced redundant `WhitelistGuard` WFP filters for non-network-capable executables. **Phase 1:** Timed Allow (`5m`/`15m`/`1h` auto-expiry), JSON Backup Export/Import with preview, Monthly Usage Calendar View, Taskbar Widget formatting (`KB/s`/`Kb/s`, fixed unit, fixed width, horizontal/vertical) + safe User-Mode CPU%/RAM% (`GetSystemTimes` + `GlobalMemoryStatusEx`). **Phase 2:** Live Dropped-Packets Inspector, Custom IP/CIDR/Port/Protocol rules (`wfp.rs` + SQLite v5), Signed Publisher/Folder Auto-Rules, Opt-in Windows Telemetry Blocklist. **Phase 3:** Inline mini sparkline bar, Multi-Monitor taskbar fallback (`Shell_SecondaryTrayWnd`), Floating Desktop Mode, and Click-Through (`WS_EX_TRANSPARENT`). |

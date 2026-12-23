@@ -238,13 +238,24 @@ impl SqliteStore {
         today_start_utc: DateTime<Utc>,
         month_start_utc: DateTime<Utc>,
     ) -> DomainResult<(u64, u64, u64, u64)> {
+        self.load_profile_period_totals_filtered(today_start_utc, month_start_utc, None)
+    }
+
+    pub fn load_profile_period_totals_filtered(
+        &self,
+        today_start_utc: DateTime<Utc>,
+        month_start_utc: DateTime<Utc>,
+        network_profile_id: Option<&str>,
+    ) -> DomainResult<(u64, u64, u64, u64)> {
         let db = self.db.lock();
         let mut stmt = db.prepare(
             "SELECT bucket_start, upload_bytes, download_bytes
              FROM traffic_history
              WHERE granularity = 'daily'
-               AND app_id IS NOT NULL",
+               AND app_id IS NOT NULL
+               AND (?1 IS NULL OR network_profile_id = ?1)",
         )?;
+        stmt.bind_all(&[SqlParam::from(network_profile_id)])?;
         let mut today_dl = 0u64;
         let mut today_ul = 0u64;
         let mut month_dl = 0u64;

@@ -253,7 +253,7 @@ export const SettingsPage: React.FC = () => {
   const snapshotQuery = useSnapshotQuery(connected);
   const { updateSettings } = useNetLockMutations();
 
-  const [appVersion, setAppVersion] = useState('2.1.2');
+  const [appVersion, setAppVersion] = useState('2.1.3');
   const [activeTab, setActiveTab] = useState<'appearance' | 'widget' | 'rules' | 'shortcuts' | 'updates'>('appearance');
   const tourOpen = useTourStore((s) => s.isOpen);
   const tourIndex = useTourStore((s) => s.currentIndex);
@@ -513,17 +513,6 @@ export const SettingsPage: React.FC = () => {
         description={t.pageIntroSettingsDesc}
         icon={SettingsIcon}
       />
-
-      {/* Brand Lockup About Card */}
-      <Card className="p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3">
-        <NetLockLogo variant="horizontal" size={42} />
-        <div className="flex items-center gap-2">
-          <Badge variant="primary">v{appVersion}</Badge>
-          <Badge variant={connected ? 'success' : 'warning'}>
-            {connected ? t.serviceConnectedBadge : t.serviceOfflineBadge}
-          </Badge>
-        </div>
-      </Card>
 
       {/* Organized Settings Tabs */}
       <div className="flex flex-wrap items-center gap-1.5 rounded-2xl border border-[var(--surface-border)] bg-[var(--surface-card)] p-1.5">
@@ -931,6 +920,36 @@ export const SettingsPage: React.FC = () => {
           </div>
           <p className="text-[11px] text-[var(--muted-text)]">{t.taskbarWidgetHint}</p>
         </div>
+
+        {/* Network profile selector for taskbar widget total */}
+        {snapshotQuery.data?.settings && (
+          <div className="space-y-1.5 text-xs">
+            <label className="inline-flex items-center gap-1.5 font-bold text-[var(--muted-text)]">
+              <span>{t.taskbarWidgetProfileLabel}</span>
+              <FeatureTooltip text={t.taskbarWidgetProfileHint} />
+            </label>
+            <select
+              aria-label={t.taskbarWidgetProfileLabel}
+              disabled={!widgetLocal.taskbar_widget_enabled || !widgetLocal.taskbar_widget_show_total}
+              className="w-full max-w-md rounded-xl border border-[var(--surface-border)] bg-[var(--surface-card)] px-3 py-2 text-xs font-semibold disabled:opacity-50"
+              value={snapshotQuery.data.settings.taskbar_widget_network_profile_id ?? 'all'}
+              onChange={(e) =>
+                updateSettings.mutate({
+                  ...snapshotQuery.data!.settings,
+                  taskbar_widget_network_profile_id: e.target.value,
+                })
+              }
+            >
+              <option value="all">{t.taskbarWidgetProfileAll}</option>
+              <option value="auto">{t.taskbarWidgetProfileAuto}</option>
+              {(snapshotQuery.data?.network_profiles ?? []).map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
 
         {/* Phase 1 & 3: Taskbar Widget Formatting & Safe User-Mode CPU/RAM */}
         {snapshotQuery.data?.settings && (
@@ -1371,6 +1390,19 @@ export const SettingsPage: React.FC = () => {
           })}
         </div>
       </Card>
+      )}
+
+      {/* Brand Lockup About Card */}
+      {activeTab === 'updates' && (
+        <Card className="p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3">
+          <NetLockLogo variant="horizontal" size={42} />
+          <div className="flex items-center gap-2">
+            <Badge variant="primary">v{appVersion}</Badge>
+            <Badge variant={connected ? 'success' : 'warning'}>
+              {connected ? t.serviceConnectedBadge : t.serviceOfflineBadge}
+            </Badge>
+          </div>
+        </Card>
       )}
 
       {/* Direct GitHub Auto-Updater */}
