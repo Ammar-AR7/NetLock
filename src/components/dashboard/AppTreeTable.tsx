@@ -49,7 +49,7 @@ interface AppTreeTableProps {
   searchQuery?: string;
   expandedFamilies: Record<string, boolean>;
   onToggleExpand: (familyId: string) => void;
-  onSetFamilyRule: (familyId: string, action: RuleAction) => void;
+  onSetFamilyRule: (familyId: string, action: RuleAction, skipCritical?: boolean) => void;
   onSetExecutableRule: (exeId: string, action: RuleAction) => void;
   onSetSpeedLimit: (target: SpeedLimitTarget, limit: SpeedLimitRule) => void;
   onInspectFamily?: (family: AppFamily) => void;
@@ -792,7 +792,7 @@ interface FamilyGroupRowsProps {
   showInspect: boolean;
   showJump: boolean;
   onToggleExpand: (familyId: string) => void;
-  onSetFamilyRule: (familyId: string, action: RuleAction) => void;
+  onSetFamilyRule: (familyId: string, action: RuleAction, skipCritical?: boolean) => void;
   onSetExecutableRule: (exeId: string, action: RuleAction) => void;
   onEditLimit: (target: SpeedLimitTarget, title: string, limit: SpeedLimitRule) => void;
   onInspectFamily: (family: AppFamily) => void;
@@ -951,16 +951,34 @@ const FamilyGroupRows: React.FC<FamilyGroupRowsProps> = React.memo(
 
           <td className="py-3 px-3">
             <div className="inline-flex items-center gap-2.5">
-              <Switch
-                checked={fam.action === 'allow'}
-                disabled={busy}
-                activeColor="#10B981"
-                ariaLabel={`${fam.name} ${fam.action}`}
-                onChange={(allow) => onSetFamilyRule(fam.id, allow ? 'allow' : 'block')}
-              />
-              <Badge variant={fam.action === 'allow' ? 'success' : 'danger'}>
-                {fam.action === 'allow' ? t.allow : t.block}
-              </Badge>
+              {fam.executables.some((e) => e.is_system_critical) ? (
+                <>
+                  <Switch
+                    checked={fam.action === 'allow'}
+                    disabled={busy}
+                    activeColor="#10B981"
+                    ariaLabel={`${fam.name} ${fam.action}`}
+                    onChange={(allow) => onSetFamilyRule(fam.id, allow ? 'allow' : 'block', true)}
+                  />
+                  <Badge variant={fam.action === 'allow' ? 'info' : 'warning'}>
+                    <ShieldCheck className="w-3 h-3" />
+                    {fam.action === 'allow' ? t.allow : t.block}
+                  </Badge>
+                </>
+              ) : (
+                <>
+                  <Switch
+                    checked={fam.action === 'allow'}
+                    disabled={busy}
+                    activeColor="#10B981"
+                    ariaLabel={`${fam.name} ${fam.action}`}
+                    onChange={(allow) => onSetFamilyRule(fam.id, allow ? 'allow' : 'block')}
+                  />
+                  <Badge variant={fam.action === 'allow' ? 'success' : 'danger'}>
+                    {fam.action === 'allow' ? t.allow : t.block}
+                  </Badge>
+                </>
+              )}
             </div>
           </td>
 
@@ -1127,9 +1145,12 @@ export const AppTreeTable: React.FC<AppTreeTableProps> = ({
   const handleToggleExpand = useCallback((familyId: string) => {
     callbacksRef.current.onToggleExpand(familyId);
   }, []);
-  const handleSetFamilyRule = useCallback((familyId: string, action: RuleAction) => {
-    callbacksRef.current.onSetFamilyRule(familyId, action);
-  }, []);
+  const handleSetFamilyRule = useCallback(
+    (familyId: string, action: RuleAction, skipCritical?: boolean) => {
+      callbacksRef.current.onSetFamilyRule(familyId, action, skipCritical);
+    },
+    []
+  );
   const handleSetExecutableRule = useCallback((exeId: string, action: RuleAction) => {
     callbacksRef.current.onSetExecutableRule(exeId, action);
   }, []);

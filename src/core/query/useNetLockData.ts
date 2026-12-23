@@ -583,14 +583,67 @@ export function useNetLockMutations() {
   });
 
   const setFamilyRule = useMutation({
-    mutationFn: (params: { family_id: string; action: RuleAction }) =>
+    mutationFn: (params: { family_id: string; action: RuleAction; skip_critical?: boolean }) =>
       invokeIpc({ method: 'set_family_rule', params }, 'app_family'),
+    onMutate: async (params) => {
+      await queryClient.cancelQueries({ queryKey: QUERY_KEYS.snapshot });
+      const prev = queryClient.getQueryData<SystemSnapshot | null>(QUERY_KEYS.snapshot);
+      if (prev) {
+        queryClient.setQueryData<SystemSnapshot>(QUERY_KEYS.snapshot, {
+          ...prev,
+          families: prev.families.map((fam) =>
+            fam.id === params.family_id
+              ? {
+                  ...fam,
+                  action: params.action,
+                  executables: fam.executables.map((e) =>
+                    e.grouping_reason.kind === 'root' && !e.parent_exe_id
+                      ? { ...e, action: params.action }
+                      : e
+                  ),
+                }
+              : fam
+          ),
+        });
+      }
+      return { prev };
+    },
+    onError: (_err, _params, ctx) => {
+      if (ctx?.prev) {
+        queryClient.setQueryData(QUERY_KEYS.snapshot, ctx.prev);
+      }
+    },
     onSuccess: refreshAll,
   });
 
   const setExecutableRule = useMutation({
     mutationFn: (params: { exe_id: string; action: RuleAction }) =>
       invokeIpc({ method: 'set_executable_rule', params }, 'app_family'),
+    onMutate: async (params) => {
+      await queryClient.cancelQueries({ queryKey: QUERY_KEYS.snapshot });
+      const prev = queryClient.getQueryData<SystemSnapshot | null>(QUERY_KEYS.snapshot);
+      if (prev) {
+        queryClient.setQueryData<SystemSnapshot>(QUERY_KEYS.snapshot, {
+          ...prev,
+          families: prev.families.map((fam) =>
+            fam.executables.some((e) => e.id === params.exe_id)
+              ? {
+                  ...fam,
+                  executables: fam.executables.map((e) =>
+                    e.id === params.exe_id ? { ...e, action: params.action } : e
+                  ),
+                }
+              : fam
+          ),
+        });
+      }
+      return { prev };
+    },
+    onError: (_err, _params, ctx) => {
+      if (ctx?.prev) {
+        queryClient.setQueryData(QUERY_KEYS.snapshot, ctx.prev);
+      }
+    },
     onSuccess: refreshAll,
   });
 

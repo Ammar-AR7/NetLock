@@ -4,7 +4,7 @@ Read this first before making any change in `E:\Projects\Desktop\NetLock`. For f
 
 ## 1. Project Snapshot
 - **Product:** NetLock — bilingual (Arabic RTL / English LTR) Windows 10/11 x64 WFP firewall, ETW traffic monitor, WinDivert speed limiter, and network-profile automation console.
-- **Current Version:** `2.0.2` (`PROTOCOL_VERSION = 2`, SQLite `schema_migrations = 4`).
+- **Current Version:** `2.1.2` (`PROTOCOL_VERSION = 2`, SQLite `schema_migrations = 5`).
 - **Two Cargo graphs:** Root workspace (`crates/netlock-{domain,ipc,data,engine,service}`) + standalone `src-tauri/` (excluded from root workspace; has its own `Cargo.lock`).
 - **Frontend:** React 19 + TypeScript (`strict: true`) + Vite 8 + Tailwind 3 + TanStack Router/Query + Zustand.
 

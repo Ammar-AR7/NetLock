@@ -437,6 +437,36 @@ export const AlertPopupApp: React.FC = () => {
                 <span>{t.blockAppBtn}</span>
               </Button>
             </div>
+            <div className="flex items-center gap-1.5 text-[10px]">
+              <span className="text-[var(--muted-text)] shrink-0">
+                {language === 'ar' ? 'سماح مؤقت:' : 'Timed Allow:'}
+              </span>
+              {[
+                { secs: 300, label: language === 'ar' ? '5 د' : '5m' },
+                { secs: 900, label: language === 'ar' ? '15 د' : '15m' },
+                { secs: 3600, label: language === 'ar' ? '1 س' : '1h' },
+              ].map((opt) => (
+                <button
+                  key={opt.secs}
+                  type="button"
+                  disabled={busyId === currentAsk.prompt_id}
+                  onClick={() => {
+                    setBusyId(currentAsk.prompt_id);
+                    setActionError(null);
+                    void resolveAskPrompt(currentAsk.prompt_id, {
+                      allow_temporarily: { duration_secs: opt.secs },
+                    })
+                      .catch((err) =>
+                        setActionError(err instanceof Error ? err.message : String(err))
+                      )
+                      .finally(() => setBusyId(null));
+                  }}
+                  className="px-2 py-0.5 rounded-lg border border-[var(--surface-border)] bg-slate-500/10 hover:bg-[var(--primary-soft)] hover:text-[var(--primary-color)] font-semibold transition-colors"
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
           </>
         )}
 

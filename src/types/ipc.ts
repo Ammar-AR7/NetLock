@@ -271,6 +271,19 @@ export interface AppSettings {
   taskbar_widget_offset_x: number;
   taskbar_widget_offset_y: number;
   notify_on_new_app_install: boolean;
+  taskbar_widget_speed_unit?: 'bytes' | 'bits';
+  taskbar_widget_unit_mode?: 'auto' | 'kb' | 'mb';
+  taskbar_widget_fixed_width?: boolean;
+  taskbar_widget_layout?: 'horizontal' | 'vertical';
+  taskbar_widget_show_cpu?: boolean;
+  taskbar_widget_show_ram?: boolean;
+  taskbar_widget_show_sparkline?: boolean;
+  taskbar_widget_multi_monitor?: boolean;
+  taskbar_widget_floating_mode?: boolean;
+  taskbar_widget_click_through?: boolean;
+  telemetry_blocklist_enabled?: boolean;
+  telemetry_categories?: Record<string, TelemetryCategoryState>;
+  excluded_adapter_guids?: string[];
 }
 
 export interface TaskbarWidgetConfig {
@@ -281,6 +294,75 @@ export interface TaskbarWidgetConfig {
   offset_y: number;
   locale: string;
   theme: string;
+  speed_unit?: 'bytes' | 'bits';
+  unit_mode?: 'auto' | 'kb' | 'mb';
+  fixed_width?: boolean;
+  layout?: 'horizontal' | 'vertical';
+  show_cpu?: boolean;
+  show_ram?: boolean;
+  show_sparkline?: boolean;
+  multi_monitor?: boolean;
+  floating_mode?: boolean;
+  click_through?: boolean;
+}
+
+export type CustomRuleProtocol = 'any' | 'tcp' | 'udp';
+export type CustomRuleDirection = 'both' | 'outbound' | 'inbound';
+export type AutoRuleMatchKind = 'publisher' | 'folder';
+export type TelemetryCategoryState = 'ignore' | 'block' | 'allow';
+
+export interface CustomRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  action: RuleAction;
+  app_exe_path?: string | null;
+  remote_cidr?: string | null;
+  remote_port_range?: string | null;
+  protocol: CustomRuleProtocol;
+  direction: CustomRuleDirection;
+  note?: string | null;
+}
+
+export interface PublisherAutoRule {
+  id: string;
+  pattern: string;
+  match_kind: AutoRuleMatchKind;
+  action: RuleAction;
+  enabled: boolean;
+  note?: string | null;
+}
+
+export interface DroppedPacketEvent {
+  key: string;
+  first_seen_at: string;
+  last_seen_at: string;
+  count: number;
+  exe_path: string;
+  app_name: string;
+  remote_addr: string;
+  remote_port: number;
+  protocol: string;
+  direction: string;
+  filter_id: number;
+  filter_name?: string | null;
+}
+
+export interface TimedAllowEntry {
+  scope: string;
+  target_id: string;
+  label: string;
+  expires_at: string;
+}
+
+export interface ConfigImportReport {
+  dry_run: boolean;
+  rules_added_or_updated: number;
+  profiles_added_or_updated: number;
+  custom_rules_count: number;
+  auto_rules_count: number;
+  settings_updated: boolean;
+  summary: string;
 }
 
 export interface AppIconEntry {
@@ -288,7 +370,11 @@ export interface AppIconEntry {
   icon_base64: string;
 }
 
-export type AskToConnectDecision = 'allow_with_family' | 'allow_once_session' | 'block';
+export type AskToConnectDecision =
+  | 'allow_with_family'
+  | 'allow_once_session'
+  | 'block'
+  | { allow_temporarily: { duration_secs: number } };
 export type QuotaDecision = 'cut' | 'continue';
 
 export type SpeedLimitTarget =
@@ -381,7 +467,7 @@ export type IpcRequest =
   | { method: 'set_update_block'; params: { enabled: boolean } }
   | { method: 'set_warp_dns_guard'; params: { enabled: boolean } }
   | { method: 'panic_reset' }
-  | { method: 'set_family_rule'; params: { family_id: string; action: RuleAction } }
+  | { method: 'set_family_rule'; params: { family_id: string; action: RuleAction; skip_critical?: boolean } }
   | { method: 'set_executable_rule'; params: { exe_id: string; action: RuleAction } }
   | { method: 'set_app_speed_limit'; params: { target: SpeedLimitTarget; limit: SpeedLimitRule } }
   | { method: 'add_manual_app'; params: { exe_path: string; action: RuleAction } }
@@ -419,7 +505,20 @@ export type IpcRequest =
   | { method: 'get_settings' }
   | { method: 'update_settings'; params: { settings: AppSettings } }
   | { method: 'get_guardrails' }
-  | { method: 'get_service_status' };
+  | { method: 'get_service_status' }
+  | { method: 'set_temporary_allow'; params: { target: SpeedLimitTarget; duration_secs: number } }
+  | { method: 'clear_temporary_allow'; params: { target: SpeedLimitTarget } }
+  | { method: 'list_timed_allows' }
+  | { method: 'list_custom_rules' }
+  | { method: 'upsert_custom_rule'; params: { rule: CustomRule } }
+  | { method: 'delete_custom_rule'; params: { rule_id: string } }
+  | { method: 'list_auto_rules' }
+  | { method: 'upsert_auto_rule'; params: { rule: PublisherAutoRule } }
+  | { method: 'delete_auto_rule'; params: { rule_id: string } }
+  | { method: 'get_dropped_packets'; params: { exclude_inbound?: boolean; limit?: number } }
+  | { method: 'clear_dropped_packets' }
+  | { method: 'export_config' }
+  | { method: 'import_config'; params: { bundle_json: string; dry_run?: boolean } };
 
 export type IpcResponse =
   | { type: 'pong'; data: { version: string; protocol_version: number } }
@@ -441,7 +540,15 @@ export type IpcResponse =
   | { type: 'activity_logs'; data: ActivityLogEntry[] }
   | { type: 'settings'; data: AppSettings }
   | { type: 'guardrails'; data: CoreGuardrail[] }
-  | { type: 'engine_status'; data: EngineStatus };
+  | { type: 'engine_status'; data: EngineStatus }
+  | { type: 'timed_allows'; data: TimedAllowEntry[] }
+  | { type: 'custom_rules'; data: CustomRule[] }
+  | { type: 'custom_rule'; data: CustomRule }
+  | { type: 'auto_rules'; data: PublisherAutoRule[] }
+  | { type: 'auto_rule'; data: PublisherAutoRule }
+  | { type: 'dropped_packets'; data: DroppedPacketEvent[] }
+  | { type: 'config_export'; data: string }
+  | { type: 'config_import_result'; data: ConfigImportReport };
 
 export type IpcEvent =
   | { type: 'traffic_tick'; data: TrafficSnapshot }
