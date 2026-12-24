@@ -5,7 +5,7 @@
   <p>جدار حماية ذكي لويندوز، وحارس استهلاك الشبكة وإدارة التبعيات بالوقت الحقيقي</p>
 
   <p>
-    <a href="https://github.com/Ammar-AR7/NetLock/releases/tag/v2.1.3"><img src="https://img.shields.io/badge/Release-v2.1.3-10B981?style=for-the-badge" alt="Release v2.1.3" /></a>
+    <a href="https://github.com/Ammar-AR7/NetLock/releases/tag/v2.1.4"><img src="https://img.shields.io/badge/Release-v2.1.4-10B981?style=for-the-badge" alt="Release v2.1.4" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0EA5E9?style=for-the-badge" alt="Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/Engine-Rust%20%2B%20WFP%20%2B%20ETW%20%2B%20WinDivert-F97316?style=for-the-badge" alt="Rust WFP ETW WinDivert" />
     <img src="https://img.shields.io/badge/UI-Tauri%20v2%20%2B%20React%20%2B%20TypeScript-6366F1?style=for-the-badge" alt="Tauri v2 React" />
@@ -13,7 +13,7 @@
   </p>
 
   <p>
-    <a href="#-download--quick-start">Download v2.1.3</a> •
+    <a href="#-download--quick-start">Download v2.1.4</a> •
     <a href="#-key-features">Features</a> •
     <a href="#-how-to-use">How to Use</a> •
     <a href="DOCUMENTATION.md">Full Docs</a> •
@@ -38,7 +38,12 @@ Most desktop firewalls either overwhelm you with raw socket tables, break when a
 
 ---
 
-## ✨ What's New in v2.1.3
+## ✨ What's New in v2.1.4
+
+- **Accurate Offline Auto-Hide + Settings Toggle:** Excluded virtual/hypervisor/APIPA Ethernet adapters (VMware/VMnet, Hyper-V `vEthernet`, VirtualBox, Bluetooth, `169.254.*`) from taskbar widget online detection so it truly hides when Wi-Fi/Ethernet are disconnected, and added an **Auto-hide when offline** toggle in Settings.
+- **Tighter `AnalyticsPage` Sync:** Shortened `AnalyticsPage` window refresh (`nowTick`) from 30s to 5s and `useUsageSummaryQuery` polling from 10s to 5s to minimize lag behind the 1s taskbar widget.
+
+## ✨ Highlights from v2.1.3
 
 - **100% Unified Totals & Live Speeds:** Taskbar speed widget Session/Today/Month totals and live throughput now derive strictly from the same ETW per-app deltas (`app_delta` / `traffic_history`) used by `AnalyticsPage` and `UsageCalendarView`, eliminating the 30+ MB raw NIC header/overhead drift.
 - **Offline Zero-Rate Parity:** `build_traffic_snapshot` and `useTelemetryStore` report `0` live speed when no physical Wi-Fi/Ethernet/Mobile adapter is connected.
@@ -116,7 +121,7 @@ Most desktop firewalls either overwhelm you with raw socket tables, break when a
 
 ## 📥 Download & Quick Start
 
-1. Download **`NetLock_Setup.exe`** (`NetLock_2.1.3_x64-setup.exe`) from the [**v2.1.3 Release Page**](https://github.com/Ammar-AR7/NetLock/releases/tag/v2.1.3).
+1. Download **`NetLock_Setup.exe`** (`NetLock_2.1.4_x64-setup.exe`) from the [**v2.1.4 Release Page**](https://github.com/Ammar-AR7/NetLock/releases/tag/v2.1.4).
 2. Run the installer (UAC Administrator prompt required once to register and start `NetLockService` + `WinDivert` driver cleanly).
 3. Launch **NetLock** from the Start Menu or System Tray.
 
@@ -182,7 +187,10 @@ npx tauri build --ignore-version-mismatches -- --target-dir target-stage
 
 **NetLock** هو جدار حماية ذكي ومتكامل لنظام ويندوز (10/11 64-bit) مبني بلغة **Rust** و **Tauri v2 + React**؛ يتيح لك التحكم الكامل في وصول التطبيقات للإنترنت، ومراقبة الاستهلاك اللحظي والتاريخي، وتحديد سرعة التحميل والرفع لكل برنامج بدقة عالية:
 
-* **جديد الإصدار v2.1.3:**
+* **جديد الإصدار v2.1.4:**
+  * **إصلاح إخفاء ويدجت شريط المهام عند انقطاع الإنترنت + خيار في الإعدادات:** تجاهل محولات VMware/Hyper-V/VirtualBox/APIPA الوهمية حتى يختفي المؤشر فعلياً عند فصل Wi-Fi/Ethernet، مع إضافة مفتاح **«إخفاء عند انقطاع الإنترنت»** لإبقائه ظاهراً أو إخفائه حسب رغبتك.
+  * **مزامنة أسرع لصفحة التحليلات:** تقليص تحديث نافذة التحليلات من 30 ثانية إلى 5 ثوانٍ والاستعلام من 10 ثوانٍ إلى 5 ثوانٍ.
+* **مزايا الإصدار v2.1.3:**
   * **توحيد تام لإجمالي اليوم والسرعة اللحظية:** أصبح ويدجت شريط المهام يعتمد على نفس بيانات التطبيقات (ETW `app_delta` / `traffic_history`) المعروضة في صفحة التحليلات والتقويم الشهري، ما يقضي نهائياً على فرق الـ 30+ ميجا الناتج عن ترويسات المحوّل الخام.
   * **تصفير السرعة عند انقطاع الإنترنت:** عند فصل جميع محولات Wi-Fi/Ethernet/Mobile يعرض النظام `0` مباشرة في كل من الواجهة والويدجت.
   * **اختيار ملف الشبكة لإجمالي الويدجت من الإعدادات:** إمكانية اختيار **كل الشبكات** أو **تلقائي (الشبكة الحالية)** أو أي **ملف شبكة محفوظ** ليظهر إجماليه في شريط المهام فوراً.

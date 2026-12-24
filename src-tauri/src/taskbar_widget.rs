@@ -17,6 +17,56 @@ fn default_layout() -> String {
     "horizontal".to_string()
 }
 
+/// Returns true only for a connected **physical** Wi-Fi / Ethernet / Mobile adapter
+/// with at least one routable (non-APIPA) IP address. Excludes VMware/Hyper-V/VirtualBox/VPN.
+pub fn is_physical_online_adapter(n: &netlock_domain::ActiveNetworkInfo) -> bool {
+    if !n.is_connected || n.is_vpn_or_warp {
+        return false;
+    }
+    if !matches!(
+        n.kind,
+        NetworkAdapterKind::Wifi | NetworkAdapterKind::Ethernet | NetworkAdapterKind::Mobile
+    ) {
+        return false;
+    }
+    let combined = format!(
+        "{} {}",
+        n.interface_name.to_ascii_lowercase(),
+        n.friendly_name.to_ascii_lowercase()
+    );
+    const VIRTUAL_TOKENS: &[&str] = &[
+        "vmware",
+        "vmnet",
+        "virtualbox",
+        "vbox",
+        "vethernet",
+        "hyper-v",
+        "wi-fi direct",
+        "virtual adapter",
+        "bluetooth",
+        "loopback",
+        "npcap",
+        "teredo",
+        "6to4",
+        "isatap",
+        "tailscale",
+        "zerotier",
+        "nordlynx",
+    ];
+    if VIRTUAL_TOKENS.iter().any(|tok| combined.contains(tok)) {
+        return false;
+    }
+    let has_routable_v4 = n
+        .ipv4_addresses
+        .iter()
+        .any(|ip| !ip.starts_with("169.254.") && ip != "0.0.0.0" && !ip.is_empty());
+    let has_v6 = n
+        .ipv6_addresses
+        .iter()
+        .any(|ip| !ip.starts_with("fe80:") && ip != "::1" && !ip.is_empty());
+    has_routable_v4 || has_v6
+}
+
 fn default_true() -> bool {
     true
 }
@@ -50,6 +100,8 @@ pub struct TaskbarWidgetConfig {
     pub floating_mode: bool,
     #[serde(default)]
     pub click_through: bool,
+    #[serde(default = "default_true")]
+    pub auto_hide_offline: bool,
 }
 
 impl Default for TaskbarWidgetConfig {
@@ -72,6 +124,7 @@ impl Default for TaskbarWidgetConfig {
             multi_monitor: false,
             floating_mode: false,
             click_through: false,
+            auto_hide_offline: true,
         }
     }
 }
@@ -163,6 +216,7 @@ fn widget_layout_changed(a: &TaskbarWidgetConfig, b: &TaskbarWidgetConfig) -> bo
         || a.multi_monitor != b.multi_monitor
         || a.floating_mode != b.floating_mode
         || a.click_through != b.click_through
+        || a.auto_hide_offline != b.auto_hide_offline
 }
 
 /// Formats throughput in bytes/s (`KB/s`) or bits/s (`Kb/s`), honoring fixed unit & width.
@@ -1825,8 +1879,9 @@ mod win_widget {
             return;
         }
 
-        // Auto-hide the widget cleanly whenever no physical network (Wi-Fi/Ethernet/Mobile) is connected.
-        if !data.online {
+        // Auto-hide the widget cleanly whenever no physical network (Wi-Fi/Ethernet/Mobile) is connected
+        // and the user has `auto_hide_offline` enabled.
+        if data.config.auto_hide_offline && !data.online {
             hide_widget(hwnd, state_rc);
             return;
         }
@@ -2686,6 +2741,7 @@ mod win_widget {
                 multi_monitor: settings.taskbar_widget_multi_monitor,
                 floating_mode: settings.taskbar_widget_floating_mode,
                 click_through: settings.taskbar_widget_click_through,
+                auto_hide_offline: settings.taskbar_widget_auto_hide_offline,
             });
             let c = widget_layout_changed(&g.config, &next);
             let ec = g.config.enabled != next.enabled;
@@ -2724,16 +2780,7 @@ mod win_widget {
         let sess = pick_total_bytes(snap, "session");
         let today = pick_total_bytes(snap, "today");
         let month = pick_total_bytes(snap, "month");
-        let online = snap.active_networks.iter().any(|n| {
-            n.is_connected
-                && !n.is_vpn_or_warp
-                && matches!(
-                    n.kind,
-                    NetworkAdapterKind::Wifi
-                        | NetworkAdapterKind::Ethernet
-                        | NetworkAdapterKind::Mobile
-                )
-        });
+        let online = snap.active_networks.iter().any(is_physical_online_adapter);
 
         let (data_changed, online_changed, enabled) = {
             let mut g = lock_shared();
@@ -3027,5 +3074,58 @@ mod tests {
             ..TaskbarWidgetConfig::default()
         });
         assert!(widget_layout_changed(&a, &c));
+    }
+
+    #[test]
+    fn is_physical_online_adapter_excludes_virtual_and_apipa() {
+        let base = |name: &str, ipv4: &str, kind: NetworkAdapterKind, is_connected: bool| {
+            netlock_domain::ActiveNetworkInfo {
+                adapter_guid: "{TEST}".into(),
+                interface_name: name.into(),
+                friendly_name: name.into(),
+                ssid: None,
+                kind,
+                is_connected,
+                is_vpn_or_warp: false,
+                ipv4_addresses: vec![ipv4.into()],
+                ipv6_addresses: vec![],
+                assigned_profile_id: "default".into(),
+                assigned_profile_name: "Default".into(),
+                upload_bps: 0,
+                download_bps: 0,
+                upload_bytes_session: 0,
+                download_bytes_session: 0,
+            }
+        };
+        assert!(is_physical_online_adapter(&base(
+            "Intel(R) Wi-Fi 6 AX201",
+            "192.168.1.50",
+            NetworkAdapterKind::Wifi,
+            true
+        )));
+        assert!(!is_physical_online_adapter(&base(
+            "VMware Virtual Ethernet Adapter for VMnet8",
+            "192.168.120.1",
+            NetworkAdapterKind::Ethernet,
+            true
+        )));
+        assert!(!is_physical_online_adapter(&base(
+            "vEthernet (WSL)",
+            "172.24.16.1",
+            NetworkAdapterKind::Ethernet,
+            true
+        )));
+        assert!(!is_physical_online_adapter(&base(
+            "Realtek PCIe GbE",
+            "169.254.12.3",
+            NetworkAdapterKind::Ethernet,
+            true
+        )));
+        assert!(!is_physical_online_adapter(&base(
+            "Intel(R) Wi-Fi 6 AX201",
+            "192.168.1.50",
+            NetworkAdapterKind::Wifi,
+            false
+        )));
     }
 }

@@ -282,6 +282,7 @@ export interface AppSettings {
   taskbar_widget_floating_mode?: boolean;
   taskbar_widget_click_through?: boolean;
   taskbar_widget_network_profile_id?: string;
+  taskbar_widget_auto_hide_offline?: boolean;
   telemetry_blocklist_enabled?: boolean;
   telemetry_categories?: Record<string, TelemetryCategoryState>;
   excluded_adapter_guids?: string[];
@@ -305,6 +306,7 @@ export interface TaskbarWidgetConfig {
   multi_monitor?: boolean;
   floating_mode?: boolean;
   click_through?: boolean;
+  auto_hide_offline?: boolean;
 }
 
 export type CustomRuleProtocol = 'any' | 'tcp' | 'udp';

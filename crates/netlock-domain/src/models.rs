@@ -776,6 +776,8 @@ pub struct AppSettings {
     pub taskbar_widget_click_through: bool,
     #[serde(default = "default_widget_network_profile")]
     pub taskbar_widget_network_profile_id: String,
+    #[serde(default = "default_true")]
+    pub taskbar_widget_auto_hide_offline: bool,
     #[serde(default)]
     pub telemetry_blocklist_enabled: bool,
     #[serde(default)]
@@ -811,6 +813,7 @@ impl Default for AppSettings {
             taskbar_widget_floating_mode: false,
             taskbar_widget_click_through: false,
             taskbar_widget_network_profile_id: default_widget_network_profile(),
+            taskbar_widget_auto_hide_offline: true,
             telemetry_blocklist_enabled: false,
             telemetry_categories: std::collections::BTreeMap::new(),
             excluded_adapter_guids: Vec::new(),

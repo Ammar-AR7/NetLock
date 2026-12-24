@@ -267,7 +267,7 @@ export function useUsageSummaryQuery(
   return useQuery<UsageSummaryPayload>({
     queryKey: QUERY_KEYS.usageSummary(startTime, endTime, networkProfileId, appId),
     enabled,
-    refetchInterval: 10_000,
+    refetchInterval: 5_000,
     placeholderData: (prev) => prev,
     queryFn: async () => {
       const res = await invokeIpc(

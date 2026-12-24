@@ -576,7 +576,7 @@ export const AnalyticsPage: React.FC = () => {
     if (timeRange.preset === 'custom') return;
     const interval = window.setInterval(() => {
       setNowTick(Date.now());
-    }, 30_000);
+    }, 5_000);
     return () => window.clearInterval(interval);
   }, [timeRange.preset]);
 

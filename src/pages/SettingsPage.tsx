@@ -253,7 +253,7 @@ export const SettingsPage: React.FC = () => {
   const snapshotQuery = useSnapshotQuery(connected);
   const { updateSettings } = useNetLockMutations();
 
-  const [appVersion, setAppVersion] = useState('2.1.3');
+  const [appVersion, setAppVersion] = useState('2.1.4');
   const [activeTab, setActiveTab] = useState<'appearance' | 'widget' | 'rules' | 'shortcuts' | 'updates'>('appearance');
   const tourOpen = useTourStore((s) => s.isOpen);
   const tourIndex = useTourStore((s) => s.currentIndex);
@@ -1180,6 +1180,28 @@ export const SettingsPage: React.FC = () => {
                   updateSettings.mutate({
                     ...snapshotQuery.data!.settings,
                     taskbar_widget_click_through: next,
+                  })
+                }
+              />
+            </div>
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--surface-border)] bg-slate-500/5 px-3 py-2">
+              <span className="inline-flex items-center gap-1.5 font-semibold">
+                {language === 'ar' ? 'إخفاء عند انقطاع الإنترنت' : 'Auto-hide when offline'}
+                <FeatureTooltip
+                  text={
+                    language === 'ar'
+                      ? 'يُخفي مؤشر شريط المهام تلقائياً عند فصل Wi-Fi/Ethernet (مع تجاهل محولات VMware وHyper-V الوهمية)، أو عطّله لإبقائه ظاهراً دائماً.'
+                      : 'Automatically hides the taskbar widget when Wi-Fi/Ethernet are disconnected (ignoring virtual VMware/Hyper-V adapters). Disable to keep it always visible.'
+                  }
+                />
+              </span>
+              <Switch
+                checked={snapshotQuery.data.settings.taskbar_widget_auto_hide_offline ?? true}
+                activeColor="var(--primary-color)"
+                onChange={(next) =>
+                  updateSettings.mutate({
+                    ...snapshotQuery.data!.settings,
+                    taskbar_widget_auto_hide_offline: next,
                   })
                 }
               />

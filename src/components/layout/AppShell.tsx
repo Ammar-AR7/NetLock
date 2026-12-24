@@ -143,6 +143,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
   const widgetMultiMonitor = snapSettings?.taskbar_widget_multi_monitor ?? false;
   const widgetFloatingMode = snapSettings?.taskbar_widget_floating_mode ?? false;
   const widgetClickThrough = snapSettings?.taskbar_widget_click_through ?? false;
+  const widgetAutoHideOffline = snapSettings?.taskbar_widget_auto_hide_offline ?? true;
   const widgetTheme = dark ? 'dark' : 'light';
 
   // Keep native Win32 taskbar widget synchronized, deduplicating identical configs.
@@ -167,6 +168,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
       multi_monitor: widgetMultiMonitor,
       floating_mode: widgetFloatingMode,
       click_through: widgetClickThrough,
+      auto_hide_offline: widgetAutoHideOffline,
     };
     const configKey = JSON.stringify(config);
     if (lastWidgetConfigKeyRef.current === configKey) return;
@@ -196,6 +198,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
     widgetMultiMonitor,
     widgetFloatingMode,
     widgetClickThrough,
+    widgetAutoHideOffline,
   ]);
 
   // Apply persisted global hotkeys cleanly on startup & whenever edited in Settings
