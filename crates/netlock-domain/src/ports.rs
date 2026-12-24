@@ -3,8 +3,9 @@ use chrono::{DateTime, Utc};
 use crate::error::DomainResult;
 use crate::models::{
     ActiveNetworkInfo, ActivityEventKind, ActivityLogEntry, AppFamily, AppSettings,
-    AppTrafficStats, EngineStatus, FirewallMode, HistoryGranularity, NetworkProfile,
-    TrafficHistoryBucket, UsageSummaryPayload, WindowsUpdateBlockReport, WuServiceSnapshot,
+    AppTrafficStats, CustomRule, EngineStatus, FirewallMode, HistoryGranularity, NetworkProfile,
+    TelemetryCategoryState, TrafficHistoryBucket, UsageSummaryPayload, WindowsUpdateBlockReport,
+    WuServiceSnapshot,
 };
 
 /// Persistence abstraction for AppFamily trees and executable rules.
@@ -101,6 +102,14 @@ pub trait FirewallEngine: Send + Sync {
 
     fn remove_all_filters(&self) -> DomainResult<()>;
     fn status(&self) -> EngineStatus;
+
+    fn set_custom_rules(&self, _rules: Vec<CustomRule>) {}
+    fn set_telemetry_blocklist(
+        &self,
+        _enabled: bool,
+        _categories: std::collections::BTreeMap<String, TelemetryCategoryState>,
+    ) {
+    }
 }
 
 /// Real-time traffic statistics provider abstraction.

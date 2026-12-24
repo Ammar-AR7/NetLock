@@ -1,12 +1,14 @@
 ﻿!macro NSIS_HOOK_PREINSTALL
-  ; Cleanly stop NetLock UI, Windows Service, and WinDivert kernel driver before replacing binaries
+  ; Cleanly stop NetLock UI, Windows Service, and WinDivert kernel driver before replacing binaries.
+  ; Avoid /T on netlock.exe so the installer itself can never be caught in a process-tree kill.
   DetailPrint "Stopping running NetLock application..."
-  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /IM netlock.exe /T'
+  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /IM netlock.exe'
   Pop $0
+  Sleep 500
   DetailPrint "Stopping NetLockService..."
   nsExec::ExecToLog '"$SYSDIR\sc.exe" stop NetLockService'
   Pop $0
-  Sleep 1200
+  Sleep 1500
   nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /IM netlock-service.exe /T'
   Pop $0
   DetailPrint "Releasing WinDivert driver handles..."
@@ -14,7 +16,7 @@
   Pop $0
   nsExec::ExecToLog '"$SYSDIR\sc.exe" stop WinDivert1.4'
   Pop $0
-  Sleep 800
+  Sleep 1000
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL

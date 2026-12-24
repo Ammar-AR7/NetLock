@@ -127,13 +127,30 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
   const widgetShowTotal = snapSettings?.taskbar_widget_show_total ?? true;
   const widgetOffsetX = snapSettings?.taskbar_widget_offset_x ?? 0;
   const widgetOffsetY = snapSettings?.taskbar_widget_offset_y ?? 0;
+  const widgetSpeedUnit: TaskbarWidgetConfig['speed_unit'] =
+    snapSettings?.taskbar_widget_speed_unit === 'bits' ? 'bits' : 'bytes';
+  const widgetUnitMode: TaskbarWidgetConfig['unit_mode'] =
+    snapSettings?.taskbar_widget_unit_mode === 'kb' ||
+    snapSettings?.taskbar_widget_unit_mode === 'mb'
+      ? snapSettings.taskbar_widget_unit_mode
+      : 'auto';
+  const widgetFixedWidth = snapSettings?.taskbar_widget_fixed_width ?? true;
+  const widgetLayout: TaskbarWidgetConfig['layout'] =
+    snapSettings?.taskbar_widget_layout === 'vertical' ? 'vertical' : 'horizontal';
+  const widgetShowCpu = snapSettings?.taskbar_widget_show_cpu ?? false;
+  const widgetShowRam = snapSettings?.taskbar_widget_show_ram ?? false;
+  const widgetShowSparkline = snapSettings?.taskbar_widget_show_sparkline ?? false;
+  const widgetMultiMonitor = snapSettings?.taskbar_widget_multi_monitor ?? false;
+  const widgetFloatingMode = snapSettings?.taskbar_widget_floating_mode ?? false;
+  const widgetClickThrough = snapSettings?.taskbar_widget_click_through ?? false;
+  const widgetAutoHideOffline = snapSettings?.taskbar_widget_auto_hide_offline ?? true;
   const widgetTheme = dark ? 'dark' : 'light';
 
   // Keep native Win32 taskbar widget synchronized, deduplicating identical configs.
   useEffect(() => {
     if (!isTauriRuntime()) return;
     if (connected && !hasSnapSettings) return;
-    const config = {
+    const config: TaskbarWidgetConfig = {
       enabled: widgetEnabled,
       metric: widgetMetric,
       show_total: widgetShowTotal,
@@ -141,6 +158,17 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
       offset_y: widgetOffsetY,
       locale: language,
       theme: widgetTheme,
+      speed_unit: widgetSpeedUnit,
+      unit_mode: widgetUnitMode,
+      fixed_width: widgetFixedWidth,
+      layout: widgetLayout,
+      show_cpu: widgetShowCpu,
+      show_ram: widgetShowRam,
+      show_sparkline: widgetShowSparkline,
+      multi_monitor: widgetMultiMonitor,
+      floating_mode: widgetFloatingMode,
+      click_through: widgetClickThrough,
+      auto_hide_offline: widgetAutoHideOffline,
     };
     const configKey = JSON.stringify(config);
     if (lastWidgetConfigKeyRef.current === configKey) return;
@@ -160,6 +188,17 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
     widgetOffsetY,
     language,
     widgetTheme,
+    widgetSpeedUnit,
+    widgetUnitMode,
+    widgetFixedWidth,
+    widgetLayout,
+    widgetShowCpu,
+    widgetShowRam,
+    widgetShowSparkline,
+    widgetMultiMonitor,
+    widgetFloatingMode,
+    widgetClickThrough,
+    widgetAutoHideOffline,
   ]);
 
   // Apply persisted global hotkeys cleanly on startup & whenever edited in Settings
@@ -640,7 +679,9 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
               engineStatus={snapshotQuery.data?.engine_status}
               firewallMode={snapshotQuery.data?.settings.firewall_mode}
             />
-            <GlobalControlBar snapshot={snapshotQuery.data} connected={connected} />
+            {pathname === '/' && (
+              <GlobalControlBar snapshot={snapshotQuery.data} connected={connected} />
+            )}
             <div className="min-w-0 flex-1">{children}</div>
           </main>
         </div>

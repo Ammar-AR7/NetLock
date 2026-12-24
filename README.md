@@ -5,7 +5,7 @@
   <p>جدار حماية ذكي لويندوز، وحارس استهلاك الشبكة وإدارة التبعيات بالوقت الحقيقي</p>
 
   <p>
-    <a href="https://github.com/Ammar-AR7/NetLock/releases/tag/v2.0.2"><img src="https://img.shields.io/badge/Release-v2.0.2-10B981?style=for-the-badge" alt="Release v2.0.2" /></a>
+    <a href="https://github.com/Ammar-AR7/NetLock/releases/tag/v2.1.4"><img src="https://img.shields.io/badge/Release-v2.1.4-10B981?style=for-the-badge" alt="Release v2.1.4" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0EA5E9?style=for-the-badge" alt="Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/Engine-Rust%20%2B%20WFP%20%2B%20ETW%20%2B%20WinDivert-F97316?style=for-the-badge" alt="Rust WFP ETW WinDivert" />
     <img src="https://img.shields.io/badge/UI-Tauri%20v2%20%2B%20React%20%2B%20TypeScript-6366F1?style=for-the-badge" alt="Tauri v2 React" />
@@ -13,7 +13,7 @@
   </p>
 
   <p>
-    <a href="#-download--quick-start">Download v2.0.2</a> •
+    <a href="#-download--quick-start">Download v2.1.4</a> •
     <a href="#-key-features">Features</a> •
     <a href="#-how-to-use">How to Use</a> •
     <a href="DOCUMENTATION.md">Full Docs</a> •
@@ -38,7 +38,42 @@ Most desktop firewalls either overwhelm you with raw socket tables, break when a
 
 ---
 
-## ✨ What's New in v2.0.2
+## ✨ What's New in v2.1.4
+
+- **Accurate Offline Auto-Hide + Settings Toggle:** Excluded virtual/hypervisor/APIPA Ethernet adapters (VMware/VMnet, Hyper-V `vEthernet`, VirtualBox, Bluetooth, `169.254.*`) from taskbar widget online detection so it truly hides when Wi-Fi/Ethernet are disconnected, and added an **Auto-hide when offline** toggle in Settings.
+- **Tighter `AnalyticsPage` Sync:** Shortened `AnalyticsPage` window refresh (`nowTick`) from 30s to 5s and `useUsageSummaryQuery` polling from 10s to 5s to minimize lag behind the 1s taskbar widget.
+
+## ✨ Highlights from v2.1.3
+
+- **100% Unified Totals & Live Speeds:** Taskbar speed widget Session/Today/Month totals and live throughput now derive strictly from the same ETW per-app deltas (`app_delta` / `traffic_history`) used by `AnalyticsPage` and `UsageCalendarView`, eliminating the 30+ MB raw NIC header/overhead drift.
+- **Offline Zero-Rate Parity:** `build_traffic_snapshot` and `useTelemetryStore` report `0` live speed when no physical Wi-Fi/Ethernet/Mobile adapter is connected.
+- **Taskbar Widget Network Profile Selector:** Choose **All Networks**, **Auto (Active Network)**, or any saved network profile directly in Settings to scope the total shown in the taskbar widget.
+
+## ✨ Highlights from v2.1.2
+
+- **Taskbar Widget Offline Auto-Hide:** Automatically hides when Wi-Fi/Ethernet/Mobile are all disconnected and reappears immediately when back online.
+- **Monthly Usage Calendar Profile Filter:** Decoupled from the top time-range bar and upgraded with month navigation (`<`/`>`) plus **All Networks / Auto (Active Network) / Saved Profile** filtering.
+- **Inspector Modal & NSIS Upgrade Reliability:** Fixed the `useMemo` hook-order crash in `AppUsageInspectorModal.tsx` and hardened NSIS `/P /UPDATE /R` relaunch hooks (`ClearErrors`, `$R1`, `Sleep 500`, fallback `Exec`).
+
+## ✨ Highlights from v2.1.1
+
+- **Window Close & Tray Quit Reliability:** Fixed `CloseRequested` ignoring `IS_QUITTING` and dispatching `hide()` synchronously inside the close callback; tray `quit_app` now hides all windows immediately and includes a 2.5s exit watchdog so the UI never hangs open.
+- **Tabbed Settings & Hover Tooltips:** Split `SettingsPage` into 5 organized tabs synced with the Spotlight Tour, and added concise AR/EN hover tooltips (`?`) explaining every widget, rule, telemetry, and backup feature.
+- **Fixed-Frame Inspector Modal:** Kept the app title, time range bar, KPI summary cards, and historical chart pinned while the executable breakdown list scrolls & filters smoothly (even for 248-item `Windows System`).
+- **One-Click Non-Critical `Windows System` Blocking:** Re-enabled the `Windows System` toggle using `skip_critical: true` to block non-critical system binaries while keeping critical OS auth binaries (`lsass.exe`) safely allowed.
+
+## ✨ Highlights from v2.1.0
+
+- **Critical Stability & Speed Fixes**
+  - Fixed `Minified React error #185` when inspecting apps (`AppUsageInspectorModal.tsx`).
+  - Guarded `Windows System` (`is_system_critical`) family toggles against raw `immutable_guardrail` errors while keeping individual non-critical controls accessible.
+  - Added **Optimistic UI** updates for instant Allow/Block response and skipped redundant WFP filters for non-network-capable binaries in `WhitelistGuard`.
+- **Power-User Firewall & Backup (Phases 1 & 2)**
+  - **Timed Allow** (`5m / 15m / 1h` auto-revert), **Live Dropped-Packets Inspector**, **Custom IP / CIDR / Port / Protocol Rules**, **Signed Publisher / Folder Auto-Rules**, opt-in **Windows Telemetry Blocklist**, **Monthly Usage Calendar View**, and **JSON Backup Export/Import** with preview.
+- **Taskbar Widget Pro (Phases 1 & 3)**
+  - `KB/s` vs `Kb/s`, fixed unit scale, fixed numeric width, horizontal/vertical layout, safe User-Mode **CPU% / RAM%** (`GetSystemTimes` + `GlobalMemoryStatusEx`, zero `WinRing0`), inline **mini sparkline**, **multi-monitor** taskbar fallback (`Shell_SecondaryTrayWnd`), **floating desktop mode**, and **click-through (`WS_EX_TRANSPARENT`)**.
+
+## ✨ Highlights from v2.0.2
 
 - **Zero-Hang Responsiveness & Deadlock Fixes**
   - Fixed the **«Not Responding»** deadlocks triggered especially when toggling the taskbar speed widget or changing settings/hotkeys: tray handles are now updated strictly on the main thread with coalesced fire-and-forget diffs and async cached autostart; hotkey and widget shutdowns no longer wait on blocked UI calls; `wnd_proc` re-entrancy safety and lock ordering are hardened across the native Win32 widget and alert popup.
@@ -86,7 +121,7 @@ Most desktop firewalls either overwhelm you with raw socket tables, break when a
 
 ## 📥 Download & Quick Start
 
-1. Download **`NetLock_Setup.exe`** (`NetLock_2.0.2_x64-setup.exe`) from the [**v2.0.2 Release Page**](https://github.com/Ammar-AR7/NetLock/releases/tag/v2.0.2).
+1. Download **`NetLock_Setup.exe`** (`NetLock_2.1.4_x64-setup.exe`) from the [**v2.1.4 Release Page**](https://github.com/Ammar-AR7/NetLock/releases/tag/v2.1.4).
 2. Run the installer (UAC Administrator prompt required once to register and start `NetLockService` + `WinDivert` driver cleanly).
 3. Launch **NetLock** from the Start Menu or System Tray.
 
@@ -152,7 +187,27 @@ npx tauri build --ignore-version-mismatches -- --target-dir target-stage
 
 **NetLock** هو جدار حماية ذكي ومتكامل لنظام ويندوز (10/11 64-bit) مبني بلغة **Rust** و **Tauri v2 + React**؛ يتيح لك التحكم الكامل في وصول التطبيقات للإنترنت، ومراقبة الاستهلاك اللحظي والتاريخي، وتحديد سرعة التحميل والرفع لكل برنامج بدقة عالية:
 
-* **جديد الإصدار v2.0.2:**
+* **جديد الإصدار v2.1.4:**
+  * **إصلاح إخفاء ويدجت شريط المهام عند انقطاع الإنترنت + خيار في الإعدادات:** تجاهل محولات VMware/Hyper-V/VirtualBox/APIPA الوهمية حتى يختفي المؤشر فعلياً عند فصل Wi-Fi/Ethernet، مع إضافة مفتاح **«إخفاء عند انقطاع الإنترنت»** لإبقائه ظاهراً أو إخفائه حسب رغبتك.
+  * **مزامنة أسرع لصفحة التحليلات:** تقليص تحديث نافذة التحليلات من 30 ثانية إلى 5 ثوانٍ والاستعلام من 10 ثوانٍ إلى 5 ثوانٍ.
+* **مزايا الإصدار v2.1.3:**
+  * **توحيد تام لإجمالي اليوم والسرعة اللحظية:** أصبح ويدجت شريط المهام يعتمد على نفس بيانات التطبيقات (ETW `app_delta` / `traffic_history`) المعروضة في صفحة التحليلات والتقويم الشهري، ما يقضي نهائياً على فرق الـ 30+ ميجا الناتج عن ترويسات المحوّل الخام.
+  * **تصفير السرعة عند انقطاع الإنترنت:** عند فصل جميع محولات Wi-Fi/Ethernet/Mobile يعرض النظام `0` مباشرة في كل من الواجهة والويدجت.
+  * **اختيار ملف الشبكة لإجمالي الويدجت من الإعدادات:** إمكانية اختيار **كل الشبكات** أو **تلقائي (الشبكة الحالية)** أو أي **ملف شبكة محفوظ** ليظهر إجماليه في شريط المهام فوراً.
+* **مزايا الإصدار v2.1.2:**
+  * **إخفاء ويدجت شريط المهام تلقائياً عند انقطاع الإنترنت:** يختفي عند فصل الواي فاي والإيثرنت ويعود فور الاتصال.
+  * **فلتر الشبكات في التقويم الشهري:** اختيار **كل الشبكات / تلقائي (الشبكة الحالية) / ملف شبكة مخصّص** مع أزرار التنقل بين الأشهر وفصله عن فلتر الوقت العلوي.
+  * **إصلاح نافذة «تفاصيل / معاينة» والتحديث التلقائي (`NSIS`):** معالجة ترتيب `useMemo` وتحسين إعادة تشغيل البرنامج بعد التحديث التلقائي.
+* **مزايا الإصدار v2.1.1:**
+  * **إصلاح إغلاق الواجهة والخروج من أيقونة النظام:** جعل زر `X` يخفي النافذة بسلاسة بدون تعليق (مع السماح بالإغلاق الفعلي عند `IS_QUITTING`)، وإخفاء النوافذ فوراً عند «إغلاق الواجهة» مع حارس خروج (`2.5s`) لمنع بقاء العملية معلّقة.
+  * **تبويبات الإعدادات + شرح عند التمرير (`?`):** تقسيم الإعدادات إلى 5 تبويبات منظّمة متزامنة مع الجولة الإرشادية، مع شرح مختصر عند التمرير على الميزات.
+  * **نافذة «تفاصيل / معاينة» ثابتة:** تثبيت العنوان والبطاقات والرسم البياني وجعل قائمة الملفات قابلة للبحث والتمرير داخلياً.
+  * **حظر العناصر غير الحيوية في `Windows System`:** إعادة تفعيل زر التبديل عبر `skip_critical: true` مع حماية `lsass.exe` وملفات الأمان الحيوية.
+* **مزايا الإصدار v2.1.0:**
+  * إصلاح **`Minified React error #185`** عند فتح «تفاصيل / معاينة»، وحماية عائلة **`Windows System`** من خطأ `immutable_guardrail`، وتسريع السماح/الحظر بـ **`Optimistic UI`** وتقليل فلاتر `WFP` المكررة.
+  * **السماح المؤقت** (`5 د / 15 د / 1 س`)، **مراقب الحزم المرفوضة المباشر**، **القواعد المخصصة** (`IP/CIDR/Port/Protocol`)، **القواعد التلقائية للناشر الموثّق**، **قائمة حظر التتبع الاختيارية**، **تقويم الاستهلاك الشهري**، و**النسخ الاحتياطي JSON**.
+  * ترقية ويدجت شريط المهام: `KB/s` أو `Kb/s`، وحدة وعرض ثابتان، **CPU% / RAM%** آمنة بدون `WinRing0`، **شريط بياني مصغّر**، **دعم الشاشات المتعددة**، **نافذة عائمة**، و**نقر شفاف (`Click-Through`)**.
+* **مزايا الإصدار v2.0.2:**
   * **إصلاح جذري لتجمّد الواجهة (`Not Responding`):** معالجة أسباب التعليق والأقفال المتبادلة (خصوصاً عند تشغيل أو إيقاف مؤشر سرعة النت في شريط المهام)، وعزل تحديثات قائمة النظام والويدجت والاختصارات لتعمل بسلاسة دون حجب الواجهة، مع تقليل التحديثات المكرّرة وإضافة مهل أمان لأوامر المحرك بالخلفية.
 * **مزايا الإصدار v2.0.1:**
   * **مراقب السرعة على شريط المهام أصبح اختيارياً وثابتاً 100%:** يُعطل افتراضياً (يمكن تفعيله من الإعدادات أو أيقونة النظام)، ويختفي فوراً مع الإخفاء التلقائي لشريط المهام في ويندوز 10/11، ويبقى ثابتاً فوق الشريط عند النقر أو تكبير النوافذ عبر خطافات `WinEvent` فورية.

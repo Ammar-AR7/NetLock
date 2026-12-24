@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Activity, BarChart2, BarChart3, ChevronDown, ChevronUp, Network, Trash2 } from 'lucide-react';
 import { HistoricalUsageChart, LiveThroughputChart } from '@/components/charts/TrafficCharts';
+import { DroppedPacketsPanel } from '@/components/analytics/DroppedPacketsPanel';
+import { UsageCalendarView } from '@/components/analytics/UsageCalendarView';
 import { AppUsageInspectorModal } from '@/components/dashboard/AppUsageInspectorModal';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
@@ -574,7 +576,7 @@ export const AnalyticsPage: React.FC = () => {
     if (timeRange.preset === 'custom') return;
     const interval = window.setInterval(() => {
       setNowTick(Date.now());
-    }, 30_000);
+    }, 5_000);
     return () => window.clearInterval(interval);
   }, [timeRange.preset]);
 
@@ -859,6 +861,12 @@ export const AnalyticsPage: React.FC = () => {
           )}
         </div>
       </Card>
+
+      <UsageCalendarView
+        connected={connected}
+        profiles={snapshotQuery.data?.network_profiles ?? []}
+      />
+      <DroppedPacketsPanel connected={connected} />
 
       <ConfirmModal
         open={clearConfirmOpen}
