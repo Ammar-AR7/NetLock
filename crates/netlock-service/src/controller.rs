@@ -116,6 +116,8 @@ fn ensure_usage_period_rollover(rt: &mut ActiveRuntimeState, now: DateTime<Utc>)
     }
 }
 
+const SYSTEM_UNATTRIBUTED_APP_ID: &str = "__netlock_system_unattributed__";
+
 fn strip_family_icons(families: &mut [AppFamily]) {
     for fam in families.iter_mut() {
         fam.icon_base64 = None;
@@ -654,10 +656,19 @@ impl NetLockCoordinator {
             .iter()
             .any(|n| n.is_connected && !is_virtual_adapter(n));
         let (total_upload_bps, total_download_bps) = if has_connected_physical {
-            (
-                apps.iter().map(|a| a.upload_bps).sum(),
-                apps.iter().map(|a| a.download_bps).sum(),
-            )
+            let app_ul: u64 = apps.iter().map(|a| a.upload_bps).sum();
+            let app_dl: u64 = apps.iter().map(|a| a.download_bps).sum();
+            let net_ul: u64 = active_networks
+                .iter()
+                .filter(|n| n.is_connected && !is_virtual_adapter(n))
+                .map(|n| n.upload_bps)
+                .sum();
+            let net_dl: u64 = active_networks
+                .iter()
+                .filter(|n| n.is_connected && !is_virtual_adapter(n))
+                .map(|n| n.download_bps)
+                .sum();
+            (app_ul.max(net_ul), app_dl.max(net_dl))
         } else {
             (0, 0)
         };
@@ -2030,7 +2041,7 @@ impl NetLockCoordinator {
         let mut dl_total = 0u64;
         let mut rt = self.runtime.lock();
         for net in active_networks {
-            if !net.is_connected || net.is_vpn_or_warp {
+            if !net.is_connected || is_virtual_adapter(net) {
                 continue;
             }
             let prev = rt
@@ -2104,14 +2115,13 @@ impl NetLockCoordinator {
 
     fn apply_usage_totals_delta(
         &self,
-        _net_delta: (u64, u64),
-        app_delta: (u64, u64),
+        total_delta: (u64, u64),
         active_profile_id: Option<&str>,
         now: DateTime<Utc>,
     ) -> (u64, u64, u64, u64, u64, u64) {
-        // Always derive session/today/month totals from ETW per-app deltas so
-        // the taskbar widget matches traffic_history (AnalyticsPage & Calendar)
-        // exactly without raw NIC header/overhead drift.
+        // `total_delta` is `app_delta + unattributed_physical_nic_delta` (already
+        // written to `traffic_history`), so the taskbar widget matches AnalyticsPage,
+        // UsageCalendarView, AND real ISP/VMware/Hotspot usage 100%.
         let mut rt = self.runtime.lock();
         ensure_usage_period_rollover(&mut rt, now);
         let filter = Self::resolve_widget_profile_filter(
@@ -2124,7 +2134,7 @@ impl NetLockCoordinator {
             (Some(_), None) => false,
         };
         if matches {
-            let (ul_d, dl_d) = app_delta;
+            let (ul_d, dl_d) = total_delta;
             rt.session_upload_bytes = rt.session_upload_bytes.saturating_add(ul_d);
             rt.session_download_bytes = rt.session_download_bytes.saturating_add(dl_d);
             rt.today_upload_bytes = rt.today_upload_bytes.saturating_add(ul_d);
@@ -2160,9 +2170,14 @@ impl NetLockCoordinator {
                 .record_network_bytes(&active_profile.id, net_delta_total, now);
         }
         let app_delta = self.record_app_history_deltas(&traffic_snap.apps, &active_profile.id, now);
-        let _ = self.apply_usage_totals_delta(
+        let total_delta = self.record_unattributed_history_delta(
             net_delta,
             app_delta,
+            &active_profile.id,
+            now,
+        );
+        let _ = self.apply_usage_totals_delta(
+            total_delta,
             Some(&active_profile.id),
             now,
         );
@@ -2212,8 +2227,14 @@ impl NetLockCoordinator {
             }
         }
         let app_delta = self.record_app_history_deltas(&traffic_snap.apps, &active_profile.id, now);
+        let total_delta = self.record_unattributed_history_delta(
+            net_delta,
+            app_delta,
+            &active_profile.id,
+            now,
+        );
         let (s_dl, s_ul, t_dl, t_ul, m_dl, m_ul) =
-            self.apply_usage_totals_delta(net_delta, app_delta, Some(&active_profile.id), now);
+            self.apply_usage_totals_delta(total_delta, Some(&active_profile.id), now);
         traffic_snap.total_session_download_bytes = s_dl;
         traffic_snap.total_session_upload_bytes = s_ul;
         traffic_snap.total_today_download_bytes = t_dl;
@@ -2394,6 +2415,54 @@ impl NetLockCoordinator {
                 self.emit(IpcEvent::QuotaThresholdReached(alert));
             }
         }
+    }
+
+    /// Records any physical NIC bytes not attributed by ETW (e.g., VMware Bridged/NAT,
+    /// Hyper-V, WSL2, Mobile Hotspot/ICS, `PID 4` kernel downloads, or burst drops) into
+    /// `traffic_history` under `SYSTEM_UNATTRIBUTED_APP_ID`, returning the unified
+    /// `(upload, download)` delta so totals match both `traffic_history` and real ISP usage.
+    fn record_unattributed_history_delta(
+        &self,
+        net_delta: (u64, u64),
+        app_delta: (u64, u64),
+        profile_id: &str,
+        now: DateTime<Utc>,
+    ) -> (u64, u64) {
+        let unattr_ul = net_delta.0.saturating_sub(app_delta.0);
+        let unattr_dl = net_delta.1.saturating_sub(app_delta.1);
+        if unattr_ul > 0 || unattr_dl > 0 {
+            let aligned_minute = (now.minute() / 5) * 5;
+            let minute_bucket = now
+                .with_minute(aligned_minute)
+                .and_then(|d| d.with_second(0))
+                .and_then(|d| d.with_nanosecond(0))
+                .unwrap_or(now);
+            let hour_bucket = now
+                .with_minute(0)
+                .and_then(|d| d.with_second(0))
+                .and_then(|d| d.with_nanosecond(0))
+                .unwrap_or(now);
+            let day_bucket = hour_bucket.with_hour(0).unwrap_or(hour_bucket);
+
+            for (bucket_start, granularity) in [
+                (minute_bucket, HistoryGranularity::Minute),
+                (hour_bucket, HistoryGranularity::Hourly),
+                (day_bucket, HistoryGranularity::Daily),
+            ] {
+                let _ = self.store.record_traffic_bucket(&TrafficHistoryBucket {
+                    bucket_start,
+                    granularity,
+                    app_id: Some(SYSTEM_UNATTRIBUTED_APP_ID.to_string()),
+                    network_profile_id: Some(profile_id.to_string()),
+                    upload_bytes: unattr_ul,
+                    download_bytes: unattr_dl,
+                });
+            }
+        }
+        (
+            app_delta.0.saturating_add(unattr_ul),
+            app_delta.1.saturating_add(unattr_dl),
+        )
     }
 
     fn record_app_history_deltas(

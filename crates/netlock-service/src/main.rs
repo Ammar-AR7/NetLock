@@ -1545,19 +1545,22 @@ mod tests {
             }
         }
         let tick = last_tick.expect("traffic tick emitted");
-        assert_eq!(tick.total_upload_bps, 100);
-        assert_eq!(tick.total_download_bps, 400);
-        assert_eq!(tick.total_session_upload_bytes, 250);
-        assert_eq!(tick.total_session_download_bytes, 1_000);
-        assert_eq!(tick.total_today_upload_bytes, 250);
-        assert_eq!(tick.total_today_download_bytes, 1_000);
-        assert_eq!(tick.total_month_upload_bytes, 250);
-        assert_eq!(tick.total_month_download_bytes, 1_000);
+        // Live speed and totals unify physical NIC (capturing VMware/Hotspot/kernel traffic)
+        // with ETW per-app deltas (`max(net, app)`), and persist the unattributed difference
+        // into `traffic_history` so AnalyticsPage & taskbar widget stay 100% identical.
+        assert_eq!(tick.total_upload_bps, 150);
+        assert_eq!(tick.total_download_bps, 600);
+        assert_eq!(tick.total_session_upload_bytes, 400);
+        assert_eq!(tick.total_session_download_bytes, 1_500);
+        assert_eq!(tick.total_today_upload_bytes, 400);
+        assert_eq!(tick.total_today_download_bytes, 1_500);
+        assert_eq!(tick.total_month_upload_bytes, 400);
+        assert_eq!(tick.total_month_download_bytes, 1_500);
 
         let polled = coord.build_traffic_snapshot();
-        assert_eq!(polled.total_upload_bps, 100);
-        assert_eq!(polled.total_download_bps, 400);
-        assert_eq!(polled.total_session_upload_bytes, 250);
-        assert_eq!(polled.total_session_download_bytes, 1_000);
+        assert_eq!(polled.total_upload_bps, 150);
+        assert_eq!(polled.total_download_bps, 600);
+        assert_eq!(polled.total_session_upload_bytes, 400);
+        assert_eq!(polled.total_session_download_bytes, 1_500);
     }
 }

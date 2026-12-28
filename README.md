@@ -5,7 +5,7 @@
   <p>جدار حماية ذكي لويندوز، وحارس استهلاك الشبكة وإدارة التبعيات بالوقت الحقيقي</p>
 
   <p>
-    <a href="https://github.com/Ammar-AR7/NetLock/releases/tag/v2.1.4"><img src="https://img.shields.io/badge/Release-v2.1.4-10B981?style=for-the-badge" alt="Release v2.1.4" /></a>
+    <a href="https://github.com/Ammar-AR7/NetLock/releases/tag/v2.1.5"><img src="https://img.shields.io/badge/Release-v2.1.5-10B981?style=for-the-badge" alt="Release v2.1.5" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0EA5E9?style=for-the-badge" alt="Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/Engine-Rust%20%2B%20WFP%20%2B%20ETW%20%2B%20WinDivert-F97316?style=for-the-badge" alt="Rust WFP ETW WinDivert" />
     <img src="https://img.shields.io/badge/UI-Tauri%20v2%20%2B%20React%20%2B%20TypeScript-6366F1?style=for-the-badge" alt="Tauri v2 React" />
@@ -13,7 +13,7 @@
   </p>
 
   <p>
-    <a href="#-download--quick-start">Download v2.1.4</a> •
+    <a href="#-download--quick-start">Download v2.1.5</a> •
     <a href="#-key-features">Features</a> •
     <a href="#-how-to-use">How to Use</a> •
     <a href="DOCUMENTATION.md">Full Docs</a> •
@@ -38,7 +38,12 @@ Most desktop firewalls either overwhelm you with raw socket tables, break when a
 
 ---
 
-## ✨ What's New in v2.1.4
+## ✨ What's New in v2.1.5
+
+- **Exact ISP-Grade Accounting (VMware / Hyper-V / Hotspot / Kernel):** Any physical NIC traffic not attributed to a user-mode app by ETW (such as VMware Bridged/NAT, Hyper-V/WSL2, Windows Mobile Hotspot/ICS, `PID 4` kernel downloads, or burst drops) is now recorded into `traffic_history` under **System / VM / Hotspot** (`__netlock_system_unattributed__`).
+- **Zero Drift, Zero Lost Bytes:** Totals (`Session` / `Today` / `Month`) and live speeds now equal `max(physical_nic, etw_apps)` in **both** the taskbar widget and `AnalyticsPage` / Monthly Calendar, while excluding virtual adapters (`VMnet`, `vEthernet`, VPN, loopback) from `accumulate_net_deltas` to avoid double-counting.
+
+## ✨ Highlights from v2.1.4
 
 - **Accurate Offline Auto-Hide + Settings Toggle:** Excluded virtual/hypervisor/APIPA Ethernet adapters (VMware/VMnet, Hyper-V `vEthernet`, VirtualBox, Bluetooth, `169.254.*`) from taskbar widget online detection so it truly hides when Wi-Fi/Ethernet are disconnected, and added an **Auto-hide when offline** toggle in Settings.
 - **Tighter `AnalyticsPage` Sync:** Shortened `AnalyticsPage` window refresh (`nowTick`) from 30s to 5s and `useUsageSummaryQuery` polling from 10s to 5s to minimize lag behind the 1s taskbar widget.
@@ -121,7 +126,7 @@ Most desktop firewalls either overwhelm you with raw socket tables, break when a
 
 ## 📥 Download & Quick Start
 
-1. Download **`NetLock_Setup.exe`** (`NetLock_2.1.4_x64-setup.exe`) from the [**v2.1.4 Release Page**](https://github.com/Ammar-AR7/NetLock/releases/tag/v2.1.4).
+1. Download **`NetLock_Setup.exe`** (`NetLock_2.1.5_x64-setup.exe`) from the [**v2.1.5 Release Page**](https://github.com/Ammar-AR7/NetLock/releases/tag/v2.1.5).
 2. Run the installer (UAC Administrator prompt required once to register and start `NetLockService` + `WinDivert` driver cleanly).
 3. Launch **NetLock** from the Start Menu or System Tray.
 
@@ -187,7 +192,10 @@ npx tauri build --ignore-version-mismatches -- --target-dir target-stage
 
 **NetLock** هو جدار حماية ذكي ومتكامل لنظام ويندوز (10/11 64-bit) مبني بلغة **Rust** و **Tauri v2 + React**؛ يتيح لك التحكم الكامل في وصول التطبيقات للإنترنت، ومراقبة الاستهلاك اللحظي والتاريخي، وتحديد سرعة التحميل والرفع لكل برنامج بدقة عالية:
 
-* **جديد الإصدار v2.1.4:**
+* **جديد الإصدار v2.1.5:**
+  * **دقة حسبة 100% (شاملة VMware وHyper-V ونقطة الاتصال والنظام):** تسجيل فرق المحوّل الفعلي غير المنسوب لتطبيق محدد في `traffic_history` تحت بند **«حركة النظام / VM / نقطة الاتصال»** (`__netlock_system_unattributed__`)، لتُحسب كل بيانات التحميل الفعلية (حتى 5+ GB داخل الآلات الوهمية أو PowerShell) مع بقاء تطابق تام بين ويدجت شريط المهام وصفحة التحليلات والتقويم الشهري.
+  * **منع الازدواجية في الحساب:** استبعاد المحولات الافتراضية (`VMnet` / `vEthernet` / `VPN`) من `accumulate_net_deltas` واستخدام `max(physical_nic, etw_apps)` لكل من السرعة اللحظية والإجمالي.
+* **مزايا الإصدار v2.1.4:**
   * **إصلاح إخفاء ويدجت شريط المهام عند انقطاع الإنترنت + خيار في الإعدادات:** تجاهل محولات VMware/Hyper-V/VirtualBox/APIPA الوهمية حتى يختفي المؤشر فعلياً عند فصل Wi-Fi/Ethernet، مع إضافة مفتاح **«إخفاء عند انقطاع الإنترنت»** لإبقائه ظاهراً أو إخفائه حسب رغبتك.
   * **مزامنة أسرع لصفحة التحليلات:** تقليص تحديث نافذة التحليلات من 30 ثانية إلى 5 ثوانٍ والاستعلام من 10 ثوانٍ إلى 5 ثوانٍ.
 * **مزايا الإصدار v2.1.3:**

@@ -1,4 +1,4 @@
-# NetLock — Complete Technical & Contributor Documentation (`v2.1.4`)
+# NetLock — Complete Technical & Contributor Documentation (`v2.1.5`)
 
 > Master reference for **users, contributors, maintainers, and AI coding agents** working on NetLock.
 > For a concise quick-start map tailored to AI agents, see [`AGENTS.md`](AGENTS.md).
@@ -28,7 +28,7 @@
 13. [Build, Test, Package & Release Runbook](#13-build-test-package--release-runbook)
 14. [Version Bump Checklist](#14-version-bump-checklist)
 15. [Known Non-Blocking Follow-Ups & Gotchas](#15-known-non-blocking-follow-ups--gotchas)
-16. [Release History (`v1.0.0` → `v2.1.4`)](#16-release-history)
+16. [Release History (`v1.0.0` → `v2.1.5`)](#16-release-history)
 
 ---
 
@@ -42,7 +42,7 @@
   - **Process Lineage v2** groups desktop apps with dedicated helper executables and tracks shared runtimes (`node.exe`, `cmd.exe`, `powershell.exe`, `msedgewebview2.exe`) with fail-closed conflict detection.
   - **Real-time ETW + WinDivert** provide accurate per-app historical analytics, blocked-attempt accounting, UDP/TCP outbound detection, and per-app KB/s throttling.
 - **License:** Dual-licensed under `MIT OR Apache-2.0`.
-- **Current Version:** `2.1.4` (`PROTOCOL_VERSION = 2`, SQLite `schema_migrations = 5`).
+- **Current Version:** `2.1.5` (`PROTOCOL_VERSION = 2`, SQLite `schema_migrations = 5`).
 
 ### نظرة عامة بالعربية
 **NetLock** جدار حماية ذكي ومراقب استهلاك شبكة ومحدّد سرعة لنظام ويندوز 10/11 (64-bit)، مبني بـ **Rust** (خدمة ويندوز مستقلة + محرك WFP/ETW/WinDivert + SQLite) مع واجهة سطح مكتب خفيفة بتقنية **Tauri v2 + React 19**. هذا الملف هو المرجع الشامل لأي مطوّر أو مستخدم أو وكيل ذكاء اصطناعي يريد فهم المعمارية أو التعديل أو البناء أو إصدار نسخ جديدة.
@@ -520,6 +520,7 @@ Also bump `PROTOCOL_VERSION` in `crates/netlock-ipc/src/lib.rs` only on breaking
 
 | Version | Highlights |
 | :--- | :--- |
+| **`v2.1.5`** | Added ISP-grade unattributed physical NIC accounting (`record_unattributed_history_delta` -> `__netlock_system_unattributed__` in `traffic_history`, rendered as `System / VM / Hotspot` in `AnalyticsPage.tsx`): captures VMware Bridged/NAT, Hyper-V, WSL2, Mobile Hotspot/ICS, `PID 4` kernel downloads, and ETW burst drops; excluded virtual adapters from `accumulate_net_deltas` to prevent double-counting; unified totals and live bps to `max(physical_nic, etw_apps)` with 100% parity between the taskbar widget, `AnalyticsPage`, and Monthly Calendar. |
 | **`v2.1.4`** | Fixed taskbar widget offline auto-hide by excluding virtual/hypervisor/APIPA Ethernet adapters (VMware/VMnet, Hyper-V `vEthernet`, VirtualBox, Bluetooth, `169.254.*`) via `is_physical_online_adapter`; added `taskbar_widget_auto_hide_offline` toggle in Settings (default `true`); tightened `AnalyticsPage` `nowTick` (`30s` → `5s`) and `useUsageSummaryQuery` polling (`10s` → `5s`) to keep charts aligned with the 1s widget. |
 | **`v2.1.3`** | Unified Session/Today/Month totals and live throughput across the taskbar speed widget, `AnalyticsPage`, and `UsageCalendarView`: `apply_usage_totals_delta` now accumulates strictly ETW per-app deltas (`app_delta`, matching `traffic_history`) instead of raw NIC bytes (eliminating 30+ MB overhead drift); `build_traffic_snapshot` and `useTelemetryStore` derive total live bps from ETW app rates gated on a connected physical Wi-Fi/Ethernet/Mobile adapter; added `taskbar_widget_network_profile_id` (`all` / `auto` / saved profile ID) selector in Settings to filter the taskbar widget total by network profile with instant SQLite reload. |
 | **`v2.1.2`** | Auto-hid the taskbar speed widget when offline (no connected Wi-Fi/Ethernet/Mobile adapter) and restored it automatically on reconnect; added network profile filtering (`All Networks`, `Auto / Active Network`, and every saved profile) + month navigation to the independent Monthly Usage Calendar View; fixed `AppUsageInspectorModal` Rules-of-Hooks crash (`useMemo` moved above early return); hardened NSIS passive upgrade hooks and relaunch (`ClearErrors`, `$R1`, `Sleep 500`, fallback `Exec`, removed `/T` from `taskkill /IM netlock.exe`). |

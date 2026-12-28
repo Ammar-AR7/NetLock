@@ -18,6 +18,7 @@ export const UsageCalendarView: React.FC<UsageCalendarViewProps> = ({ connected,
 
   const [monthOffset, setMonthOffset] = useState(0);
   const [selectedProfile, setSelectedProfile] = useState<string>('all');
+  const [selectedSource, setSelectedSource] = useState<string>('');
 
   const activeProfileId = useTelemetryStore((s) => {
     const net =
@@ -55,7 +56,13 @@ export const UsageCalendarView: React.FC<UsageCalendarViewProps> = ({ connected,
   }, [monthOffset, isAr]);
 
   // Independent full-month query so the calendar is never affected by the top TimeRangeFilterBar.
-  const monthQuery = useUsageSummaryQuery(connected, startIso, endIso, resolvedProfileId, null);
+  const monthQuery = useUsageSummaryQuery(
+    connected,
+    startIso,
+    endIso,
+    resolvedProfileId,
+    selectedSource || null
+  );
 
   const { days, maxBytes, monthTotal } = useMemo(() => {
     const byDay = new Map<number, number>();
@@ -108,6 +115,17 @@ export const UsageCalendarView: React.FC<UsageCalendarViewProps> = ({ connected,
               <NextIcon className="w-3.5 h-3.5" />
             </button>
           </div>
+          <select
+            value={selectedSource}
+            onChange={(e) => setSelectedSource(e.target.value)}
+            aria-label={isAr ? 'تصفية حسب نطاق الحركة' : 'Filter by traffic source'}
+            className="rounded-xl border border-[var(--surface-border)] bg-[var(--surface-card)] px-2.5 py-1 text-xs font-semibold"
+          >
+            <option value="">{isAr ? 'كل الحركة' : 'All Traffic'}</option>
+            <option value="__netlock_system_unattributed__">
+              {isAr ? 'حركة النظام / VM / نقطة الاتصال' : 'System / VM / Hotspot'}
+            </option>
+          </select>
           <select
             value={selectedProfile}
             onChange={(e) => setSelectedProfile(e.target.value)}
