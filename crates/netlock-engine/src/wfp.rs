@@ -1,10 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::c_void;
 use std::net::Ipv4Addr;
 use std::path::Path;
 
 use netlock_domain::{
-    AppFamily, DomainError, DomainResult, EngineStatus, FirewallEngine, FirewallMode, RuleAction,
+    AppFamily, CustomRule, CustomRuleDirection, CustomRuleProtocol, DomainError, DomainResult,
+    EngineStatus, FirewallEngine, FirewallMode, RuleAction, TelemetryCategoryState,
     normalize_windows_path,
 };
 use parking_lot::Mutex;
@@ -17,10 +18,11 @@ use windows::Win32::Foundation::{
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE,
     FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_CONDITION_VALUE0, FWP_MATCH_EQUAL,
-    FWP_MATCH_FLAGS_ALL_SET, FWP_UINT16,
+    FWP_MATCH_FLAGS_ALL_SET, FWP_MATCH_RANGE, FWP_RANGE0, FWP_RANGE_TYPE, FWP_UINT16,
     FWP_UINT32, FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_VALUE0, FWPM_ACTION0,
     FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_FLAGS, FWPM_CONDITION_IP_LOCAL_PORT,
-    FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0,
+    FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT,
+    FWPM_DISPLAY_DATA0,
     FWPM_FILTER0, FWPM_FILTER_CONDITION0, FWPM_FILTER_ENUM_TEMPLATE0, FWPM_FILTER_FLAG_NONE,
     FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
     FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_PROVIDER0,
@@ -66,8 +68,148 @@ pub enum FilterConditionSpec {
     Loopback,
     AppExePath(String),
     RemotePort(u16),
+    RemotePortRange(u16, u16),
     LocalPort(u16),
     RemoteIpv4(Ipv4Addr),
+    RemoteIpv4Mask(Ipv4Addr, u32),
+    IpProtocol(u8),
+}
+
+/// Parses an IPv4 address or CIDR string (e.g. `192.168.1.0/24` or `1.1.1.1`) into `(addr, mask)`.
+pub fn parse_ipv4_cidr(input: &str) -> Option<(Ipv4Addr, u32)> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+        let ip: Ipv4Addr = ip_part.trim().parse().ok()?;
+        let prefix: u32 = prefix_part.trim().parse().ok()?;
+        if prefix > 32 {
+            return None;
+        }
+        let mask = if prefix == 0 {
+            0
+        } else {
+            u32::MAX << (32 - prefix)
+        };
+        Some((ip, mask))
+    } else {
+        let ip: Ipv4Addr = trimmed.parse().ok()?;
+        Some((ip, u32::MAX))
+    }
+}
+
+/// Parses a single port (`443`) or inclusive port range (`49152-65534`).
+pub fn parse_port_range(input: &str) -> Option<(u16, u16)> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((a, b)) = trimmed.split_once('-') {
+        let lo: u16 = a.trim().parse().ok()?;
+        let hi: u16 = b.trim().parse().ok()?;
+        if lo == 0 || hi == 0 {
+            return None;
+        }
+        Some((lo.min(hi), lo.max(hi)))
+    } else {
+        let port: u16 = trimmed.parse().ok()?;
+        if port == 0 {
+            return None;
+        }
+        Some((port, port))
+    }
+}
+
+/// Compiles user-defined custom rules (weight 11 for Block, weight 7 for Allow)
+/// plus opt-in telemetry blocklist CIDR blocks (weight 11).
+pub fn build_extra_policy_filters(
+    mode: FirewallMode,
+    quota_cut_active: bool,
+    custom_rules: &[CustomRule],
+    telemetry_enabled: bool,
+    telemetry_categories: &BTreeMap<String, TelemetryCategoryState>,
+) -> Vec<PlannedFilter> {
+    if mode == FirewallMode::Paused {
+        return Vec::new();
+    }
+    let mut plan = Vec::new();
+
+    for rule in custom_rules {
+        if !rule.enabled {
+            continue;
+        }
+        let (action, weight) = match rule.action {
+            RuleAction::Block => (FilterActionKind::Block, 11),
+            RuleAction::Allow => {
+                if quota_cut_active {
+                    continue;
+                }
+                (FilterActionKind::Permit, 7)
+            }
+            RuleAction::Inherit => continue,
+        };
+
+        let mut conditions = Vec::new();
+        if let Some(ref exe) = rule.app_exe_path {
+            let trimmed = exe.trim();
+            if !trimmed.is_empty() {
+                conditions.push(FilterConditionSpec::AppExePath(trimmed.to_string()));
+            }
+        }
+        let mut ip_scope = IpFamilyScope::Both;
+        if let Some(ref cidr) = rule.remote_cidr {
+            if let Some((addr, mask)) = parse_ipv4_cidr(cidr) {
+                conditions.push(FilterConditionSpec::RemoteIpv4Mask(addr, mask));
+                ip_scope = IpFamilyScope::V4Only;
+            } else {
+                continue;
+            }
+        }
+        if let Some(ref pr) = rule.remote_port_range {
+            if let Some((lo, hi)) = parse_port_range(pr) {
+                if lo == hi {
+                    conditions.push(FilterConditionSpec::RemotePort(lo));
+                } else {
+                    conditions.push(FilterConditionSpec::RemotePortRange(lo, hi));
+                }
+            } else {
+                continue;
+            }
+        }
+        match rule.protocol {
+            CustomRuleProtocol::Any => {}
+            CustomRuleProtocol::Tcp => conditions.push(FilterConditionSpec::IpProtocol(6)),
+            CustomRuleProtocol::Udp => conditions.push(FilterConditionSpec::IpProtocol(17)),
+        }
+        if conditions.is_empty() {
+            continue;
+        }
+        let include_inbound_accept = !matches!(rule.direction, CustomRuleDirection::Outbound);
+        plan.push(PlannedFilter {
+            name: format!("NetLock Custom: {}", rule.name),
+            weight,
+            action,
+            conditions,
+            ip_scope,
+            include_inbound_accept,
+        });
+    }
+
+    for (cat_id, addr, mask) in
+        crate::telemetry_blocklist::active_telemetry_block_cidrs(telemetry_enabled, telemetry_categories)
+    {
+        plan.push(PlannedFilter {
+            name: format!("NetLock Telemetry Block ({cat_id}): {addr}"),
+            weight: 11,
+            action: FilterActionKind::Block,
+            conditions: vec![FilterConditionSpec::RemoteIpv4Mask(addr, mask)],
+            ip_scope: IpFamilyScope::V4Only,
+            include_inbound_accept: false,
+        });
+    }
+
+    plan
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -354,6 +496,14 @@ pub fn build_policy_plan(
                         // Active Session or Scoped Runtime Permit overrides default/standalone Block while running under an Allow parent
                         continue;
                     }
+                    // In WhitelistGuard mode, non-network-capable executables are already covered
+                    // by the weight-1 catch-all Block, avoiding thousands of redundant WFP filters.
+                    if mode == FirewallMode::WhitelistGuard
+                        && !exe.network_capable
+                        && !seen_allow_paths.contains(&norm)
+                    {
+                        continue;
+                    }
                     if seen_block_paths.insert(norm) {
                         plan.push(PlannedFilter {
                             name: format!("NetLock Block: {}", exe.name),
@@ -425,6 +575,9 @@ struct WfpState {
     handle: Option<HANDLE>,
     active_filter_ids: Vec<u64>,
     last_error: Option<String>,
+    custom_rules: Vec<CustomRule>,
+    telemetry_enabled: bool,
+    telemetry_categories: BTreeMap<String, TelemetryCategoryState>,
 }
 
 unsafe impl Send for WfpState {}
@@ -459,6 +612,9 @@ impl WfpFirewallEngine {
             handle: None,
             active_filter_ids: Vec::new(),
             last_error: None,
+            custom_rules: Vec::new(),
+            telemetry_enabled: false,
+            telemetry_categories: BTreeMap::new(),
         };
         if let Err(err) = Self::ensure_session_locked(&mut st) {
             warn!("WFP engine standby (non-fatal if non-elevated): {err}");
@@ -627,6 +783,7 @@ impl WfpFirewallEngine {
         // Hold heap allocations alive until all layer filters are added, then free cleanly!
         let mut app_blobs: Vec<*mut FWP_BYTE_BLOB> = Vec::new();
         let mut v4_masks: Vec<Box<FWP_V4_ADDR_AND_MASK>> = Vec::new();
+        let mut ranges: Vec<Box<FWP_RANGE0>> = Vec::new();
         let mut cond_arr = Vec::with_capacity(planned.conditions.len());
 
         for spec in &planned.conditions {
@@ -682,6 +839,60 @@ impl WfpFirewallEngine {
                     };
                     cond.conditionValue.Anonymous.v4AddrMask = addr_mask.as_mut();
                     v4_masks.push(addr_mask);
+                    cond_arr.push(cond);
+                }
+                FilterConditionSpec::RemoteIpv4Mask(ip, mask) => {
+                    let mut addr_mask = Box::new(FWP_V4_ADDR_AND_MASK {
+                        addr: u32::from(*ip),
+                        mask: *mask,
+                    });
+                    let mut cond = FWPM_FILTER_CONDITION0 {
+                        fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                        matchType: FWP_MATCH_EQUAL,
+                        conditionValue: FWP_CONDITION_VALUE0 {
+                            r#type: FWP_V4_ADDR_MASK,
+                            ..Default::default()
+                        },
+                    };
+                    cond.conditionValue.Anonymous.v4AddrMask = addr_mask.as_mut();
+                    v4_masks.push(addr_mask);
+                    cond_arr.push(cond);
+                }
+                FilterConditionSpec::RemotePortRange(lo, hi) => {
+                    let mut range = Box::new(FWP_RANGE0 {
+                        valueLow: FWP_VALUE0 {
+                            r#type: FWP_UINT16,
+                            ..Default::default()
+                        },
+                        valueHigh: FWP_VALUE0 {
+                            r#type: FWP_UINT16,
+                            ..Default::default()
+                        },
+                    });
+                    range.valueLow.Anonymous.uint16 = *lo;
+                    range.valueHigh.Anonymous.uint16 = *hi;
+                    let mut cond = FWPM_FILTER_CONDITION0 {
+                        fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
+                        matchType: FWP_MATCH_RANGE,
+                        conditionValue: FWP_CONDITION_VALUE0 {
+                            r#type: FWP_RANGE_TYPE,
+                            ..Default::default()
+                        },
+                    };
+                    cond.conditionValue.Anonymous.rangeValue = range.as_mut();
+                    ranges.push(range);
+                    cond_arr.push(cond);
+                }
+                FilterConditionSpec::IpProtocol(proto) => {
+                    let mut cond = FWPM_FILTER_CONDITION0 {
+                        fieldKey: FWPM_CONDITION_IP_PROTOCOL,
+                        matchType: FWP_MATCH_EQUAL,
+                        conditionValue: FWP_CONDITION_VALUE0 {
+                            r#type: FWP_UINT8,
+                            ..Default::default()
+                        },
+                    };
+                    cond.conditionValue.Anonymous.uint8 = *proto;
                     cond_arr.push(cond);
                 }
                 FilterConditionSpec::AppExePath(path) => {
@@ -811,7 +1022,7 @@ impl FirewallEngine for WfpFirewallEngine {
         let self_exe = std::env::current_exe()
             .ok()
             .map(|p| p.to_string_lossy().into_owned());
-        let plan = build_policy_plan(
+        let mut plan = build_policy_plan(
             mode,
             warp_dns_guard_enabled,
             update_block_enabled,
@@ -823,6 +1034,13 @@ impl FirewallEngine for WfpFirewallEngine {
         );
 
         let mut st = self.state.lock();
+        plan.extend(build_extra_policy_filters(
+            mode,
+            quota_cut_active,
+            &st.custom_rules,
+            st.telemetry_enabled,
+            &st.telemetry_categories,
+        ));
         let engine = match Self::ensure_session_locked(&mut st) {
             Ok(h) => h,
             Err(err) => {
@@ -913,6 +1131,20 @@ impl FirewallEngine for WfpFirewallEngine {
             service_installed: false,
             last_error: st.last_error.clone(),
         }
+    }
+
+    fn set_custom_rules(&self, rules: Vec<CustomRule>) {
+        self.state.lock().custom_rules = rules;
+    }
+
+    fn set_telemetry_blocklist(
+        &self,
+        enabled: bool,
+        categories: BTreeMap<String, TelemetryCategoryState>,
+    ) {
+        let mut st = self.state.lock();
+        st.telemetry_enabled = enabled;
+        st.telemetry_categories = categories;
     }
 }
 

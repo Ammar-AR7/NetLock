@@ -1,9 +1,75 @@
-use netlock_domain::AppSettings;
+use netlock_domain::{AppSettings, NetworkAdapterKind};
 use netlock_ipc::TrafficSnapshot;
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 
 use crate::tray::TrayRuntimeState;
+
+fn default_speed_unit() -> String {
+    "bytes".to_string()
+}
+
+fn default_unit_mode() -> String {
+    "auto".to_string()
+}
+
+fn default_layout() -> String {
+    "horizontal".to_string()
+}
+
+/// Returns true only for a connected **physical** Wi-Fi / Ethernet / Mobile adapter
+/// with at least one routable (non-APIPA) IP address. Excludes VMware/Hyper-V/VirtualBox/VPN.
+pub fn is_physical_online_adapter(n: &netlock_domain::ActiveNetworkInfo) -> bool {
+    if !n.is_connected || n.is_vpn_or_warp {
+        return false;
+    }
+    if !matches!(
+        n.kind,
+        NetworkAdapterKind::Wifi | NetworkAdapterKind::Ethernet | NetworkAdapterKind::Mobile
+    ) {
+        return false;
+    }
+    let combined = format!(
+        "{} {}",
+        n.interface_name.to_ascii_lowercase(),
+        n.friendly_name.to_ascii_lowercase()
+    );
+    const VIRTUAL_TOKENS: &[&str] = &[
+        "vmware",
+        "vmnet",
+        "virtualbox",
+        "vbox",
+        "vethernet",
+        "hyper-v",
+        "wi-fi direct",
+        "virtual adapter",
+        "bluetooth",
+        "loopback",
+        "npcap",
+        "teredo",
+        "6to4",
+        "isatap",
+        "tailscale",
+        "zerotier",
+        "nordlynx",
+    ];
+    if VIRTUAL_TOKENS.iter().any(|tok| combined.contains(tok)) {
+        return false;
+    }
+    let has_routable_v4 = n
+        .ipv4_addresses
+        .iter()
+        .any(|ip| !ip.starts_with("169.254.") && ip != "0.0.0.0" && !ip.is_empty());
+    let has_v6 = n
+        .ipv6_addresses
+        .iter()
+        .any(|ip| !ip.starts_with("fe80:") && ip != "::1" && !ip.is_empty());
+    has_routable_v4 || has_v6
+}
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaskbarWidgetConfig {
@@ -14,6 +80,28 @@ pub struct TaskbarWidgetConfig {
     pub offset_y: i32,
     pub locale: String,
     pub theme: String,
+    #[serde(default = "default_speed_unit")]
+    pub speed_unit: String,
+    #[serde(default = "default_unit_mode")]
+    pub unit_mode: String,
+    #[serde(default = "default_true")]
+    pub fixed_width: bool,
+    #[serde(default = "default_layout")]
+    pub layout: String,
+    #[serde(default)]
+    pub show_cpu: bool,
+    #[serde(default)]
+    pub show_ram: bool,
+    #[serde(default)]
+    pub show_sparkline: bool,
+    #[serde(default)]
+    pub multi_monitor: bool,
+    #[serde(default)]
+    pub floating_mode: bool,
+    #[serde(default)]
+    pub click_through: bool,
+    #[serde(default = "default_true")]
+    pub auto_hide_offline: bool,
 }
 
 impl Default for TaskbarWidgetConfig {
@@ -26,6 +114,17 @@ impl Default for TaskbarWidgetConfig {
             offset_y: 0,
             locale: "ar".to_string(),
             theme: "dark".to_string(),
+            speed_unit: default_speed_unit(),
+            unit_mode: default_unit_mode(),
+            fixed_width: true,
+            layout: default_layout(),
+            show_cpu: false,
+            show_ram: false,
+            show_sparkline: false,
+            multi_monitor: false,
+            floating_mode: false,
+            click_through: false,
+            auto_hide_offline: true,
         }
     }
 }
@@ -80,6 +179,21 @@ pub fn sanitize_config(mut cfg: TaskbarWidgetConfig) -> TaskbarWidgetConfig {
     cfg.theme = normalize_theme(&cfg.theme);
     cfg.offset_x = cfg.offset_x.clamp(-4000, 4000);
     cfg.offset_y = cfg.offset_y.clamp(-4000, 4000);
+    cfg.speed_unit = if cfg.speed_unit.trim().eq_ignore_ascii_case("bits") {
+        "bits".to_string()
+    } else {
+        "bytes".to_string()
+    };
+    cfg.unit_mode = match cfg.unit_mode.trim().to_ascii_lowercase().as_str() {
+        "kb" => "kb".to_string(),
+        "mb" => "mb".to_string(),
+        _ => "auto".to_string(),
+    };
+    cfg.layout = if cfg.layout.trim().eq_ignore_ascii_case("vertical") {
+        "vertical".to_string()
+    } else {
+        "horizontal".to_string()
+    };
     cfg
 }
 
@@ -92,27 +206,149 @@ fn widget_layout_changed(a: &TaskbarWidgetConfig, b: &TaskbarWidgetConfig) -> bo
         || a.offset_x != b.offset_x
         || a.offset_y != b.offset_y
         || a.locale != b.locale
+        || a.speed_unit != b.speed_unit
+        || a.unit_mode != b.unit_mode
+        || a.fixed_width != b.fixed_width
+        || a.layout != b.layout
+        || a.show_cpu != b.show_cpu
+        || a.show_ram != b.show_ram
+        || a.show_sparkline != b.show_sparkline
+        || a.multi_monitor != b.multi_monitor
+        || a.floating_mode != b.floating_mode
+        || a.click_through != b.click_through
+        || a.auto_hide_offline != b.auto_hide_offline
 }
 
-pub fn format_speed_rate(bps: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = 1024.0 * 1024.0;
-    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
-
-    let v = bps as f64;
-    if v < KB {
-        format!("{bps} B/s")
-    } else if v < 100.0 * KB {
-        format!("{:.2} KB/s", v / KB)
-    } else if v < MB {
-        format!("{:.1} KB/s", v / KB)
-    } else if v < 100.0 * MB {
-        format!("{:.2} MB/s", v / MB)
-    } else if v < GB {
-        format!("{:.1} MB/s", v / MB)
+/// Formats throughput in bytes/s (`KB/s`) or bits/s (`Kb/s`), honoring fixed unit & width.
+pub fn format_speed_rate_with(
+    bps: u64,
+    speed_unit: &str,
+    unit_mode: &str,
+    fixed_width: bool,
+) -> String {
+    let is_bits = speed_unit.eq_ignore_ascii_case("bits");
+    let raw = if is_bits {
+        (bps as f64) * 8.0
     } else {
-        format!("{:.2} GB/s", v / GB)
+        bps as f64
+    };
+    let (u_b, u_k, u_m, u_g) = if is_bits {
+        ("b/s", "Kb/s", "Mb/s", "Gb/s")
+    } else {
+        ("B/s", "KB/s", "MB/s", "GB/s")
+    };
+    const K: f64 = 1024.0;
+    const M: f64 = 1024.0 * 1024.0;
+    const G: f64 = 1024.0 * 1024.0 * 1024.0;
+
+    let out = match unit_mode {
+        "kb" => format!("{:.1} {u_k}", raw / K),
+        "mb" => format!("{:.2} {u_m}", raw / M),
+        _ => {
+            if raw < K {
+                format!("{} {u_b}", raw.round() as u64)
+            } else if raw < 100.0 * K {
+                format!("{:.2} {u_k}", raw / K)
+            } else if raw < M {
+                format!("{:.1} {u_k}", raw / K)
+            } else if raw < 100.0 * M {
+                format!("{:.2} {u_m}", raw / M)
+            } else if raw < G {
+                format!("{:.1} {u_m}", raw / M)
+            } else {
+                format!("{:.2} {u_g}", raw / G)
+            }
+        }
+    };
+    if fixed_width {
+        format!("{out:>10}")
+    } else {
+        out
     }
+}
+
+#[allow(dead_code)]
+pub fn format_speed_rate(bps: u64) -> String {
+    format_speed_rate_with(bps, "bytes", "auto", false)
+}
+
+/// Pure User-Mode CPU & RAM sampling using `GetSystemTimes` + `GlobalMemoryStatusEx`
+/// (zero kernel drivers / no WinRing0).
+fn append_sys_metrics(mut base: String, show_cpu: bool, show_ram: bool) -> String {
+    if !show_cpu && !show_ram {
+        return base;
+    }
+    let (cpu_pct, ram_pct) = sample_cpu_ram_percent();
+    if show_cpu {
+        if let Some(c) = cpu_pct {
+            base.push_str(&format!("  C:{c}%"));
+        }
+    }
+    if show_ram {
+        if let Some(r) = ram_pct {
+            base.push_str(&format!("  R:{r}%"));
+        }
+    }
+    base
+}
+
+#[cfg(windows)]
+fn sample_cpu_ram_percent() -> (Option<u32>, Option<u32>) {
+    use std::sync::Mutex;
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows::Win32::System::Threading::GetSystemTimes;
+
+    static PREV: Mutex<Option<(u64, u64, u64)>> = Mutex::new(None);
+
+    let ft_to_u64 = |ft: FILETIME| -> u64 { ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64 };
+
+    let cpu = unsafe {
+        let mut idle = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        if GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).is_ok() {
+            let i = ft_to_u64(idle);
+            let k = ft_to_u64(kernel);
+            let u = ft_to_u64(user);
+            let mut prev = PREV.lock().unwrap_or_else(|p| p.into_inner());
+            let pct = prev.and_then(|(pi, pk, pu)| {
+                let di = i.saturating_sub(pi);
+                let dk = k.saturating_sub(pk);
+                let du = u.saturating_sub(pu);
+                let total = dk.saturating_add(du);
+                if total == 0 {
+                    None
+                } else {
+                    let busy = total.saturating_sub(di);
+                    Some(((busy.saturating_mul(100)) / total).min(100) as u32)
+                }
+            });
+            *prev = Some((i, k, u));
+            pct
+        } else {
+            None
+        }
+    };
+
+    let ram = unsafe {
+        let mut mem = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        if GlobalMemoryStatusEx(&mut mem).is_ok() {
+            Some(mem.dwMemoryLoad.min(100))
+        } else {
+            None
+        }
+    };
+
+    (cpu, ram)
+}
+
+#[cfg(not(windows))]
+fn sample_cpu_ram_percent() -> (Option<u32>, Option<u32>) {
+    (None, None)
 }
 
 pub fn format_total_bytes(bytes: u64) -> String {
@@ -304,7 +540,7 @@ mod win_widget {
         WM_APP, WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDBLCLK,
         WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP,
         WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     const AC_SRC_OVER_U8: u8 = 0;
@@ -341,6 +577,7 @@ mod win_widget {
         total_session_bytes: u64,
         total_today_bytes: u64,
         total_month_bytes: u64,
+        online: bool,
         app: Option<AppHandle>,
         tray_state: Option<TrayRuntimeState>,
     }
@@ -1279,15 +1516,25 @@ mod win_widget {
         let cfg = &data.config;
         let dpi = get_effective_dpi(hwnd);
         let scale = dpi as f32 / 96.0;
-        let up_text = format_speed_rate(data.upload_bps);
-        let down_text = format_speed_rate(data.download_bps);
+        let up_text = format_speed_rate_with(
+            data.upload_bps,
+            &cfg.speed_unit,
+            &cfg.unit_mode,
+            cfg.fixed_width,
+        );
+        let down_text = format_speed_rate_with(
+            data.download_bps,
+            &cfg.speed_unit,
+            &cfg.unit_mode,
+            cfg.fixed_width,
+        );
         let total_raw = match cfg.metric.as_str() {
             "session" => data.total_session_bytes,
             "month" => data.total_month_bytes,
             _ => data.total_today_bytes,
         };
         let total_lbl = total_label(&cfg.metric, &cfg.locale);
-        let total_val = format_total_bytes(total_raw);
+        let total_val = append_sys_metrics(format_total_bytes(total_raw), cfg.show_cpu, cfg.show_ram);
         let rtl = cfg.locale == "ar";
 
         let (
@@ -1382,12 +1629,12 @@ mod win_widget {
             layout.pad_x + layout.speed_col_w + layout.col_gap
         };
 
-        // Column 1: upload / download arrows + rates (always crisp LTR reading for units).
+        // Column 1: download (top) / upload (bottom) arrows + rates (always crisp LTR reading for units).
         composite_text(
             &mut dst,
             &mut txt,
             font_arrow,
-            "↑:",
+            "↓:",
             RECT {
                 left: speed_x,
                 top: top_y,
@@ -1396,13 +1643,13 @@ mod win_widget {
             },
             false,
             false,
-            up_color,
+            down_color,
         );
         composite_text(
             &mut dst,
             &mut txt,
             font_speed,
-            &up_text,
+            &down_text,
             RECT {
                 left: speed_x + layout.arrow_w,
                 top: top_y,
@@ -1418,7 +1665,7 @@ mod win_widget {
             &mut dst,
             &mut txt,
             font_arrow,
-            "↓:",
+            "↑:",
             RECT {
                 left: speed_x,
                 top: bot_y,
@@ -1427,13 +1674,13 @@ mod win_widget {
             },
             false,
             false,
-            down_color,
+            up_color,
         );
         composite_text(
             &mut dst,
             &mut txt,
             font_speed,
-            &down_text,
+            &up_text,
             RECT {
                 left: speed_x + layout.arrow_w,
                 top: bot_y,
@@ -1444,6 +1691,35 @@ mod win_widget {
             false,
             primary_color,
         );
+
+        if cfg.show_sparkline {
+            let max_bps = data.upload_bps.max(data.download_bps).max(1) as f32;
+            let bar_h = (2.0 * scale).round().max(1.0) as i32;
+            let w = layout.win_w;
+            let h = layout.win_h;
+            let dl_w = ((w as f32 - 8.0) * (data.download_bps as f32 / max_bps).clamp(0.0, 1.0)) as i32;
+            let y_bar = (h - bar_h - 2).max(0);
+            if dl_w > 0 && w > 8 {
+                let x0 = 4;
+                let x1 = (x0 + dl_w).min(w - 4);
+                let col = if light_taskbar { (16u8, 185u8, 129u8, 170u8) } else { (52u8, 211u8, 153u8, 190u8) };
+                let pixels = dst.pixels_mut();
+                for yy in y_bar..(y_bar + bar_h).min(h) {
+                    let row = (yy as usize) * (w as usize);
+                    for xx in x0..x1 {
+                        let idx = (row + xx as usize) * 4;
+                        if idx + 3 < pixels.len() {
+                            let a = col.3 as u32;
+                            let inv = 255 - a;
+                            pixels[idx] = ((col.2 as u32 * a + pixels[idx] as u32 * inv) / 255) as u8;
+                            pixels[idx + 1] = ((col.1 as u32 * a + pixels[idx + 1] as u32 * inv) / 255) as u8;
+                            pixels[idx + 2] = ((col.0 as u32 * a + pixels[idx + 2] as u32 * inv) / 255) as u8;
+                            pixels[idx + 3] = pixels[idx + 3].max(col.3);
+                        }
+                    }
+                }
+            }
+        }
 
         // Column 2: optional cumulative total readout.
         if cfg.show_total {
@@ -1545,13 +1821,28 @@ mod win_widget {
             }
             let data = lock_shared().clone();
             let dpi = get_effective_dpi(hwnd);
-            let up_text = format_speed_rate(data.upload_bps);
-            let down_text = format_speed_rate(data.download_bps);
+            let up_text = format_speed_rate_with(
+                data.upload_bps,
+                &data.config.speed_unit,
+                &data.config.unit_mode,
+                data.config.fixed_width,
+            );
+            let down_text = format_speed_rate_with(
+                data.download_bps,
+                &data.config.speed_unit,
+                &data.config.unit_mode,
+                data.config.fixed_width,
+            );
             let total_raw = match data.config.metric.as_str() {
                 "session" => data.total_session_bytes,
                 "month" => data.total_month_bytes,
                 _ => data.total_today_bytes,
             };
+            let total_val_fmt = append_sys_metrics(
+                format_total_bytes(total_raw),
+                data.config.show_cpu,
+                data.config.show_ram,
+            );
             let layout = {
                 let Ok(mut state) = state_rc.try_borrow_mut() else {
                     return;
@@ -1567,7 +1858,7 @@ mod win_widget {
                     &up_text,
                     &down_text,
                     total_label(&data.config.metric, &data.config.locale),
-                    &format_total_bytes(total_raw),
+                    &total_val_fmt,
                 )
             };
             render_and_present(hwnd, state_rc, &data, &layout);
@@ -1588,9 +1879,39 @@ mod win_widget {
             return;
         }
 
+        // Auto-hide the widget cleanly whenever no physical network (Wi-Fi/Ethernet/Mobile) is connected
+        // and the user has `auto_hide_offline` enabled.
+        if data.config.auto_hide_offline && !data.online {
+            hide_widget(hwnd, state_rc);
+            return;
+        }
+
+        // Apply click-through (WS_EX_TRANSPARENT) style dynamically whenever config updates.
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let want = WS_EX_TRANSPARENT.0 as isize;
+            let next_ex = if data.config.click_through {
+                ex | want
+            } else {
+                ex & !want
+            };
+            if next_ex != ex {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
+            }
+        }
+
         let shell_hwnd_opt = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }
             .ok()
-            .filter(|h| !h.is_invalid() && unsafe { IsWindow(Some(*h)).as_bool() });
+            .filter(|h| !h.is_invalid() && unsafe { IsWindow(Some(*h)).as_bool() })
+            .or_else(|| {
+                if data.config.multi_monitor {
+                    unsafe { FindWindowW(w!("Shell_SecondaryTrayWnd"), None) }
+                        .ok()
+                        .filter(|h| !h.is_invalid() && unsafe { IsWindow(Some(*h)).as_bool() })
+                } else {
+                    None
+                }
+            });
         let tray_hwnd_opt = shell_hwnd_opt.and_then(|sh| {
             unsafe { FindWindowExW(Some(sh), None, w!("TrayNotifyWnd"), None) }
                 .ok()
@@ -1634,12 +1955,13 @@ mod win_widget {
         };
 
         // Critical Windows 10/11 auto-hide check: hidden taskbars stay WS_VISIBLE while sliding off-screen.
-        if !is_taskbar_revealed(shell_rect, mon_rect) {
+        // When floating_mode is enabled, keep the floating widget visible over the desktop.
+        if !data.config.floating_mode && !is_taskbar_revealed(shell_rect, mon_rect) {
             hide_widget(hwnd, state_rc);
             return;
         }
 
-        if is_fullscreen_covering_monitor(hwnd, shell_hwnd, mon_rect) {
+        if !data.config.floating_mode && is_fullscreen_covering_monitor(hwnd, shell_hwnd, mon_rect) {
             hide_widget(hwnd, state_rc);
             return;
         }
@@ -1659,13 +1981,28 @@ mod win_widget {
         let scale = dpi as f32 / 96.0;
         let shell_thickness = shell_rect.width().min(shell_rect.height()).max(24);
 
-        let up_text = format_speed_rate(data.upload_bps);
-        let down_text = format_speed_rate(data.download_bps);
+        let up_text = format_speed_rate_with(
+            data.upload_bps,
+            &data.config.speed_unit,
+            &data.config.unit_mode,
+            data.config.fixed_width,
+        );
+        let down_text = format_speed_rate_with(
+            data.download_bps,
+            &data.config.speed_unit,
+            &data.config.unit_mode,
+            data.config.fixed_width,
+        );
         let total_raw = match data.config.metric.as_str() {
             "session" => data.total_session_bytes,
             "month" => data.total_month_bytes,
             _ => data.total_today_bytes,
         };
+        let total_val_fmt = append_sys_metrics(
+            format_total_bytes(total_raw),
+            data.config.show_cpu,
+            data.config.show_ram,
+        );
         let gap = (6.0 * scale).round() as i32;
 
         let (layout, x, y, moved, resized, need_show, should_paint) = {
@@ -1683,7 +2020,7 @@ mod win_widget {
                 &up_text,
                 &down_text,
                 total_label(&data.config.metric, &data.config.locale),
-                &format_total_bytes(total_raw),
+                &total_val_fmt,
             );
             let (x, y) = compute_taskbar_anchor(
                 shell_rect,
@@ -2394,6 +2731,17 @@ mod win_widget {
                 offset_y: settings.taskbar_widget_offset_y,
                 locale: settings.locale.clone(),
                 theme: g.config.theme.clone(),
+                speed_unit: settings.taskbar_widget_speed_unit.clone(),
+                unit_mode: settings.taskbar_widget_unit_mode.clone(),
+                fixed_width: settings.taskbar_widget_fixed_width,
+                layout: settings.taskbar_widget_layout.clone(),
+                show_cpu: settings.taskbar_widget_show_cpu,
+                show_ram: settings.taskbar_widget_show_ram,
+                show_sparkline: settings.taskbar_widget_show_sparkline,
+                multi_monitor: settings.taskbar_widget_multi_monitor,
+                floating_mode: settings.taskbar_widget_floating_mode,
+                click_through: settings.taskbar_widget_click_through,
+                auto_hide_offline: settings.taskbar_widget_auto_hide_offline,
             });
             let c = widget_layout_changed(&g.config, &next);
             let ec = g.config.enabled != next.enabled;
@@ -2432,23 +2780,29 @@ mod win_widget {
         let sess = pick_total_bytes(snap, "session");
         let today = pick_total_bytes(snap, "today");
         let month = pick_total_bytes(snap, "month");
+        let online = snap.active_networks.iter().any(is_physical_online_adapter);
 
-        let changed = {
+        let (data_changed, online_changed, enabled) = {
             let mut g = lock_shared();
-            let c = g.upload_bps != snap.total_upload_bps
+            let oc = g.online != online;
+            let c = oc
+                || g.upload_bps != snap.total_upload_bps
                 || g.download_bps != snap.total_download_bps
                 || g.total_session_bytes != sess
                 || g.total_today_bytes != today
                 || g.total_month_bytes != month;
+            g.online = online;
             g.upload_bps = snap.total_upload_bps;
             g.download_bps = snap.total_download_bps;
             g.total_session_bytes = sess;
             g.total_today_bytes = today;
             g.total_month_bytes = month;
-            c && g.config.enabled
+            (c && g.config.enabled, oc, g.config.enabled)
         };
 
-        if changed {
+        if enabled && online_changed {
+            post_to_widget(WM_APP_CONFIG_UPDATED);
+        } else if data_changed {
             post_to_widget(WM_APP_DATA_UPDATED);
         }
     }
@@ -2720,5 +3074,58 @@ mod tests {
             ..TaskbarWidgetConfig::default()
         });
         assert!(widget_layout_changed(&a, &c));
+    }
+
+    #[test]
+    fn is_physical_online_adapter_excludes_virtual_and_apipa() {
+        let base = |name: &str, ipv4: &str, kind: NetworkAdapterKind, is_connected: bool| {
+            netlock_domain::ActiveNetworkInfo {
+                adapter_guid: "{TEST}".into(),
+                interface_name: name.into(),
+                friendly_name: name.into(),
+                ssid: None,
+                kind,
+                is_connected,
+                is_vpn_or_warp: false,
+                ipv4_addresses: vec![ipv4.into()],
+                ipv6_addresses: vec![],
+                assigned_profile_id: "default".into(),
+                assigned_profile_name: "Default".into(),
+                upload_bps: 0,
+                download_bps: 0,
+                upload_bytes_session: 0,
+                download_bytes_session: 0,
+            }
+        };
+        assert!(is_physical_online_adapter(&base(
+            "Intel(R) Wi-Fi 6 AX201",
+            "192.168.1.50",
+            NetworkAdapterKind::Wifi,
+            true
+        )));
+        assert!(!is_physical_online_adapter(&base(
+            "VMware Virtual Ethernet Adapter for VMnet8",
+            "192.168.120.1",
+            NetworkAdapterKind::Ethernet,
+            true
+        )));
+        assert!(!is_physical_online_adapter(&base(
+            "vEthernet (WSL)",
+            "172.24.16.1",
+            NetworkAdapterKind::Ethernet,
+            true
+        )));
+        assert!(!is_physical_online_adapter(&base(
+            "Realtek PCIe GbE",
+            "169.254.12.3",
+            NetworkAdapterKind::Ethernet,
+            true
+        )));
+        assert!(!is_physical_online_adapter(&base(
+            "Intel(R) Wi-Fi 6 AX201",
+            "192.168.1.50",
+            NetworkAdapterKind::Wifi,
+            false
+        )));
     }
 }

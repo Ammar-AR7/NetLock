@@ -625,11 +625,24 @@ fn main() {
                     });
                 }
 
+                let app_close = app.handle().clone();
                 let win_clone = main_window.clone();
                 main_window.on_window_event(move |event| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        if IS_QUITTING.load(Ordering::SeqCst) {
+                            return;
+                        }
                         api.prevent_close();
-                        let _ = win_clone.hide();
+                        // Dispatch hide onto the next event-loop tick so Windows/WebView2 never drops or deadlocks the close click.
+                        let win_hide = win_clone.clone();
+                        if app_close
+                            .run_on_main_thread(move || {
+                                let _ = win_hide.hide();
+                            })
+                            .is_err()
+                        {
+                            let _ = win_clone.hide();
+                        }
                     }
                 });
             }

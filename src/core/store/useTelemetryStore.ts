@@ -16,12 +16,24 @@ interface TelemetryState {
   pushTick: (tick: TrafficSnapshot) => void;
 }
 
-function sumRates(networks: ActiveNetworkInfo[]): { uploadBps: number; downloadBps: number } {
+function sumAppRates(
+  apps: AppTrafficStats[],
+  networks: ActiveNetworkInfo[]
+): { uploadBps: number; downloadBps: number } {
+  const hasConnectedPhysical = networks.some(
+    (n) =>
+      n.is_connected &&
+      !n.is_vpn_or_warp &&
+      (n.kind === 'wifi' || n.kind === 'ethernet' || n.kind === 'mobile')
+  );
+  if (!hasConnectedPhysical) {
+    return { uploadBps: 0, downloadBps: 0 };
+  }
   let uploadBps = 0;
   let downloadBps = 0;
-  for (const n of networks) {
-    uploadBps += n.upload_bps;
-    downloadBps += n.download_bps;
+  for (const a of apps) {
+    uploadBps += a.upload_bps;
+    downloadBps += a.download_bps;
   }
   return { uploadBps, downloadBps };
 }
@@ -101,7 +113,10 @@ export const useTelemetryStore = create<TelemetryState>((set) => ({
   totalDownloadBps: 0,
   seedFromSnapshot: (snapshot) =>
     set(() => {
-      const { uploadBps, downloadBps } = sumRates(snapshot.active_networks);
+      const { uploadBps, downloadBps } = sumAppRates(
+        snapshot.traffic_stats,
+        snapshot.active_networks
+      );
       const { appsById, appsByPath } = indexAppStats(snapshot.traffic_stats);
       return {
         activeNetworks: snapshot.active_networks,
@@ -113,8 +128,8 @@ export const useTelemetryStore = create<TelemetryState>((set) => ({
       };
     }),
   setActiveNetworks: (networks) =>
-    set(() => {
-      const { uploadBps, downloadBps } = sumRates(networks);
+    set((state) => {
+      const { uploadBps, downloadBps } = sumAppRates(state.apps, networks);
       return {
         activeNetworks: networks,
         totalUploadBps: uploadBps,

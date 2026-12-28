@@ -336,6 +336,11 @@ const ar = {
     taskbarWidgetOffsetResetBtn: 'إعادة ضبط موضع المؤشر',
     taskbarWidgetHint:
       'اسحب المؤشر بالماوس لتحريكه، أو انقر بزر الماوس الأيمن لتغيير المقياس، أو انقر نقراً مزدوجاً لفتح التحليلات.',
+    taskbarWidgetProfileLabel: 'ملف الشبكة للإجمالي',
+    taskbarWidgetProfileAll: 'كل الشبكات',
+    taskbarWidgetProfileAuto: 'تلقائي (الشبكة الحالية)',
+    taskbarWidgetProfileHint:
+      'اختر الشبكة التي يُحسب إجماليها في مؤشر شريط المهام: كل الشبكات، تلقائي حسب الشبكة النشطة، أو ملف شبكة محفوظ.',
     newInstallNotifyLabel: 'تنبيه فوري عند تثبيت برنامج جديد',
     newInstallNotifyDesc:
       'يرصد البرامج الجديدة تلقائياً ويعرض تنبيهاً مع المسار وزر فتح المجلد للسماح أو الحظر فوراً.',
@@ -731,6 +736,11 @@ const en = {
     taskbarWidgetOffsetResetBtn: 'Reset Widget Position',
     taskbarWidgetHint:
       'Drag to reposition, right-click to switch metric or hide, or double-click to open Analytics.',
+    taskbarWidgetProfileLabel: 'Total usage network profile',
+    taskbarWidgetProfileAll: 'All Networks',
+    taskbarWidgetProfileAuto: 'Auto (Active Network)',
+    taskbarWidgetProfileHint:
+      'Choose which network profile total appears in the taskbar widget: all networks, auto (active), or a specific saved profile.',
     newInstallNotifyLabel: 'Notify immediately when a new app is installed',
     newInstallNotifyDesc:
       'Detects newly installed programs and pops up an alert with full path and an Open Folder button so you can allow or block right away.',

@@ -214,6 +214,42 @@ export const GuidePage: React.FC = () => {
           })}
         </div>
       </Card>
+
+      {/* What's New Quick Reference (v2.1.0) */}
+      <Card className="p-4 sm:p-5 space-y-3">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <h2 className="text-sm font-bold flex items-center gap-2">
+            <Sparkles className="w-4 h-4 text-[var(--primary-color)]" />
+            <span>{isAr ? 'دليل مزايا التحديث الجديد v2.1.0' : 'What’s New in v2.1.0 — Quick Guide'}</span>
+          </h2>
+          <Badge variant="success">v2.1.0</Badge>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
+          {(isAr
+            ? [
+                ['السماح المؤقت (5 د / 15 د / 1 س)', 'من نافذة Ask-to-Connect اختر المدة وسيعود التطبيق للحظر تلقائياً بعد انتهائها.'],
+                ['مراقب الحزم المرفوضة وتقويم الشهر', 'في صفحة «السجل والتحليلات» راجع الحزم المحظورة مباشرة (IP/Port) وخريطة الاستهلاك اليومي.'],
+                ['القواعد المخصصة والتلقائية وحظر التتبع', 'في «الإعدادات» أضف قواعد CIDR/Port، وقواعد الناشر الموثّق، وفعّل Telemetry Blocklist الاختيارية.'],
+                ['النسخ الاحتياطي JSON مع معاينة', 'صدّر القواعد والإعدادات أو استوردها بعد معاينة عدد القواعد قبل التطبيق.'],
+                ['ويدجت شريط المهام المتقدم', 'دعم KB/s أو Kb/s، وحدة وعرض ثابتان، CPU%/RAM% آمنة بدون WinRing0، شريط مصغّر، الشاشات المتعددة، الوضع العائم، وClick-Through.'],
+                ['حماية Windows System والسرعة الفورية', 'حماية تلقائية لعائلة النظام الحيوية لمنع خطأ immutable_guardrail وتحديث Optimistic UI فوري عند السماح/الحظر.'],
+              ]
+            : [
+                ['Timed Allow (5m / 15m / 1h)', 'Grant temporary access from Ask-to-Connect prompts; NetLock automatically reverts the app to Block on expiry.'],
+                ['Dropped-Packets Inspector & Calendar', 'Open Analytics to inspect live blocked attempts (IP/Port/Protocol) and browse the monthly usage heatmap.'],
+                ['Custom, Auto & Telemetry Rules', 'Open Settings to add IP/CIDR/Port/Protocol rules, signed-publisher/folder auto-rules, and opt-in telemetry blocking.'],
+                ['JSON Backup Export / Import', 'Export rules and settings to JSON, preview diffs before applying, and restore across machines cleanly.'],
+                ['Taskbar Widget Pro (User-Mode)', 'Switch KB/s vs Kb/s, fixed scale/width, horizontal/vertical layout, safe CPU%/RAM% (no WinRing0), sparkline, multi-monitor, floating mode, and click-through.'],
+                ['Windows System Guard & Instant Toggle', 'Protected critical system families prevent immutable_guardrail errors, and Allow/Block toggles apply optimistically for instant UI feedback.'],
+              ]
+          ).map(([title, desc]) => (
+            <div key={title} className="rounded-xl border border-[var(--surface-border)] bg-slate-500/5 p-3 space-y-1">
+              <p className="font-bold text-[var(--foreground)]">{title}</p>
+              <p className="text-[11px] text-[var(--muted-text)] leading-relaxed">{desc}</p>
+            </div>
+          ))}
+        </div>
+      </Card>
     </div>
   );
 };

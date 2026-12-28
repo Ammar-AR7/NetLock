@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Activity, BarChart2, BarChart3, ChevronDown, ChevronUp, Network, Trash2 } from 'lucide-react';
 import { HistoricalUsageChart, LiveThroughputChart } from '@/components/charts/TrafficCharts';
+import { DroppedPacketsPanel } from '@/components/analytics/DroppedPacketsPanel';
+import { UsageCalendarView } from '@/components/analytics/UsageCalendarView';
 import { AppUsageInspectorModal } from '@/components/dashboard/AppUsageInspectorModal';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
@@ -284,6 +286,14 @@ const TopConsumersCard: React.FC<TopConsumersCardProps> = React.memo(
         byKey.set(key, existing);
       };
 
+      const SYSTEM_UNATTRIBUTED_APP_ID = '__netlock_system_unattributed__';
+      const resolveSyntheticLabel = (appId: string): string =>
+        appId === SYSTEM_UNATTRIBUTED_APP_ID
+          ? language === 'ar'
+            ? 'حركة النظام / VM / نقطة الاتصال'
+            : 'System / VM / Hotspot'
+          : appId;
+
       if (topProfileId !== '') {
         for (const p of topProfileSummaryData?.per_app ?? []) {
           const fam = famByExeId.get(p.app_id) ?? null;
@@ -293,7 +303,7 @@ const TopConsumersCard: React.FC<TopConsumersCardProps> = React.memo(
             key,
             fam?.id ?? p.app_id,
             fam?.icon_base64 ?? exe?.icon_base64 ?? null,
-            fam?.name ?? exe?.name ?? p.app_id,
+            fam?.name ?? exe?.name ?? resolveSyntheticLabel(p.app_id),
             fam,
             0,
             0,
@@ -350,7 +360,7 @@ const TopConsumersCard: React.FC<TopConsumersCardProps> = React.memo(
             key,
             fam?.id ?? p.app_id,
             fam?.icon_base64 ?? exe?.icon_base64 ?? null,
-            fam?.name ?? exe?.name ?? p.app_id,
+            fam?.name ?? exe?.name ?? resolveSyntheticLabel(p.app_id),
             fam,
             0,
             0,
@@ -370,7 +380,7 @@ const TopConsumersCard: React.FC<TopConsumersCardProps> = React.memo(
           return b.downloadBps + b.uploadBps - (a.downloadBps + a.uploadBps);
         })
         .slice(0, 50);
-    }, [families, fallbackStats, telemetryApps, summaryData, topProfileSummaryData, topProfileId, isLive]);
+    }, [families, fallbackStats, telemetryApps, summaryData, topProfileSummaryData, topProfileId, isLive, language]);
 
     const maxConsumerBytes = Math.max(1, ...topConsumers.map((c) => c.totalBytes));
 
@@ -574,7 +584,7 @@ export const AnalyticsPage: React.FC = () => {
     if (timeRange.preset === 'custom') return;
     const interval = window.setInterval(() => {
       setNowTick(Date.now());
-    }, 30_000);
+    }, 5_000);
     return () => window.clearInterval(interval);
   }, [timeRange.preset]);
 
@@ -713,9 +723,12 @@ export const AnalyticsPage: React.FC = () => {
               <select
                 value={selectedAppId}
                 onChange={(e) => setSelectedAppId(e.target.value)}
-                className="h-8 max-w-[140px] rounded-xl border border-[var(--surface-border)] bg-[var(--surface-card)] px-2 text-[11px] font-semibold"
+                className="h-8 max-w-[200px] rounded-xl border border-[var(--surface-border)] bg-[var(--surface-card)] px-2 text-[11px] font-semibold"
               >
                 <option value="">{t.filterAll}</option>
+                <option value="__netlock_system_unattributed__">
+                  {language === 'ar' ? 'حركة النظام / VM / نقطة الاتصال' : 'System / VM / Hotspot'}
+                </option>
                 {(snapshotQuery.data?.families ?? []).flatMap((fam) =>
                   fam.executables.map((exe) => (
                     <option key={exe.id} value={exe.id}>
@@ -859,6 +872,12 @@ export const AnalyticsPage: React.FC = () => {
           )}
         </div>
       </Card>
+
+      <UsageCalendarView
+        connected={connected}
+        profiles={snapshotQuery.data?.network_profiles ?? []}
+      />
+      <DroppedPacketsPanel connected={connected} />
 
       <ConfirmModal
         open={clearConfirmOpen}
