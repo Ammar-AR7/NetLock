@@ -624,6 +624,20 @@ pub fn setup_tray(app: &tauri::App, tray_state: TrayRuntimeState) -> tauri::Resu
                 IS_QUITTING.store(true, Ordering::SeqCst);
                 let app_handle = app.clone();
                 let state_clone = tray_state_menu.clone();
+                // Hide visible UI windows immediately so quitting always feels instant.
+                let app_hide = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    for label in ["main", "alert-popup", "splash"] {
+                        if let Some(w) = app_hide.get_webview_window(label) {
+                            let _ = w.hide();
+                        }
+                    }
+                });
+                // Watchdog ensures the desktop UI process never lingers as a zombie if a worker teardown stalls.
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(2500));
+                    std::process::exit(0);
+                });
                 // Run shutdown joins and exit off the event-listener callback so
                 // Tauri's global_event_listeners mutex is never held during teardown.
                 tauri::async_runtime::spawn_blocking(move || {

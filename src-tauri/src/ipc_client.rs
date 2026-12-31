@@ -375,8 +375,24 @@ pub fn spawn_event_subscriber(
             }
 
             loop {
-                match read_bounded_line(&mut reader, &mut line_bytes, max_frame).await {
-                    Ok(0) => {
+                // Service emits a TrafficTick every 1s; if the pipe stays completely silent
+                // for 15s (e.g., stalled handle after Sleep/Hibernate), reconnect cleanly.
+                let read_res = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    read_bounded_line(&mut reader, &mut line_bytes, max_frame),
+                )
+                .await;
+                match read_res {
+                    Err(_) => {
+                        conn_state.set_status(
+                            &app,
+                            false,
+                            "timeout",
+                            Some("Service event stream timed out (reconnecting after resume).".to_string()),
+                        );
+                        break;
+                    }
+                    Ok(Ok(0)) => {
                         conn_state.set_status(
                             &app,
                             false,
@@ -385,7 +401,7 @@ pub fn spawn_event_subscriber(
                         );
                         break;
                     }
-                    Ok(_) => {
+                    Ok(Ok(_)) => {
                         let Ok(line_str) = std::str::from_utf8(&line_bytes) else {
                             continue;
                         };
@@ -398,11 +414,11 @@ pub fn spawn_event_subscriber(
                             handle_ipc_event(&app, &alerts_state, &tray_state, event);
                         }
                     }
-                    Err(PipeError::Codec(e)) => {
+                    Ok(Err(PipeError::Codec(e))) => {
                         conn_state.set_status(&app, false, "protocol_error", Some(e.to_string()));
                         break;
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         conn_state.set_status(&app, false, "disconnected", Some(e.to_string()));
                         break;
                     }

@@ -544,8 +544,8 @@ export const DashboardPage: React.FC = () => {
               setExpandedFamilies((prev) => ({ ...prev, [id]: !prev[id] }));
             }
           }}
-          onSetFamilyRule={(family_id, action) =>
-            setFamilyRule.mutate({ family_id, action })
+          onSetFamilyRule={(family_id, action, skip_critical) =>
+            setFamilyRule.mutate({ family_id, action, skip_critical })
           }
           onSetExecutableRule={(exe_id, action) =>
             setExecutableRule.mutate({ exe_id, action })

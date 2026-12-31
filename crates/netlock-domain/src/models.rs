@@ -550,6 +550,8 @@ pub enum ActivityEventKind {
     PanicReset,
     ServiceStateChanged,
     NewAppInstalled,
+    TimedAllowExpired,
+    AutoRuleApplied,
 }
 
 /// Single entry in the live activity log.
@@ -618,6 +620,123 @@ pub struct WindowsUpdateBlockReport {
     pub restored_from_snapshot: bool,
 }
 
+/// Protocol scope for a custom WFP rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomRuleProtocol {
+    #[default]
+    Any,
+    Tcp,
+    Udp,
+}
+
+/// Direction scope for a custom WFP rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomRuleDirection {
+    #[default]
+    Both,
+    Outbound,
+    Inbound,
+}
+
+/// User-defined fine-grained WFP rule (global or per-application IP/CIDR/port/protocol).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomRule {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub action: RuleAction,
+    #[serde(default)]
+    pub app_exe_path: Option<String>,
+    #[serde(default)]
+    pub remote_cidr: Option<String>,
+    #[serde(default)]
+    pub remote_port_range: Option<String>,
+    #[serde(default)]
+    pub protocol: CustomRuleProtocol,
+    #[serde(default)]
+    pub direction: CustomRuleDirection,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// Match strategy for automatic rules applied to newly discovered executables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoRuleMatchKind {
+    #[default]
+    Publisher,
+    Folder,
+}
+
+/// Automatic allow/block rule matching a verified Authenticode publisher or install folder prefix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublisherAutoRule {
+    pub id: String,
+    pub pattern: String,
+    #[serde(default)]
+    pub match_kind: AutoRuleMatchKind,
+    pub action: RuleAction,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// Three-state policy for an opt-in Windows telemetry / spy blocklist category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TelemetryCategoryState {
+    #[default]
+    Ignore,
+    Block,
+    Allow,
+}
+
+/// Deduplicated dropped-packet event captured from WFP NetEvents (`FwpmNetEventSubscribe0`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DroppedPacketEvent {
+    pub key: String,
+    pub first_seen_at: DateTime<Utc>,
+    pub last_seen_at: DateTime<Utc>,
+    pub count: u64,
+    pub exe_path: String,
+    pub app_name: String,
+    pub remote_addr: String,
+    pub remote_port: u16,
+    pub protocol: String,
+    pub direction: String,
+    pub filter_id: u64,
+    pub filter_name: Option<String>,
+}
+
+/// Active temporary allow entry automatically reverted to `Block` when `expires_at` passes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimedAllowEntry {
+    pub scope: String,
+    pub target_id: String,
+    pub label: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+fn default_widget_speed_unit() -> String {
+    "bytes".to_string()
+}
+
+fn default_widget_unit_mode() -> String {
+    "auto".to_string()
+}
+
+fn default_widget_layout() -> String {
+    "horizontal".to_string()
+}
+
+fn default_widget_network_profile() -> String {
+    "all".to_string()
+}
+
 /// Global settings synchronized across service SQLite and Tauri UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -635,6 +754,36 @@ pub struct AppSettings {
     pub taskbar_widget_offset_x: i32,
     pub taskbar_widget_offset_y: i32,
     pub notify_on_new_app_install: bool,
+    #[serde(default = "default_widget_speed_unit")]
+    pub taskbar_widget_speed_unit: String,
+    #[serde(default = "default_widget_unit_mode")]
+    pub taskbar_widget_unit_mode: String,
+    #[serde(default = "default_true")]
+    pub taskbar_widget_fixed_width: bool,
+    #[serde(default = "default_widget_layout")]
+    pub taskbar_widget_layout: String,
+    #[serde(default)]
+    pub taskbar_widget_show_cpu: bool,
+    #[serde(default)]
+    pub taskbar_widget_show_ram: bool,
+    #[serde(default)]
+    pub taskbar_widget_show_sparkline: bool,
+    #[serde(default)]
+    pub taskbar_widget_multi_monitor: bool,
+    #[serde(default)]
+    pub taskbar_widget_floating_mode: bool,
+    #[serde(default)]
+    pub taskbar_widget_click_through: bool,
+    #[serde(default = "default_widget_network_profile")]
+    pub taskbar_widget_network_profile_id: String,
+    #[serde(default = "default_true")]
+    pub taskbar_widget_auto_hide_offline: bool,
+    #[serde(default)]
+    pub telemetry_blocklist_enabled: bool,
+    #[serde(default)]
+    pub telemetry_categories: std::collections::BTreeMap<String, TelemetryCategoryState>,
+    #[serde(default)]
+    pub excluded_adapter_guids: Vec<String>,
 }
 
 impl Default for AppSettings {
@@ -653,6 +802,21 @@ impl Default for AppSettings {
             taskbar_widget_offset_x: 0,
             taskbar_widget_offset_y: 0,
             notify_on_new_app_install: true,
+            taskbar_widget_speed_unit: default_widget_speed_unit(),
+            taskbar_widget_unit_mode: default_widget_unit_mode(),
+            taskbar_widget_fixed_width: true,
+            taskbar_widget_layout: default_widget_layout(),
+            taskbar_widget_show_cpu: false,
+            taskbar_widget_show_ram: false,
+            taskbar_widget_show_sparkline: false,
+            taskbar_widget_multi_monitor: false,
+            taskbar_widget_floating_mode: false,
+            taskbar_widget_click_through: false,
+            taskbar_widget_network_profile_id: default_widget_network_profile(),
+            taskbar_widget_auto_hide_offline: true,
+            telemetry_blocklist_enabled: false,
+            telemetry_categories: std::collections::BTreeMap::new(),
+            excluded_adapter_guids: Vec::new(),
         }
     }
 }
@@ -663,6 +827,7 @@ impl Default for AppSettings {
 pub enum AskToConnectDecision {
     AllowWithFamily,
     AllowOnceSession,
+    AllowTemporarily { duration_secs: u64 },
     Block,
 }
 

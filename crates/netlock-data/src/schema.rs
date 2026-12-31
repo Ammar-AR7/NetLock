@@ -125,6 +125,28 @@ CREATE TABLE IF NOT EXISTS wu_service_snapshots (
     snapshot_taken_at TEXT NOT NULL,
     blocked_by_netlock INTEGER NOT NULL DEFAULT 1
 );
+
+CREATE TABLE IF NOT EXISTS custom_rules (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    action TEXT NOT NULL,
+    app_exe_path TEXT,
+    remote_cidr TEXT,
+    remote_port_range TEXT,
+    protocol TEXT NOT NULL DEFAULT 'any',
+    direction TEXT NOT NULL DEFAULT 'both',
+    note TEXT
+);
+
+CREATE TABLE IF NOT EXISTS auto_rules (
+    id TEXT PRIMARY KEY,
+    pattern TEXT NOT NULL,
+    match_kind TEXT NOT NULL DEFAULT 'publisher',
+    action TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    note TEXT
+);
 "#;
 
 fn has_column(db: &SqliteDb, table: &str, column: &str) -> DomainResult<bool> {
@@ -181,7 +203,7 @@ pub fn migrate(db: &SqliteDb) -> DomainResult<bool> {
     let v4_exists = has_migration(4)?;
 
     if v3_exists && v4_exists {
-        for v in [1i64, 2i64] {
+        for v in [1i64, 2i64, 5i64] {
             db.execute(
                 "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?1, datetime('now'))",
                 &[SqlParam::from(v)],
@@ -238,7 +260,7 @@ pub fn migrate(db: &SqliteDb) -> DomainResult<bool> {
                 )?;
             }
 
-            for v in [1i64, 2i64, 3i64, 4i64] {
+            for v in [1i64, 2i64, 3i64, 4i64, 5i64] {
                 conn.execute(
                     "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?1, datetime('now'))",
                     &[SqlParam::from(v)],

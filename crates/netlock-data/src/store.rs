@@ -5,9 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use chrono::{DateTime, Utc};
 use netlock_domain::{
     ActivityEventKind, ActivityLogEntry, AppExecutable, AppFamily, AppGroupingReason,
-    AppPeriodUsage, AppSettings, AppTrafficStats, DEFAULT_UNKNOWN_NETWORK_PROFILE_ID,
-    DiscoverySource, DomainError, DomainResult, FirewallMode, HistoryGranularity, NetworkProfile,
-    ProcessRole, QuotaPeriod, RuleAction, RuleRepository, SettingsRepository, SpeedLimitRule,
+    AppPeriodUsage, AppSettings, AppTrafficStats, AutoRuleMatchKind, CustomRule,
+    CustomRuleDirection, CustomRuleProtocol, DEFAULT_UNKNOWN_NETWORK_PROFILE_ID, DiscoverySource,
+    DomainError, DomainResult, FirewallMode, HistoryGranularity, NetworkProfile, ProcessRole,
+    PublisherAutoRule, QuotaPeriod, RuleAction, RuleRepository, SettingsRepository, SpeedLimitRule,
     TrafficHistoryBucket, TrafficPriority, TrafficRepository, UpdateSnapshotRepository,
     UsageSummaryPayload, WuServiceSnapshot, normalize_windows_path,
 };
@@ -237,13 +238,24 @@ impl SqliteStore {
         today_start_utc: DateTime<Utc>,
         month_start_utc: DateTime<Utc>,
     ) -> DomainResult<(u64, u64, u64, u64)> {
+        self.load_profile_period_totals_filtered(today_start_utc, month_start_utc, None)
+    }
+
+    pub fn load_profile_period_totals_filtered(
+        &self,
+        today_start_utc: DateTime<Utc>,
+        month_start_utc: DateTime<Utc>,
+        network_profile_id: Option<&str>,
+    ) -> DomainResult<(u64, u64, u64, u64)> {
         let db = self.db.lock();
         let mut stmt = db.prepare(
             "SELECT bucket_start, upload_bytes, download_bytes
              FROM traffic_history
              WHERE granularity = 'daily'
-               AND app_id IS NOT NULL",
+               AND app_id IS NOT NULL
+               AND (?1 IS NULL OR network_profile_id = ?1)",
         )?;
+        stmt.bind_all(&[SqlParam::from(network_profile_id)])?;
         let mut today_dl = 0u64;
         let mut today_ul = 0u64;
         let mut month_dl = 0u64;
@@ -1370,6 +1382,154 @@ impl UpdateSnapshotRepository for SqliteStore {
             "UPDATE wu_service_snapshots SET blocked_by_netlock = 0",
             &[],
         )
+    }
+}
+
+impl SqliteStore {
+    pub fn list_custom_rules(&self) -> DomainResult<Vec<CustomRule>> {
+        let db = self.db.lock();
+        let mut stmt = db.prepare(
+            "SELECT id, name, enabled, action, app_exe_path, remote_cidr, remote_port_range, protocol, direction, note
+             FROM custom_rules
+             ORDER BY name ASC, id ASC",
+        )?;
+        let mut out = Vec::new();
+        while stmt.step_row()? {
+            out.push(CustomRule {
+                id: stmt.col_str(0)?,
+                name: stmt.col_str(1)?,
+                enabled: stmt.col_bool(2)?,
+                action: from_enum_str::<RuleAction>(&stmt.col_str(3)?)?,
+                app_exe_path: stmt.col_opt_str(4)?,
+                remote_cidr: stmt.col_opt_str(5)?,
+                remote_port_range: stmt.col_opt_str(6)?,
+                protocol: from_enum_str::<CustomRuleProtocol>(&stmt.col_str(7)?)?,
+                direction: from_enum_str::<CustomRuleDirection>(&stmt.col_str(8)?)?,
+                note: stmt.col_opt_str(9)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_custom_rule(&self, rule: &CustomRule) -> DomainResult<CustomRule> {
+        let db = self.db.lock();
+        let action_s = to_enum_str(&rule.action)?;
+        let proto_s = to_enum_str(&rule.protocol)?;
+        let dir_s = to_enum_str(&rule.direction)?;
+        let app_path_norm = rule
+            .app_exe_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_windows_path);
+        let cidr = rule
+            .remote_cidr
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let port_range = rule
+            .remote_port_range
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        db.execute(
+            "INSERT INTO custom_rules(id, name, enabled, action, app_exe_path, remote_cidr, remote_port_range, protocol, direction, note)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                enabled = excluded.enabled,
+                action = excluded.action,
+                app_exe_path = excluded.app_exe_path,
+                remote_cidr = excluded.remote_cidr,
+                remote_port_range = excluded.remote_port_range,
+                protocol = excluded.protocol,
+                direction = excluded.direction,
+                note = excluded.note",
+            &[
+                SqlParam::from(&rule.id),
+                SqlParam::from(&rule.name),
+                SqlParam::from(rule.enabled),
+                SqlParam::from(&action_s),
+                match app_path_norm.as_deref() {
+                    Some(v) => SqlParam::from(v),
+                    None => SqlParam::Null,
+                },
+                match cidr {
+                    Some(v) => SqlParam::from(v),
+                    None => SqlParam::Null,
+                },
+                match port_range {
+                    Some(v) => SqlParam::from(v),
+                    None => SqlParam::Null,
+                },
+                SqlParam::from(&proto_s),
+                SqlParam::from(&dir_s),
+                match rule.note.as_deref() {
+                    Some(v) => SqlParam::from(v),
+                    None => SqlParam::Null,
+                },
+            ],
+        )?;
+        Ok(rule.clone())
+    }
+
+    pub fn delete_custom_rule(&self, rule_id: &str) -> DomainResult<()> {
+        let db = self.db.lock();
+        db.execute("DELETE FROM custom_rules WHERE id = ?1", &[SqlParam::from(rule_id)])
+    }
+
+    pub fn list_auto_rules(&self) -> DomainResult<Vec<PublisherAutoRule>> {
+        let db = self.db.lock();
+        let mut stmt = db.prepare(
+            "SELECT id, pattern, match_kind, action, enabled, note
+             FROM auto_rules
+             ORDER BY pattern ASC, id ASC",
+        )?;
+        let mut out = Vec::new();
+        while stmt.step_row()? {
+            out.push(PublisherAutoRule {
+                id: stmt.col_str(0)?,
+                pattern: stmt.col_str(1)?,
+                match_kind: from_enum_str::<AutoRuleMatchKind>(&stmt.col_str(2)?)?,
+                action: from_enum_str::<RuleAction>(&stmt.col_str(3)?)?,
+                enabled: stmt.col_bool(4)?,
+                note: stmt.col_opt_str(5)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_auto_rule(&self, rule: &PublisherAutoRule) -> DomainResult<PublisherAutoRule> {
+        let db = self.db.lock();
+        let kind_s = to_enum_str(&rule.match_kind)?;
+        let action_s = to_enum_str(&rule.action)?;
+        db.execute(
+            "INSERT INTO auto_rules(id, pattern, match_kind, action, enabled, note)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                pattern = excluded.pattern,
+                match_kind = excluded.match_kind,
+                action = excluded.action,
+                enabled = excluded.enabled,
+                note = excluded.note",
+            &[
+                SqlParam::from(&rule.id),
+                SqlParam::from(&rule.pattern),
+                SqlParam::from(&kind_s),
+                SqlParam::from(&action_s),
+                SqlParam::from(rule.enabled),
+                match rule.note.as_deref() {
+                    Some(v) => SqlParam::from(v),
+                    None => SqlParam::Null,
+                },
+            ],
+        )?;
+        Ok(rule.clone())
+    }
+
+    pub fn delete_auto_rule(&self, rule_id: &str) -> DomainResult<()> {
+        let db = self.db.lock();
+        db.execute("DELETE FROM auto_rules WHERE id = ?1", &[SqlParam::from(rule_id)])
     }
 }
 

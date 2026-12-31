@@ -155,6 +155,42 @@ export const TOUR_STEPS: TourStep[] = [
     placement: 'top',
   },
   {
+    id: 'analytics-calendar',
+    route: '/analytics',
+    targetSelector: '[data-tour="analytics-calendar"]',
+    titleAr: 'تقويم الاستهلاك الشهري (Calendar View)',
+    titleEn: 'Monthly Usage Calendar View',
+    descAr:
+      'يعرض استهلاك البيانات اليومي للشهر الحالي بألوان حرارية توضّح أيام الذروة مقارنة ببقية الأيام.',
+    descEn:
+      'Visualizes daily data consumption for the current month as a heatmap highlighting peak usage days.',
+    placement: 'top',
+  },
+  {
+    id: 'analytics-dropped',
+    route: '/analytics',
+    targetSelector: '[data-tour="analytics-dropped"]',
+    titleAr: 'مراقب الحزم المرفوضة المباشر',
+    titleEn: 'Live Dropped-Packets Inspector',
+    descAr:
+      'يكشف فوراً التطبيقات التي تحاول الاتصال بالخلفية وتُحظر عبر WFP مع عرض الـ IP والمنفذ والبروتوكول وعدد المحاولات وخيار استبعاد الوارد.',
+    descEn:
+      'Shows blocked outbound/inbound connection attempts in real time with remote IP, port, protocol, hit count, and an Exclude Inbound toggle.',
+    placement: 'top',
+  },
+  {
+    id: 'settings-advanced-rules',
+    route: '/settings',
+    targetSelector: '[data-tour="settings-advanced-rules"]',
+    titleAr: 'القواعد المخصصة، القواعد التلقائية، التتبع، والنسخ الاحتياطي',
+    titleEn: 'Custom Rules, Auto-Rules, Telemetry Blocklist & JSON Backup',
+    descAr:
+      'أضف قواعد دقيقة بـ IP/CIDR/Port/Protocol، أو قواعد تلقائية حسب الناشر الموثّق أو المجلد، أو فعّل قائمة حظر التتبع الاختيارية، أو صدّر واستورد إعداداتك بصيغة JSON مع معاينة.',
+    descEn:
+      'Configure fine-grained IP/CIDR/Port/Protocol rules, verified-publisher or folder auto-rules, optional Windows telemetry blocking, and JSON backup export/import with preview.',
+    placement: 'top',
+  },
+  {
     id: 'settings-shortcuts',
     route: '/settings',
     targetSelector: '[data-tour="settings-shortcuts"]',
