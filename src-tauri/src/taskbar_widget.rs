@@ -2364,6 +2364,15 @@ mod win_widget {
                 reanchor_and_paint(hwnd, &state_rc, true);
                 LRESULT(0)
             }
+            0x0218 => {
+                // WM_POWERBROADCAST: re-anchor and repaint cleanly after Sleep/Hibernate resume.
+                const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+                const PBT_APMRESUMESUSPEND: usize = 0x0007;
+                if wparam.0 == PBT_APMRESUMEAUTOMATIC || wparam.0 == PBT_APMRESUMESUSPEND {
+                    reanchor_and_paint(hwnd, &state_rc, true);
+                }
+                LRESULT(1)
+            }
             WM_SETTINGCHANGE => {
                 let next_light = is_light_taskbar();
                 let changed = if let Ok(mut state) = state_rc.try_borrow_mut() {

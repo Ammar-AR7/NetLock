@@ -64,6 +64,54 @@ fn try_send_show_pipe(pipe_name: &str) -> bool {
 }
 
 #[cfg(target_os = "windows")]
+fn try_terminate_hung_existing_window() -> bool {
+    use windows::core::w;
+    use windows::Win32::Foundation::{CloseHandle, LPARAM, WPARAM};
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GetWindowThreadProcessId, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_NULL,
+    };
+
+    unsafe {
+        let Ok(hwnd) = FindWindowW(None, w!("NetLock")) else {
+            return false;
+        };
+        if hwnd.is_invalid() {
+            return false;
+        }
+        let mut _result = 0usize;
+        let alive = SendMessageTimeoutW(
+            hwnd,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            1200,
+            Some(&mut _result),
+        );
+        if alive.0 != 0 {
+            return false;
+        }
+        // Existing NetLock UI window is hung (e.g., after Sleep/Hibernate).
+        // Terminate only that stuck UI PID (never netlock-service.exe).
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == std::process::id() {
+            return false;
+        }
+        let Ok(proc_handle) = OpenProcess(PROCESS_TERMINATE, false, pid) else {
+            return false;
+        };
+        let terminated = TerminateProcess(proc_handle, 1).is_ok();
+        let _ = CloseHandle(proc_handle);
+        if terminated {
+            std::thread::sleep(Duration::from_millis(350));
+        }
+        terminated
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn focus_existing_netlock_window() {
     use windows::core::w;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -127,8 +175,21 @@ pub fn acquire_or_activate_with(
                 unsafe {
                     let _ = CloseHandle(handle);
                 }
-                if !minimize_requested && !try_send_show_pipe(pipe_name) {
-                    focus_existing_netlock_window();
+                if !minimize_requested {
+                    if mutex_name == SINGLE_INSTANCE_MUTEX_NAME
+                        && try_terminate_hung_existing_window()
+                    {
+                        // Re-acquire primary mutex after clearing the hung UI process.
+                        let retry_res = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) };
+                        if let Ok(new_handle) = retry_res {
+                            return SingleInstanceOutcome::Primary(SingleInstanceGuard {
+                                handle: new_handle,
+                            });
+                        }
+                    }
+                    if !try_send_show_pipe(pipe_name) {
+                        focus_existing_netlock_window();
+                    }
                 }
                 SingleInstanceOutcome::ActivatedExisting
             } else {
